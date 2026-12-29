@@ -1,0 +1,16 @@
+namespace bmsql.ventana
+
+test "los mensajes largos se parten por palabras y no pierden nada" {
+    let t = "uno dos tres cuatro\ncinco"
+    let r = partir(t, 9)
+    let junto = ""
+    for x in r { junto.push(t[x.0..x.1]) }
+    assert junto == "uno dos tres cuatrocinco"
+    assert t[r[0].0..r[0].1] == "uno dos "
+    assert partir("", 10).len() == 1
+    assert partir("ññññññ", 3).len() == 2
+}
+
+test "los tamaños se leen como en Windows" {
+    assert tamanio(812) == "812 MB" && tamanio(1536) == "1,5 GB"
+}

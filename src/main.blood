@@ -1,0 +1,41 @@
+/// Blood MultiSQL: corre scripts SQL en muchas bases a la vez, validando antes sin aplicar cambios.
+namespace bmsql
+
+priv fn correr() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, bmsql.odbc.Api, bmsql.clave.Api, bmsql.dialogo.Api, ui.WindowHost } {
+    let s = bmsql.ventana.abrir(bmsql.config.carpeta(), bmsql.config.carpeta_historial())
+    let mesa = bmsql.trabajo.Mesa.new()
+    let salida: u8 = 0
+    scope {
+        let t = fork { bmsql.trabajo.atender(mesa) }
+        let r = ui.app.Runner.open<ui.app.Main, bmsql.ventana.Msg>()
+        let sigue = true
+        while sigue {
+            sigue = r.next(
+                mut s,
+                { s, mut sh => {
+                    sh.window_with(ui.app.MAIN, s.titulo(), ui.app.WindowSpec {
+                        kind: .Standard { initial_size: ui.Size.new(1280.0, 800.0), min: .Some(ui.Size.new(1100.0, 640.0)), close: .Ask }
+                        theme: if s.oscuro { .Dark } else { .Light }
+                    })
+                    sh.on_close(.PedirCierre)
+                    sh.on_change { w => .Ventana { enfocada: w.focused, ancho: w.w, alto: w.h } }
+                    if s.corriendo || s.listando() { sh.every("tic", std.time.millis(60), .Tic) }
+                } },
+                { _w, s, mut v => bmsql.ventana.dibujar(s, mut v) },
+                { mut s, move msg, mut cmds => bmsql.ventana.actuar(mut s, mesa, move msg, mut cmds) },
+            )
+        }
+        if r.open_error_count() > 0 { salida = 2 }
+        r.close()
+        mesa.canal.detener()
+        mesa.salir.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move t)
+        bmsql.ventana.terminar(mut s, mesa)
+    }
+    bmsql.trabajo.Mesa.close(move mesa)
+    salida
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bmsql.odbc.Api, bmsql.clave.Api, ui.WindowHost, bmsql.dialogo.Api, std.tasks.Tasks = std.tasks.PoolTasks } { correr() }
+}

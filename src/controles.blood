@@ -1,0 +1,345 @@
+/// Colores y controles de la ventana, con el aspecto de Windows 11.
+namespace bmsql.ventana
+
+pub struct Tema {
+    pub mica: ui.Color, pub pane: ui.Color, pub sub: ui.Color, pub ink: ui.Color, pub dim: ui.Color, pub line: ui.Color, pub hov: ui.Color, pub sel: ui.Color
+    pub acc: ui.Color, pub on: ui.Color, pub ok: ui.Color, pub err: ui.Color, pub errb: ui.Color, pub warn: ui.Color, pub warnb: ui.Color
+    pub kw: ui.Color, pub cadena: ui.Color, pub com: ui.Color, pub num: ui.Color, pub marca: ui.Color
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn tema(oscuro: bool) -> Tema {
+    if oscuro {
+        Tema {
+            mica: rgb(0x202224), pane: rgb(0x2A2C2F), sub: rgb(0x242628), ink: rgb(0xF2F2F2), dim: rgb(0xB0B5BC), line: rgb(0x3D4044), hov: rgb(0x36393D), sel: rgb(0x1D4058)
+            acc: rgb(0x62C4F7), on: rgb(0x00263A), ok: rgb(0x74D99F), err: rgb(0xFF9A9A), errb: rgb(0x4A2020), warn: rgb(0xF3C969), warnb: rgb(0x423410)
+            kw: rgb(0x7FB7FF), cadena: rgb(0xF0A58A), com: rgb(0x86C691), num: rgb(0xB5CEA8), marca: rgb(0x24557A)
+        }
+    } else {
+        Tema {
+            mica: rgb(0xEEF2F6), pane: rgb(0xFFFFFF), sub: rgb(0xF7F8FA), ink: rgb(0x1B1B1B), dim: rgb(0x5A6069), line: rgb(0xD9DDE2), hov: rgb(0xE9EDF2), sel: rgb(0xD5E7F7)
+            acc: rgb(0x005FB8), on: rgb(0xFFFFFF), ok: rgb(0x0B6E3B), err: rgb(0xB71C1C), errb: rgb(0xFDEAEA), warn: rgb(0x7D5200), warnb: rgb(0xFFF4D6)
+            kw: rgb(0x0033C9), cadena: rgb(0xA31515), com: rgb(0x0B6E3B), num: rgb(0x07704F), marca: rgb(0xADD0F0)
+        }
+    }
+}
+
+fn Tema.tono(t: Tema, x: bmsql.corrida.Tono) -> ui.Color { match x { .Bien => t.ok, .Mal => t.err, .Atencion => t.warn, .Activo => t.acc, .Gris => t.dim } }
+
+fn icono_tono(x: bmsql.corrida.Tono) -> str { match x { .Bien => "checkmark", .Mal => "xmark", .Atencion => "arrow.uturn.backward", .Activo => "clock", .Gris => "minus" } }
+
+fn fijo(x: f32) -> ui.Sizing { .Fixed { pt: x } }
+
+/// Texto en un solo renglón, sin caja.
+fn texto(mut v: ui.View<Msg>, key: str, t: str, c: ui.Color) { letra_de(mut v, key, t, c, 13.0, ui.FACE_REGULAR) }
+fn negrita(mut v: ui.View<Msg>, key: str, t: str, c: ui.Color) { letra_de(mut v, key, t, c, 13.0, ui.FACE_SEMIBOLD) }
+
+fn letra_de(mut v: ui.View<Msg>, key: str, t: str, c: ui.Color, pt: f32, face: u8) {
+    let st = v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face) })
+    v.text(key, t, st)
+}
+
+/// Texto que ocupa un ancho dado y se corta con puntos si no entra.
+fn celda(mut v: ui.View<Msg>, key: str, t: str, w: f32, c: ui.Color, face: u8, derecha: bool) {
+    let f = ui.Font.sized(if face == ui.FACE_MONO { 12.5 } else { 13.0 }, face)
+    let st = v.style(ui.Style { font: f, color: .Some(c), clip_children: true, text_align: .Some(if derecha { .Right } else { .Left }), pad: ui.Insets.zero() })
+    v.text_box(key, entra(mut v, t, f, w), fijo(w), fijo(20.0), st)
+}
+
+/// El texto entero, o lo que entra con puntos al final.
+fn entra(mut v: ui.View<Msg>, t: str, f: ui.Font, w: f32) -> str {
+    // Una letra angosta mide más de 2 puntos: esto evita medir textos enormes.
+    let corto = t[0..t.floor_char_boundary(std.num.min(t.len(), 600))].clone()
+    if corto.len() == t.len() && v.measure_text(corto, f) <= w { return corto }
+    let a: u64 = 0
+    let b = corto.len()
+    while a < b {
+        let m = corto.floor_char_boundary((a + b + 1) / 2)
+        if m <= a { break }
+        if v.measure_text("${corto[0..m]}…", f) <= w { a = m } else { b = std.num.max(m, 1) - 1 }
+    }
+    "${corto[0..corto.floor_char_boundary(a)]}…"
+}
+
+/// Espacio de arriba para centrar un renglón.
+fn centro(alto: f32) -> f32 { (alto - 18.0) / 2.0 }
+
+/// Control apagado: `text_box` no pinta fondo ni borde, así que van aparte.
+fn apagado(mut v: ui.View<Msg>, rotulo: str, st: ui.StyleId) {
+    v.rect("f", ui.Box { w: .Fill, h: .Fill, style: st })
+    v.text_box("b", rotulo, .Fill, .Fill, st)
+    v.describe(ui.DISABLED, "")
+}
+
+@derive(Copy, Eq) pub enum Boton { Comun, Principal, Peligro, Plano }
+
+/// Botón con ícono opcional. Sin `rotulo` queda cuadrado, y `nombre` lo describe para lectores de pantalla.
+fn boton_de(mut v: ui.View<Msg>, t: Tema, key: str, rotulo: str, nombre: str, icono: str, clase: Boton, activo: bool, alto: f32, move msg: Msg) {
+    let (fondo, sobre, letra) = match clase {
+        .Principal => (t.acc, t.acc.with_alpha(0.88), t.on)
+        .Peligro => (t.err, t.err.with_alpha(0.88), t.pane)
+        .Comun => (t.pane, t.hov, t.ink)
+        .Plano => (ui.Color.clear(), t.hov, t.ink)
+    }
+    let apagada = t.dim.with_alpha(0.6)
+    if !activo { fondo = if clase == .Plano { ui.Color.clear() } else { t.sub }; letra = apagada }
+    let fuente = ui.Font.sized(13.0, if clase == .Principal { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let hueco: f32 = if icono.len() > 0 { 23.0 } else { 0.0 }
+    let w = if rotulo.len() == 0 { alto } else { v.measure_text(rotulo, fuente) + 24.0 + hueco }
+    v.stack(key, ui.Box { w: fijo(w), h: fijo(alto) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let st = v.style(ui.Style {
+            bg: .Some(fondo), hover_bg: .Some(if activo { sobre } else { fondo }), pressed_bg: .Some(if activo { sobre } else { fondo }), color: .Some(letra), radius: 4.0, font: fuente
+            border_w: if clase == .Comun || !activo && clase != .Plano { 1.0 } else { 0.0 }, border: .Some(t.line), pad: ui.Insets { left: 12.0 + hueco, right: 0.0, top: centro(alto), bottom: centro(alto) }, focus_for: id
+        })
+        if activo { v.button_box("b", rotulo, .Fill, .Fill, st, move msg) } else { apagado(mut v, rotulo, st) }
+        if nombre.len() > 0 { v.describe_label(nombre) }
+        if icono.len() > 0 {
+            let ic = v.style(ui.Style { pad: ui.Insets { left: if rotulo.len() == 0 { (alto - 16.0) / 2.0 } else { 11.0 }, top: 0.0, right: 0.0, bottom: 0.0 } })
+            v.row("i", ui.Box { h: .Fill, align: .Center, style: ic }) { mut v =>
+                v.decorative()
+                v.system_symbol("s", icono, 16.0, 13.0, 0u8, .Color { color: if activo && clase != .Principal && clase != .Peligro { t.ink } else { letra } })
+            }
+        }
+    }
+}
+
+/// Ancho de un botón común con ícono.
+fn ancho_boton(mut v: ui.View<Msg>, rotulo: str) -> f32 { v.measure_text(rotulo, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 47.0 }
+
+fn boton(mut v: ui.View<Msg>, t: Tema, key: str, rotulo: str, icono: str, clase: Boton, activo: bool, move msg: Msg) { boton_de(mut v, t, key, rotulo, "", icono, clase, activo, 30.0, move msg) }
+
+fn boton_icono(mut v: ui.View<Msg>, t: Tema, key: str, nombre: str, icono: str, clase: Boton, activo: bool, move msg: Msg) { boton_de(mut v, t, key, "", nombre, icono, clase, activo, 28.0, move msg) }
+
+/// Estado de una casilla: vacía, a medias o marcada.
+@derive(Copy, Eq) pub enum Marca { No, Media, Si }
+
+fn marca(si: bool) -> Marca { if si { .Si } else { .No } }
+
+fn casilla(mut v: ui.View<Msg>, t: Tema, key: str, nombre: str, m: Marca, activa: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: fijo(16.0), h: fijo(16.0) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let llena = m != .No
+        let tinta = if activa { t.acc } else { t.dim.with_alpha(0.5) }
+        let st = v.style(ui.Style { radius: 3.0, border_w: 1.0, border: .Some(if llena { tinta } else { t.dim.with_alpha(if activa { 1.0 } else { 0.5 }) }), bg: .Some(if llena { tinta } else { t.pane }), hover_bg: .Some(if llena { tinta } else { t.hov }), pad: ui.Insets.zero(), focus_for: id })
+        if activa { v.button_box("b", "", .Fill, .Fill, st, move msg) } else { apagado(mut v, "", st) }
+        v.describe_switch(m == .Si)
+        v.describe_label(nombre)
+        if llena {
+            v.row("i", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.system_symbol("s", if m == .Si { "checkmark" } else { "minus" }, 14.0, 10.0, 0u8, .Color { color: t.on })
+            }
+        }
+    }
+}
+
+/// Casilla con su texto; se puede tocar cualquiera de los dos.
+fn opcion(mut v: ui.View<Msg>, t: Tema, key: str, rotulo: str, m: Marca, activa: bool, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: fijo(26.0), gap: 8.0, align: .Center }) { mut v =>
+        casilla(mut v, t, "c", rotulo, m, activa, msg.clone())
+        texto(mut v, "t", rotulo, if activa { t.ink } else { t.dim })
+        if activa { v.on_click(move msg) }
+    }
+}
+
+/// Lista desplegable. `que` es el menú que abre.
+fn desplegable(mut v: ui.View<Msg>, s: Estado, t: Tema, key: str, nombre: str, que: Menu, w: f32, activo: bool, opciones: Vec<str>, actual: u64, elegir: u64 -> Msg) {
+    let abierto = s.menu == que
+    v.col(key, ui.Box { w: fijo(w), h: fijo(30.0) }) { mut v =>
+        v.stack("c", ui.Box { h: fijo(30.0) }) { mut v =>
+            let id = v.scope_id().child("b")
+            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            let st = v.style(ui.Style { bg: .Some(if activo { t.pane } else { t.sub }), hover_bg: .Some(if activo { t.hov } else { t.sub }), color: .Some(if activo { t.ink } else { t.dim.with_alpha(0.6) }), border_w: 1.0, border: .Some(t.line), radius: 4.0, font: f, pad: ui.Insets { left: 10.0, right: 0.0, top: centro(30.0), bottom: centro(30.0) }, focus_for: id })
+            let rotulo = if actual < opciones.len() { entra(mut v, opciones[actual], f, w - 38.0) } else { "" }
+            if activo { v.button_box("b", rotulo, .Fill, .Fill, st, .Menu(if abierto { .Ninguno } else { que })) } else { apagado(mut v, rotulo, st) }
+            v.describe_label("$nombre: ${if actual < opciones.len() { opciones[actual] } else { "" }}")
+            v.describe(if abierto { ui.EXPANDED } else if activo { 0u8 } else { ui.DISABLED }, "")
+            let ic = v.style(ui.Style { pad: ui.Insets { right: 9.0, left: 0.0, top: 0.0, bottom: 0.0 } })
+            v.row("i", ui.Box { h: .Fill, align: .Center, style: ic }) { mut v =>
+                v.decorative()
+                v.space()
+                v.system_symbol("s", "chevron.down", 12.0, 9.0, 0u8, .Color { color: t.dim })
+            }
+        }
+        // En un cuadro el menú se dibuja al final, para que no lo tape lo que sigue.
+        if abierto && s.dialogo == .Ninguno { menu_lista(mut v, s, t, w, opciones, actual, elegir) }
+    }
+}
+
+fn menu_lista(mut v: ui.View<Msg>, s: Estado, t: Tema, w: f32, opciones: Vec<str>, actual: u64, elegir: u64 -> Msg) {
+    let alto = std.num.min(opciones.len().to_f32() * 30.0, 300.0)
+    globo(mut v, t, "menu", w) { mut v =>
+        rodante(mut v, t, "ops", s, R_MENU, opciones.len(), alto, 30.0) { mut v, i =>
+            v.row_ix(i, ui.Box { h: fijo(30.0), align: .Center }) { mut v =>
+                let f = ui.Font.sized(13.0, if i == actual { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                let st = v.style(ui.Style { bg: .Some(if i == actual { t.sel } else { t.pane }), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, radius: 3.0, pad: ui.Insets { left: 8.0, right: 0.0, top: centro(30.0), bottom: centro(30.0) } })
+                let r = entra(mut v, opciones[i], f, w - 28.0)
+                v.button_box("o", r, .Fill, .Fill, st, elegir(i))
+                v.describe_label(opciones[i])
+            }
+        }
+    }
+}
+
+/// Panel flotante de un menú, debajo de quien lo abre.
+fn globo(mut v: ui.View<Msg>, t: Tema, key: str, w: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), radius: 6.0, border_w: 1.0, border: .Some(t.line), pad: ui.Insets.all(4.0), overlay: true, blocks_input: true, shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.25 })
+    v.col(key, ui.Box { w: fijo(w), style: st }) { mut v => body(mut v) }
+}
+
+/// Barra vertical que se puede arrastrar.
+fn barra_v(mut v: ui.View<Msg>, t: Tema, s: Estado, que: u64, total: f32, alto: f32, y: f32) {
+    let tope = total - alto
+    let largo = std.num.max(alto * alto / total, 26.0)
+    let escala = tope / std.num.max(alto - largo, 1.0)
+    let agarre = s.agarre
+    v.col("barra", ui.Box { w: fijo(12.0), h: fijo(alto) }) { mut v =>
+        v.decorative()
+        v.spacer("antes", fijo(12.0), fijo((alto - largo) * y / tope))
+        v.row("mango", ui.Box { w: fijo(12.0), h: fijo(largo), justify: .Center }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(t.dim.with_alpha(0.45)), hover_bg: .Some(t.dim), radius: 3.0 })
+            v.rect("r", ui.Box { style: st, w: fijo(6.0), h: fijo(largo) })
+        }
+        v.on_drag { d => match d.kind { .Start => .Some(.Agarrar(y)), .Cancel => .None, _ => .Some(.RodarA { que, y: std.num.min(agarre + d.dy * escala, tope) }) } }
+    }
+}
+
+/// Barra horizontal, para lo que es más ancho que su lugar.
+fn barra_h(mut v: ui.View<Msg>, t: Tema, s: Estado, que: u64, total: f32, ancho: f32) {
+    let tope = std.num.max(total - ancho, 1.0)
+    let x = std.num.min(s.lado[que], tope)
+    let largo = std.num.max(ancho * ancho / std.num.max(total, 1.0), 30.0)
+    let escala = tope / std.num.max(ancho - largo, 1.0)
+    let agarre = s.agarre
+    v.row("barra_h", ui.Box { w: fijo(ancho), h: fijo(12.0), align: .Center }) { mut v =>
+        v.decorative()
+        v.spacer("antes", fijo((ancho - largo) * x / tope), fijo(1.0))
+        v.row("mango", ui.Box { w: fijo(largo), h: fijo(12.0), align: .Center }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(t.dim.with_alpha(0.45)), hover_bg: .Some(t.dim), radius: 3.0 })
+            v.rect("r", ui.Box { style: st, w: fijo(largo), h: fijo(6.0) })
+        }
+        v.on_drag { d => match d.kind { .Start => .Some(.Agarrar(x)), .Cancel => .None, _ => .Some(.LadoA { que, x: std.num.min(agarre + d.dx * escala, tope) }) } }
+    }
+}
+
+/// Lista larga: dibuja solo las filas visibles. La rueda del mouse mueve `roda[que]`.
+fn rodante(mut v: ui.View<Msg>, t: Tema, key: str, s: Estado, que: u64, n: u64, alto: f32, fila: f32, dibujar: (mut ui.View<Msg>, u64) -> ()) {
+    let total = n.to_f32() * fila
+    let tope = std.num.max(total - alto, 0.0)
+    let y = std.num.min(s.roda[que], tope)
+    let desde = (y / fila).to_u64()
+    // Al final de todo se alinea abajo, para que la última fila se vea entera.
+    let corrida = if tope > 0.0 && y >= tope { desde.to_f32() * fila - y } else { 0.0 }
+    let hasta = std.num.min(desde + (alto / fila).to_u64() + 2, n)
+    let marco = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { h: fijo(alto), style: marco }) { mut v =>
+        let filas = v.style(ui.Style { clip_children: true })
+        v.col("filas", ui.Box { h: .Fill, style: filas, justify: if corrida < 0.0 { .End } else { .Start } }) { mut v => for i in desde..hasta { dibujar(mut v, i) } }
+        if tope > 0.0 { barra_v(mut v, t, s, que, total, alto, y) }
+    }
+    v.on_input { move e => match e.kind {
+        // Parte de la posición visible, así no hay recorrido muerto al llegar al final.
+        // Con Mayúsculas, la rueda va hacia los costados.
+        .Wheel { dx, dy, .. } => if e.mods.shift { .Send(.Rodar { que, dx: dx + dy, dy: 0.0 }) }
+            else if que == R_MENSAJES && dy > 0.0 && y + dy >= tope { .Send(.RodarA { que, y: FONDO }) }
+            else { .Send(.Rodar { que, dx, dy: y + dy - s.roda[que] }) }
+        _ => .Pass
+    } }
+}
+
+fn panel(mut v: ui.View<Msg>, t: Tema, key: str, w: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), radius: 6.0, clip_children: true })
+    v.col(key, ui.Box { w: fijo(w), h: fijo(h), style: st }) { mut v => body(mut v) }
+}
+
+/// Franja de encabezado o pie de un panel.
+fn franja(mut v: ui.View<Msg>, t: Tema, key: str, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { h: fijo(h), align: .Center, gap: 5.0, style: st }) { mut v => body(mut v) }
+}
+
+fn raya(mut v: ui.View<Msg>, t: Tema, key: str) {
+    let st = v.style(ui.Style { bg: .Some(t.line) })
+    v.rect(key, ui.Box { w: .Fill, h: fijo(1.0), style: st })
+}
+
+/// Texto gris para una zona sin contenido, en renglones que entren en `w`.
+fn vacio(mut v: ui.View<Msg>, t: Tema, texto_vacio: str, w: f32) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0) })
+    v.col("vacio", ui.Box { style: st, gap: 2.0 }) { mut v => parrafo(mut v, t.dim, "p", texto_vacio, w - 32.0) }
+}
+
+/// Texto repartido en los renglones que hagan falta.
+fn parrafo(mut v: ui.View<Msg>, c: ui.Color, key: str, s: str, w: f32) {
+    let r = partir(s, std.num.max(w / 6.6, 12.0).to_u64())
+    v.col(key, ui.Box {}) { mut v => for i in 0..r.len() { v.row_ix(i, ui.Box { h: fijo(20.0), align: .Center }) { mut v => texto(mut v, "t", s[r[i].0..r[i].1].trim(), c) } }
+    }
+}
+
+/// Cilindro de base de datos con las letras del motor.
+fn cilindro(mut v: ui.View<Msg>, key: str, m: bmsql.texto.Motor) {
+    let (letras_motor, c) = match m { .SqlServer => ("MS", rgb(0xB3252B)), .Postgres => ("PG", rgb(0x31648C)), .MySql => ("My", rgb(0xA35F00)) }
+    v.stack(key, ui.Box { w: fijo(21.0), h: fijo(18.0) }) { mut v =>
+        let fondo = v.style(ui.Style { bg: .Some(c), radius: 5.0 })
+        v.rect("f", ui.Box { w: .Fill, h: .Fill, style: fondo })
+        let st = v.style(ui.Style { color: .Some(rgb(0xFFFFFF)), font: ui.Font.sized(8.5, ui.FACE_BOLD), text_align: .Some(.Center), pad: ui.Insets { top: 4.0, left: 0.0, right: 0.0, bottom: 0.0 } })
+        v.text_box("t", letras_motor, .Fill, .Fill, st)
+        v.describe_label(m.nombre())
+        v.canvas_static("o", ui.Size.new(21.0, 18.0)) { mut c =>
+            c.quad_bezier(ui.canvas.Pt.new(1.0, 3.0), ui.canvas.Pt.new(10.5, 7.5), ui.canvas.Pt.new(20.0, 3.0), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0xFFFFFF).with_alpha(0.55) })
+        }
+    }
+}
+
+fn color_ambiente(t: Tema, a: bmsql.config.Ambiente) -> ui.Color { match a { .Produccion => t.err, .Prueba => t.warn, .Desarrollo => t.ok } }
+
+fn pastilla(mut v: ui.View<Msg>, t: Tema, key: str, a: bmsql.config.Ambiente) {
+    let c = color_ambiente(t, a)
+    let f = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let w = v.measure_text(a.nombre(), f) + 20.0
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(c), radius: 10.0 })
+    v.row(key, ui.Box { w: fijo(w), h: fijo(21.0), align: .Center, justify: .Center, style: st }) { mut v => letra_de(mut v, "t", a.nombre(), c, 12.0, ui.FACE_SEMIBOLD) }
+}
+
+fn campo(mut v: ui.View<Msg>, s: Estado, t: Tema, cual: u64, nombre: str, ayuda: str, w: ui.Sizing) {
+    v.stack("campo$cual", ui.Box { w, h: fijo(30.0) }) { mut v =>
+        let id = v.scope_id().child("f")
+        let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 4.0, focus_for: id, bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), color: if s.campos[cual].value.len() == 0 { .None } else { .Some(t.ink) }, font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.text_field("f", ayuda, s.campos[cual], ui.FieldSpec { style: st, h: fijo(30.0) }) { move cambio => Msg.Campo { cual, cambio: move cambio } }
+        v.describe_label(nombre)
+    }
+}
+
+/// Renglón de código con colores, a partir de la letra `saltar`.
+fn tramos(mut v: ui.View<Msg>, t: Tema, linea: Vec<bmsql.texto.Tramo>, cw: f32, saltar: u64, hasta: u64, alto: f32) {
+    let salta = saltar
+    let quedan = hasta
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+    for k in 0..linea.len() {
+        if quedan == 0 { break }
+        let c = match linea[k].clase { .Normal => t.ink, .Comentario => t.com, .Cadena => t.cadena, .Clave => t.kw, .Numero => t.num }
+        let largo = bmsql.corrida.letras(linea[k].texto)
+        if salta >= largo { salta -= largo; continue }
+        let n = std.num.min(largo - salta, quedan)
+        let st = v.style(ui.Style { font: mono, color: .Some(c), pad: ui.Insets.zero() })
+        v.text_box("t$k", recorte(linea[k].texto, salta, n), fijo(n.to_f32() * cw), fijo(alto), st)
+        quedan -= n
+        salta = 0
+    }
+}
+
+/// `n` letras a partir de la letra `desde`.
+fn recorte(t: str, desde: u64, n: u64) -> str {
+    let a: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < t.len() && k < desde + n {
+        if k == desde { a = i }
+        i += 1
+        while i < t.len() && !t.is_char_boundary(i) { i += 1 }
+        k += 1
+    }
+    if k <= desde { "" } else { t[a..i].clone() }
+}

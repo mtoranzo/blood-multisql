@@ -1,0 +1,43 @@
+namespace bmsql.config
+
+test "un ; o una llave en la clave no cortan la cadena" {
+    let s = Servidor { nombre: "a", host: "10.0.0.1", puerto: "1433", usuario: "sa" }
+    assert s.cadena("mi;base", "a}b;c", "").contains("Database={mi;base};UID={sa};PWD={a}}b;c};Encrypt=yes;TrustServerCertificate=no")
+}
+
+test "Postgres recibe el usuario sin llaves" {
+    let s = Servidor { nombre: "a", motor: .Postgres, host: "h", usuario: "ana" }
+    assert s.cadena("b", "x;y", "").contains("Database=b;Uid=ana;Pwd={x;y};SSLmode=require")
+    s.usuario = "a;b"
+    assert s.problema() != ""
+}
+
+test "valida los datos del servidor" {
+    let s = Servidor { nombre: "a", host: "h", usuario: "u" }
+    assert s.problema() == ""
+    s.puerto = "99999"
+    assert s.problema() != ""
+    s.puerto = ""
+    s.host = "h;PWD=x"
+    assert s.problema() != ""
+}
+
+test "guarda, vuelve a leer y no pisa un archivo dañado" {
+    provide { std.sys.MemFs } {
+        let c = nueva()
+        c.servidores.push(Servidor { id: 1, nombre: "Ñandú", motor: .Postgres, host: "h" })
+        c.archivos.push(Archivo { ruta: "C:\\a\\b.sql", incluir: true, solo: 2 })
+        let bien = try { guardar("cfg", c)?; cargar("cfg")? == c } catch { Error.NoSePudo { .. } => false }
+        assert bien
+    }
+}
+
+test "lee la configuración de la versión anterior" {
+    provide { std.sys.MemFs } {
+        let viejo = "{\"version\":1,\"proximo\":2,\"servidores\":[],\"listas\":[{\"nombre\":\"A\",\"bases\":[]}],\"lista\":0,\"archivos\":[{\"ruta\":\"C:\\\\a.sql\",\"incluir\":true,\"solo\":0}],\"todas\":true,\"paralelo\":4}"
+        let _ = try std.sys.Fs.make_dir_all("cfg")
+        let _ = try std.sys.Fs.write_atomic("cfg\\config.json", std.bytes.of_str(viejo))
+        let c = try { cargar("cfg")? } catch { Error.NoSePudo { .. } => nueva() }
+        assert c.archivos.len() == 1 && !c.archivos[0].copiado && c.proyecto == ""
+    }
+}

@@ -1,0 +1,110 @@
+/// Todo lo que se puede hacer en la ventana.
+namespace bmsql.ventana
+
+/// Medidas de la zona de texto, para dejar el cursor a la vista.
+@derive(Copy) pub struct Marco { pub alto: f32, pub ancho: f32, pub cw: f32 }
+
+pub enum Msg {
+    Tic
+    Ventana { pub enfocada: bool, pub ancho: f32, pub alto: f32 }
+    PedirCierre
+    CerrarIgual
+    /// Cierra el menú o el cuadro abierto.
+    Cerrar
+    Menu(Menu)
+    Campo { pub cual: u64, pub cambio: ui.FieldChange }
+    Rodar { pub que: u64, pub dx: f32, pub dy: f32 }
+    RodarA { pub que: u64, pub y: f32 }
+    /// Al empezar a arrastrar, la medida de partida.
+    Agarrar(f32)
+    LadoA { pub que: u64, pub x: f32 }
+    /// Separadores: 0 Scripts, 1 lista de bases, 2 resultados.
+    Medir { pub que: u64, pub d: f32 }
+
+    ProyectoNuevo
+    ProyectoAbrir
+    ProyectoReciente(u64)
+    ProyectoElegir
+    ProyectoGuardar(bool)
+    ProyectoSeguir(bool)
+    VerContenido
+    VerDonde
+
+    Validar
+    VistaPrevia
+    PreviaBase(u64)
+    PreviaMomento(bool)
+    HojaCopiar
+    Ejecutar
+    Aceptar
+    Confirmado
+    Detener
+    Responder(bool)
+    Modo(bool)
+    Paralelo(u64)
+    Historial
+    HistorialVer(u64)
+    HistorialCarpeta
+
+    Nuevo
+    Agregar
+    Mover(bool)
+    Elegir(u64)
+    Incluir(u64)
+    Quitar(bool)
+    QuitarSi
+    Destino(u64)
+    ProbarSeleccion
+    GuardarScript
+    PisarSi
+    UsarArchivo
+    Repetir
+
+    EditorFoco(bool)
+    Tecla { pub key: ui.KeyIn, pub mayus: bool, pub ctrl: bool, pub marco: Marco }
+    Escribir { pub texto: str, pub marco: Marco }
+    Clic { pub fila: u64, pub celda: u64, pub clics: u32, pub extender: bool }
+    Arrastrar { pub fila: u64, pub celda: u64, pub marco: Marco }
+    Soltar
+    Reposo(u64)
+
+    Comprobar
+    ListaElegir(u64)
+    BasesTodas
+    BaseIncluir(u64)
+    BaseElegir(u64)
+    Ordenar(u64)
+    SoltarSinConexion
+    SoloPendientes
+
+    CorridaVer(u64)
+    CorridaFiltro(u64)
+    CorridaBorrar
+    EnTodas
+    EnIncluir(u64)
+    EnSolo(u64)
+    Pestania(u64)
+    Formato(bool)
+    ConBase
+    Exportar
+    Informe
+    InformeGuardar
+    IrError(u64)
+
+    Listas
+    ListaVer(u64)
+    ListaNueva
+    ListaBorrar
+    ListaAmbiente(u64)
+    ListaUsar
+    ArbolServidor(u64)
+    ArbolBase { pub servidor: u64, pub base: str }
+    ServidorNuevo
+    ServidorEditar(u64)
+    ServidorBorrar(u64)
+    ServidorClave(u64)
+    ServidorMotor(u64)
+    ServidorAcceso(bool)
+    ServidorConfiar
+    ServidorGuardar
+}

@@ -1,0 +1,8 @@
+namespace bmsql.dialogo
+
+test "una ruta o varias" {
+    assert separar([67, 58, 92, 97, 0, 0]) == ["C:\\a"]
+    assert separar([67, 58, 0, 97, 0, 98, 0, 0]) == ["C:\\a", "C:\\b"]
+    assert separar([67, 58, 92, 0, 97, 0, 98, 0, 0]) == ["C:\\a", "C:\\b"]
+    assert separar([0, 0]).len() == 0
+}

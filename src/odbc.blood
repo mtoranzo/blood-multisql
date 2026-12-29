@@ -1,0 +1,219 @@
+/// Acceso a bases por ODBC. El driver instalado en Windows se ocupa del cifrado y del inicio de sesión.
+namespace bmsql.odbc
+
+/// Funciones de odbc32.dll. Los identificadores viajan como u64: en Windows x64 ocupan lo mismo que un
+/// puntero. Una lista sin `@ptr` se pasa como (puntero, cantidad).
+/// Es `shareable`: ODBC permite usar conexiones distintas desde hilos distintos.
+pub shareable extern service Api {
+    fn alloc(kind: i16, parent: u64, mut out: u64) -> i16 = "SQLAllocHandle"
+    fn free(kind: i16, handle: u64) -> i16 = "SQLFreeHandle"
+    fn set_env(env: u64, attr: i32, value: u64, len: i32) -> i16 = "SQLSetEnvAttr"
+    fn set_conn(conn: u64, attr: i32, value: u64, len: i32) -> i16 = "SQLSetConnectAttrW"
+    fn connect(conn: u64, window: u64, text: [u16], mut out: [u16], mut out_len: i16, completion: u16) -> i16 = "SQLDriverConnectW"
+    fn disconnect(conn: u64) -> i16 = "SQLDisconnect"
+    fn exec(stmt: u64, sql: [u16]) -> i16 = "SQLExecDirectW"
+    fn cancel(stmt: u64) -> i16 = "SQLCancel"
+    fn row_count(stmt: u64, mut n: i64) -> i16 = "SQLRowCount"
+    fn cols(stmt: u64, mut n: i16) -> i16 = "SQLNumResultCols"
+    fn col(stmt: u64, col: u16, mut name: [u16], mut name_len: i16, mut kind: i16, mut size: u64, mut digits: i16, mut nullable: i16) -> i16 = "SQLDescribeColW"
+    fn fetch(stmt: u64) -> i16 = "SQLFetch"
+    fn more(stmt: u64) -> i16 = "SQLMoreResults"
+    fn get_data(stmt: u64, col: u16, kind: i16, @ptr mut buf: [u16], cap: i64, mut got: i64) -> i16 = "SQLGetData"
+    fn diag(kind: i16, handle: u64, rec: i16, @ptr mut state: [u16], mut native: i32, mut msg: [u16], mut msg_len: i16) -> i16 = "SQLGetDiagRecW"
+    fn diag_i32(kind: i16, handle: u64, rec: i16, field: i16, mut out: i32, cap: i16, len: u64) -> i16 = "SQLGetDiagFieldW"
+    fn drivers(env: u64, dir: u16, mut name: [u16], mut name_len: i16, mut attrs: [u16], mut attrs_len: i16) -> i16 = "SQLDriversW"
+    fn end_tran(kind: i16, handle: u64, action: i16) -> i16 = "SQLEndTran"
+}
+
+const SIN_DATOS: i16 = 100
+const MAX_FILAS: u64 = 500
+const MAX_CELDA: u64 = 2000
+
+/// `linea` es relativa al lote enviado; 0 si el driver no la informa.
+pub enum Error { Sql { msg: str, linea: u64 } }
+
+@derive(Copy) pub struct Conn { priv env: u64, priv dbc: u64 }
+
+pub struct Tabla { pub columnas: Vec<str>, pub filas: Vec<Vec<str>>, pub cortada: bool }
+
+/// Lo que devolvió un lote.
+pub struct Salida { pub afectadas: i64 = 0, pub mensajes: Vec<str> = [], pub tablas: Vec<Tabla> = [] }
+
+priv fn ok(rc: i16) -> bool { rc == 0 || rc == 1 }
+
+priv fn texto(w: [u16], n: u64) -> str {
+    std.utf16.utf16_to_utf8_lossy(w[0..std.num.min(n, w.len())])
+}
+
+/// Saca los prefijos entre corchetes que agrega cada capa del driver.
+pub fn sin_prefijos(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '[' {
+        let fin = s.find_from("]", i) ?? s.len()
+        if fin >= s.len() { break }
+        i = fin + 1
+    }
+    let t = s[i..s.len()].trim()
+    let corte = t.find(";\nError while executing the query") ?? t.len()
+    t[0..corte].clone()
+}
+
+priv struct Diag { textos: Vec<str>, linea: u64 }
+
+priv fn diagnosticos(kind: i16, handle: u64) -> Diag needs { Api } {
+    let d = Diag { textos: [], linea: 0 }
+    let rec: i16 = 1
+    while rec < 50 {
+        let state = Vec.filled<u16>(6, 0)
+        let msg = Vec.filled<u16>(4096, 0)
+        let native: i32 = 0
+        let len: i16 = 0
+        if !ok(Api.diag(kind, handle, rec, mut state, mut native, mut msg, mut len)) { break }
+        let t = sin_prefijos(texto(msg, len.to_u64()))
+        if t.len() > 0 { d.textos.push(move t) }
+        if d.linea == 0 && kind == 3 {
+            let l: i32 = 0
+            if ok(Api.diag_i32(kind, handle, rec, -1154, mut l, 4, 0)) && l > 0 { d.linea = l.to_u64() }
+        }
+        rec += 1
+    }
+    d
+}
+
+priv fn falla(kind: i16, handle: u64) -> Error needs { Api } {
+    let d = diagnosticos(kind, handle)
+    let msg = if d.textos.len() == 0 { "El driver ODBC no informó el motivo." } else { std.text.join(d.textos, " · ") }
+    Error.Sql { msg, linea: d.linea }
+}
+
+/// Nombre del driver de MySQL instalado; vacío si no hay.
+pub fn driver_mysql() -> str needs { Api } {
+    let env: u64 = 0
+    let _ = Api.alloc(1, 0, mut env)
+    let _ = Api.set_env(env, 200, 3, 0)
+    let elegido = ""
+    let dir: u16 = 2
+    loop {
+        let name = Vec.filled<u16>(256, 0)
+        let attrs = Vec.filled<u16>(2048, 0)
+        let n: i16 = 0
+        let k: i16 = 0
+        if !ok(Api.drivers(env, dir, mut name, mut n, mut attrs, mut k)) { break }
+        dir = 1
+        let t = texto(name, n.to_u64())
+        if (t.starts_with("MySQL ODBC") && t.contains("Unicode")) || (t.starts_with("MariaDB ODBC") && elegido.len() == 0) { elegido = t }
+    }
+    let _ = Api.free(1, env)
+    elegido
+}
+
+pub fn Conn.open(cadena: str) -> Conn needs { Api } fails { Error } {
+    let env: u64 = 0
+    let dbc: u64 = 0
+    let _ = Api.alloc(1, 0, mut env)
+    let _ = Api.set_env(env, 200, 3, 0)
+    let _ = Api.alloc(2, env, mut dbc)
+    let _ = Api.set_conn(dbc, 103, 15, 0)
+    let out = Vec.filled<u16>(1024, 0)
+    let n: i16 = 0
+    if !ok(Api.connect(dbc, 0, std.utf16.utf8_to_utf16(cadena), mut out, mut n, 0)) {
+        let e = falla(2, dbc)
+        let _ = Api.free(2, dbc)
+        let _ = Api.free(1, env)
+        fail e
+    }
+    Conn { env, dbc }
+}
+
+/// Cierra sin confirmar: lo pendiente se revierte.
+pub fn Conn.close(c: Conn) needs { Api } {
+    let _ = Api.end_tran(2, c.dbc, 1)
+    let _ = Api.disconnect(c.dbc)
+    let _ = Api.free(2, c.dbc)
+    let _ = Api.free(1, c.env)
+}
+
+/// Desde acá nada queda aplicado hasta `commit`.
+pub fn Conn.begin(c: Conn) needs { Api } fails { Error } {
+    if !ok(Api.set_conn(c.dbc, 102, 0, 0)) { fail falla(2, c.dbc) }
+}
+
+pub fn Conn.commit(c: Conn) needs { Api } fails { Error } {
+    if !ok(Api.end_tran(2, c.dbc, 0)) { fail falla(2, c.dbc) }
+}
+
+pub fn Conn.rollback(c: Conn) needs { Api } fails { Error } {
+    if !ok(Api.end_tran(2, c.dbc, 1)) { fail falla(2, c.dbc) }
+}
+
+priv fn leer_tabla(st: u64, cols: i16) -> Tabla needs { Api } fails { Error } {
+    let t = Tabla { columnas: [], filas: [], cortada: false }
+    for i in 1..=cols.to_u64() {
+        let name = Vec.filled<u16>(256, 0)
+        let len: i16 = 0
+        let kind: i16 = 0
+        let size: u64 = 0
+        let digits: i16 = 0
+        let nullable: i16 = 0
+        let _ = Api.col(st, i.to_u16(), mut name, mut len, mut kind, mut size, mut digits, mut nullable)
+        t.columnas.push(texto(name, len.to_u64()))
+    }
+    let buf = Vec.filled<u16>(MAX_CELDA, 0)
+    loop {
+        let rc = Api.fetch(st)
+        if rc == SIN_DATOS { break }
+        if !ok(rc) { fail falla(3, st) }
+        if t.filas.len() >= MAX_FILAS { t.cortada = true; break }
+        let fila: Vec<str> = []
+        for i in 1..=cols.to_u64() {
+            let got: i64 = 0
+            let r = Api.get_data(st, i.to_u16(), -8, mut buf, (MAX_CELDA * 2).to_i64(), mut got)
+            if !ok(r) { fail falla(3, st) }
+            if got == -1 { fila.push("NULL"); continue }
+            let entero = got >= 0 && got.to_u64() / 2 < MAX_CELDA
+            let celda = texto(buf, if entero { got.to_u64() / 2 } else { MAX_CELDA - 1 })
+            if !entero { celda.push("…") }
+            fila.push(move celda)
+        }
+        t.filas.push(move fila)
+    }
+    t
+}
+
+/// Envía un lote y recorre todos sus resultados: un error puede venir después del primero.
+/// `al_abrir` y `al_cerrar` reciben la sentencia activa para poder cancelarla desde otro hilo.
+pub fn Conn.run(c: Conn, sql: str, activos: std.sync.Mutex<Vec<u64>>) -> Salida needs { Api } fails { Error } {
+    let st: u64 = 0
+    if !ok(Api.alloc(3, c.dbc, mut st)) { fail falla(2, c.dbc) }
+    activos.with { mut v => v.push(st) }
+    defer {
+        activos.with { mut v =>
+            for i in 0..v.len() { if v[i] == st { v[i] = 0 } }
+        }
+        let _ = Api.free(3, st)
+    }
+    let s = Salida {}
+    let rc = Api.exec(st, std.utf16.utf8_to_utf16(sql))
+    // SQL_NO_DATA en la primera respuesta es un UPDATE o DELETE sin filas, no el final del lote.
+    if rc == SIN_DATOS { rc = 0 }
+    while rc != SIN_DATOS {
+        if !ok(rc) { fail falla(3, st) }
+        if rc == 1 { for m in diagnosticos(3, st).textos { s.mensajes.push(m.clone()) } }
+        let cols: i16 = 0
+        let _ = Api.cols(st, mut cols)
+        if cols > 0 { s.tablas.push(leer_tabla(st, cols)?) } else {
+            let n: i64 = 0
+            let _ = Api.row_count(st, mut n)
+            if n > 0 { s.afectadas += n }
+        }
+        rc = Api.more(st)
+    }
+    s
+}
+
+/// Primera celda de una consulta; vacío si no hay filas.
+pub fn Conn.scalar(c: Conn, sql: str, activos: std.sync.Mutex<Vec<u64>>) -> str needs { Api } fails { Error } {
+    let s = c.run(sql, activos)?
+    if s.tablas.len() == 0 || s.tablas[0].filas.len() == 0 { return "" }
+    s.tablas[0].filas[0][0].clone()
+}

@@ -1,0 +1,243 @@
+/// Prueba el motor contra los servidores de `tests/docker-compose.yml`. No forma parte de la aplicación.
+namespace bmsql.integracion
+
+priv struct Cuenta { mal: u64 }
+
+priv fn ver(mut c: Cuenta, que: str, bien: bool) needs { std.sys.Stdio } {
+    if !bien { c.mal += 1 }
+    std.sys.Stdio.eprintln("  ${if bien { "bien" } else { "MAL " }}  $que")
+}
+
+priv fn guion(nombre: str, sql: str) -> bmsql.motor.Guion {
+    bmsql.motor.Guion { nombre: nombre.clone(), sql: sql.clone(), solo: .None }
+}
+
+priv fn para(m: bmsql.texto.Motor, nombre: str, sql: str) -> bmsql.motor.Guion {
+    bmsql.motor.Guion { nombre: nombre.clone(), sql: sql.clone(), solo: .Some(m) }
+}
+
+priv fn uno(cadena: str, sql: str) -> str needs { bmsql.odbc.Api } {
+    let activos = std.sync.Mutex.new<Vec<u64>>([])
+    let r: str = try {
+        let c = bmsql.odbc.Conn.open(cadena)?
+        defer c.close()
+        c.scalar(sql, activos)?
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => "ERROR $msg" }
+    let _ = std.sync.Mutex.into_inner(move activos)
+    r
+}
+
+priv struct Corrida { eventos: Vec<bmsql.motor.Evento>, ms: u64 }
+
+priv fn correr(destinos: Vec<bmsql.motor.Destino>, modo: bmsql.motor.Modo, guiones: Vec<bmsql.motor.Guion>, detener_ms: u64) -> Corrida needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let canal = bmsql.motor.Canal.new()
+    let t0 = std.perf.now_ns()
+    let p = bmsql.motor.Pedido { modo, destinos: destinos.clone(), guiones: guiones.clone(), paralelo: 4 }
+    scope {
+        let t = fork { bmsql.motor.correr(canal, p) }
+        if detener_ms > 0 {
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_timeout(detener_ms * 1_000_000)
+            std.sync.WaitFlag.close(move f)
+            canal.detener()
+        }
+        std.tasks.Task.join_ok(move t)
+    }
+    let ev = canal.sacar()
+    bmsql.motor.Canal.close(move canal)
+    for e in ev {
+        if e is .Mensaje { base, tipo, texto } { if tipo == .Error { std.sys.Stdio.eprintln("        [$base] $texto") } }
+    }
+    Corrida { eventos: move ev, ms: (std.perf.now_ns() - t0) / 1_000_000 }
+}
+
+priv fn fases(c: Corrida, f: bmsql.motor.Fase) -> u64 {
+    let n: u64 = 0
+    for e in c.eventos { if e is .Estado { fase, .. } { if fase == f { n += 1 } } }
+    n
+}
+
+priv fn pasos(c: Corrida, p: bmsql.motor.Paso) -> u64 {
+    let n: u64 = 0
+    for e in c.eventos { if e is .Paso { paso, .. } { if paso == p { n += 1 } } }
+    n
+}
+
+/// Corre en modo Todas y contesta la pregunta por filas distintas.
+priv fn contestar(ds: Vec<bmsql.motor.Destino>, g: bmsql.motor.Guion, confirmar: bool) -> (bool, bool) needs { bmsql.odbc.Api, std.tasks.Tasks } {
+    let canal = bmsql.motor.Canal.new()
+    let p = bmsql.motor.Pedido { modo: .Todas, destinos: ds.clone(), guiones: [g.clone()], paralelo: 4 }
+    let pregunto = false
+    let rechazo = false
+    scope {
+        let t = fork { bmsql.motor.correr(canal, p) }
+        let f = std.sync.WaitFlag.new()
+        let fin = false
+        while !fin {
+            for e in canal.sacar() {
+                if e is .Pregunta { pregunto = true; canal.responder(confirmar) }
+                if e is .Fin { rechazada, .. } { fin = true; rechazo = rechazada }
+            }
+            let _ = f.wait_timeout(20_000_000)
+        }
+        std.sync.WaitFlag.close(move f)
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.motor.Canal.close(move canal)
+    (pregunto, rechazo)
+}
+
+priv fn dice(c: Corrida, t: str) -> bool {
+    for e in c.eventos { if e is .Mensaje { texto, .. } { if texto.contains(t) { return true } } }
+    false
+}
+
+priv fn probar(mut c: Cuenta, sa: str, pg: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let ds: Vec<bmsql.motor.Destino> = []
+    for i in 1..=3u64 {
+        let _ = uno("$sa;Database=master", "IF DB_ID('bm_$i') IS NOT NULL BEGIN ALTER DATABASE bm_$i SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE bm_$i END")
+        let _ = uno("$sa;Database=master", "CREATE DATABASE bm_$i")
+        let cad = "$sa;Database=bm_$i"
+        let _ = uno(cad, "CREATE TABLE clientes (id int primary key, nombre nvarchar(50))")
+        let _ = uno(cad, "INSERT clientes VALUES (1, N'Muñoz'), (2, N'日本 Ω')")
+        ds.push(bmsql.motor.Destino { base: i - 1, motor: .SqlServer, cadena: move cad })
+    }
+    for i in 1..=2u64 {
+        let _ = uno("$pg;Database=postgres", "DROP DATABASE IF EXISTS bm_$i WITH (FORCE)")
+        let _ = uno("$pg;Database=postgres", "CREATE DATABASE bm_$i")
+        let cad = "$pg;Database=bm_$i"
+        let _ = uno(cad, "CREATE TABLE clientes (id int primary key, nombre varchar(50))")
+        let _ = uno(cad, "INSERT INTO clientes VALUES (1, 'Muñoz'), (2, '日本 Ω')")
+        ds.push(bmsql.motor.Destino { base: i + 2, motor: .Postgres, cadena: move cad })
+    }
+    let filas = "SELECT count(*) FROM clientes"
+    let alta = guion("alta.sql", "INSERT INTO clientes VALUES (3, 'Peña');\nUPDATE clientes SET nombre = 'x' WHERE id = 99;\nINSERT INTO clientes VALUES (4, 'Núñez');")
+    let lee = guion("lee.sql", "SELECT id, nombre FROM clientes ORDER BY id")
+
+    std.sys.Stdio.eprintln("Validar en 5 bases de dos motores")
+    let r = correr(ds, .Validar, [alta.clone(), para(.SqlServer, "lotes.sql", "PRINT 'hola ñ'\nGO\nCREATE PROCEDURE dbo.p AS SELECT 1\nGO\nEXEC dbo.p"), lee.clone()], 0)
+    ver(mut c, "5 correctas", fases(r, .Correcta) == 5)
+    ver(mut c, "llega el PRINT con ñ", dice(r, "hola ñ"))
+    let celda = false
+    for e in r.eventos { if e is .Tabla { tabla, .. } { if tabla.filas.len() == 4 { if tabla.filas[1][1] == "日本 Ω" && tabla.filas[0][1] == "Muñoz" { celda = true } else { std.sys.Stdio.eprintln("        ${tabla.filas[0][1]} ${tabla.filas[1][1]}") } } } }
+    ver(mut c, "datos con acentos y otros alfabetos", celda)
+    let quedan = true
+    for d in ds { if uno(d.cadena, filas) != "2" { quedan = false } }
+    ver(mut c, "nada quedó aplicado", quedan)
+    ver(mut c, "el procedimiento no existe", uno(ds[0].cadena, "SELECT COUNT(*) FROM sys.procedures") == "0")
+
+    std.sys.Stdio.eprintln("Volver atrás en todas: la base 3 falla")
+    let _ = uno(ds[2].cadena, "INSERT clientes VALUES (4, N'choca')")
+    r = correr(ds, .Todas, [alta.clone()], 0)
+    ver(mut c, "ninguna aplicada", fases(r, .Aplicada) == 0)
+    let sin = true
+    for i in 0..5u64 { if uno(ds[i].cadena, filas) != (if i == 2 { "3" } else { "2" }) { sin = false } }
+    ver(mut c, "todas como estaban", sin)
+
+    std.sys.Stdio.eprintln("Volver atrás solo en la que falla")
+    r = correr(ds, .PorBase, [alta.clone()], 0)
+    ver(mut c, "4 aplicadas y 1 con error", fases(r, .Aplicada) == 4 && fases(r, .Error) == 1)
+    let mezcla = true
+    for i in 0..5u64 { if uno(ds[i].cadena, filas) != (if i == 2 { "3" } else { "4" }) { mezcla = false } }
+    ver(mut c, "cambios solo en las 4", mezcla)
+
+    std.sys.Stdio.eprintln("Aplicar en todas")
+    r = correr(ds, .Todas, [guion("baja.sql", "DELETE FROM clientes WHERE id = 1")], 0)
+    ver(mut c, "5 aplicadas", fases(r, .Aplicada) == 5)
+    ver(mut c, "la baja quedó", uno(ds[4].cadena, "SELECT count(*) FROM clientes WHERE id = 1") == "0")
+
+    std.sys.Stdio.eprintln("Errores escondidos")
+    r = correr(ds, .Validar, [guion("e.sql", "UPDATE clientes SET nombre = 'x' WHERE id = 99;\nSELECT 1 AS a;\nSELECT * FROM no_existe;")], 0)
+    ver(mut c, "error después de un UPDATE sin filas", fases(r, .Error) == 5)
+    let sql: Vec<bmsql.motor.Destino> = [ds[0].clone()]
+    r = correr(sql, .Validar, [guion("linea.sql", "SELECT 1\nGO\n\nSELECT 2\nSELECT 1/0")], 0)
+    ver(mut c, "número de línea del archivo", dice(r, "linea.sql, línea 5"))
+    r = correr(sql, .Validar, [guion("c.sql", "EXEC('COM' + 'MIT')")], 0)
+    ver(mut c, "descubre un COMMIT oculto", dice(r, "cerró la transacción"))
+    ver(mut c, "no promete que quedó sin cambios", fases(r, .Dudosa) == 1)
+    r = correr(sql, .Validar, [guion("c.sql", "EXEC('COM' + 'MIT')\nSELECT * FROM no_existe")], 0)
+    ver(mut c, "COMMIT oculto y después otro error", fases(r, .Dudosa) == 1)
+    r = correr(sql, .Validar, [guion("x.sql", "SET XACT_ABORT ON\nDELETE FROM clientes\nSELECT 1/0")], 0)
+    ver(mut c, "error común con XACT_ABORT no alarma", fases(r, .Error) == 1 && fases(r, .Dudosa) == 0)
+    r = correr(sql, .Validar, [guion("y.sql", "EXEC('COMMIT; SELECT 1/0')")], 0)
+    ver(mut c, "error adentro del mismo EXEC que confirmó", fases(r, .Dudosa) == 1)
+    r = correr(sql, .Validar, [guion("z.sql", "EXEC('ROLL' + 'BACK')")], 0)
+    ver(mut c, "ROLLBACK oculto: error sin alarma", fases(r, .Error) == 1 && fases(r, .Dudosa) == 0)
+    let pgs: Vec<bmsql.motor.Destino> = [ds[3].clone()]
+    r = correr(pgs, .Validar, [guion("f.sql", "CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN RAISE NOTICE 'aviso; con ;'; RETURN 1; END; $$$$ LANGUAGE plpgsql;\nSELECT f();")], 0)
+    ver(mut c, "función de Postgres con ; adentro", fases(r, .Correcta) == 1)
+    ver(mut c, "llega el NOTICE", dice(r, "aviso; con ;"))
+
+    std.sys.Stdio.eprintln("Sin conexión en una base")
+    let roto = ds.clone()
+    roto.push(bmsql.motor.Destino { base: 5, motor: .SqlServer, cadena: "$sa;Database=no_existe" })
+    r = correr(roto, .Todas, [guion("baja.sql", "DELETE FROM clientes")], 0)
+    ver(mut c, "no se aplicó en ninguna", fases(r, .Aplicada) == 0 && uno(ds[0].cadena, filas) != "0")
+
+    ver(mut c, "ni siquiera empezó", fases(r, .Ejecutando) == 0 && fases(r, .SinConexion) == 1)
+
+    std.sys.Stdio.eprintln("Comprobar")
+    r = correr(ds, .Comprobar, [], 0)
+    ver(mut c, "5 conectadas", fases(r, .Conectada) == 5)
+    let fichas: u64 = 0
+    for e in r.eventos { if e is .Ficha { version, mb, permisos, backup, .. } { if mb > 0 && permisos == "lectura y estructura" { fichas += 1 }; std.sys.Stdio.eprintln("        $version, $mb MB, $permisos, backup $backup") } }
+    ver(mut c, "datos de las 5", fichas == 5)
+
+    std.sys.Stdio.eprintln("Filas distintas a las de la validación")
+    let _ = uno(ds[0].cadena, "INSERT clientes VALUES (50, N'extra')")
+    let dos: Vec<bmsql.motor.Destino> = [ds[0].clone(), ds[3].clone()]
+    dos[0].previas = [0]
+    dos[1].previas = [1]
+    let baja = guion("d.sql", "DELETE FROM clientes WHERE id IN (2, 50)")
+    let antes = uno(ds[0].cadena, filas)
+    let (preg, rech) = contestar(dos, baja, false)
+    ver(mut c, "pregunta y vuelve atrás", preg && rech && uno(ds[0].cadena, filas) == antes)
+    let (preg2, rech2) = contestar(dos, baja, true)
+    ver(mut c, "pregunta y confirma igual", preg2 && !rech2 && uno(ds[0].cadena, "SELECT count(*) FROM clientes WHERE id IN (2, 50)") == "0")
+    dos[0].previas = [0]
+    dos[1].previas = [-1]
+    let (preg3, _) = contestar(dos, baja, false)
+    ver(mut c, "si coinciden no pregunta", !preg3)
+
+    std.sys.Stdio.eprintln("Saltear lo ya ejecutado")
+    dos[0].hechos = [true]
+    dos[1].hechos = [false]
+    dos[0].previas = []
+    dos[1].previas = []
+    r = correr(dos, .PorBase, [guion("h.sql", "INSERT INTO clientes VALUES (77, 'h')")], 0)
+    ver(mut c, "una salteada y una aplicada", fases(r, .Hecha) == 1 && fases(r, .Aplicada) == 1 && pasos(r, .Hecho) == 1 && uno(ds[0].cadena, "SELECT count(*) FROM clientes WHERE id = 77") == "0")
+
+    std.sys.Stdio.eprintln("Detener")
+    let lento: Vec<bmsql.motor.Guion> = [guion("b.sql", "DELETE FROM clientes"), para(.SqlServer, "w.sql", "WAITFOR DELAY '00:00:25'"), para(.Postgres, "w.sql", "SELECT pg_sleep(25)")]
+    r = correr(ds, .PorBase, lento, 1500)
+    ver(mut c, "corta en ${r.ms} ms", r.ms < 6000)
+    ver(mut c, "canceladas y sin cambios", fases(r, .Aplicada) == 0 && uno(ds[0].cadena, filas) != "0" && uno(ds[3].cadena, filas) != "0")
+    r = correr(sql, .PorBase, [guion("c.sql", "EXEC('COM' + 'MIT')\nWAITFOR DELAY '00:00:25'")], 1000)
+    ver(mut c, "detener después de un COMMIT oculto avisa", fases(r, .Dudosa) == 1 && fases(r, .Cancelada) == 0)
+
+    std.sys.Stdio.eprintln("Falla una sola: las demás no cuentan como error (40 veces)")
+    let _ = uno(ds[1].cadena, "INSERT clientes VALUES (900, N'choca')")
+    let tres: Vec<bmsql.motor.Destino> = [ds[0].clone(), ds[1].clone(), ds[2].clone()]
+    let de_mas: u64 = 0
+    let aplicadas: u64 = 0
+    for _ in 0..40u64 {
+        r = correr(tres, .Todas, [guion("uno.sql", "INSERT INTO clientes VALUES (900, N'x')")], 0)
+        if fases(r, .Error) != 1 { de_mas += 1 }
+        aplicadas += fases(r, .Aplicada)
+    }
+    ver(mut c, "un solo error por corrida ($de_mas mal)", de_mas == 0)
+    ver(mut c, "ninguna aplicada", aplicadas == 0)
+}
+
+priv fn todo() -> u8 needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let sa = std.sys.Env.var("BMSQL_A") ?? ""
+    let pg = std.sys.Env.var("BMSQL_B") ?? ""
+    let c = Cuenta { mal: 0 }
+    probar(mut c, sa, pg)
+    std.sys.Stdio.eprintln(if c.mal == 0 { "TODO BIEN" } else { "FALLARON ${c.mal}" })
+    if c.mal == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bmsql.odbc.Api, std.tasks.Tasks = std.tasks.PoolTasks } { todo() }
+}

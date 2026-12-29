@@ -1,0 +1,311 @@
+/// Zona de abajo: corridas, dónde se ejecutó, mensajes, resultados, estado y comparación.
+namespace bmsql.ventana
+
+const ANCHO_CORRIDAS: f32 = 210.0
+const ANCHO_EN: f32 = 230.0
+
+priv fn salida(s: Estado, t: Tema, mut v: ui.View<Msg>, w: f32, alto: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), radius: 6.0, clip_children: true })
+    v.row("salida", ui.Box { w: fijo(w), h: fijo(alto), style: st }) { mut v =>
+        corridas(s, t, mut v, alto)
+        borde(mut v, t, "b1", alto)
+        ejecutado_en(s, t, mut v, alto)
+        borde(mut v, t, "b2", alto)
+        detalle(s, t, mut v, w - ANCHO_CORRIDAS - ANCHO_EN - 4.0, alto)
+    }
+}
+
+priv fn borde(mut v: ui.View<Msg>, t: Tema, key: str, alto: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.line) })
+    v.rect(key, ui.Box { w: fijo(1.0), h: fijo(alto), style: st })
+}
+
+priv fn icono(mut v: ui.View<Msg>, t: Tema, key: str, x: bmsql.corrida.Tono) { v.system_symbol(key, icono_tono(x), 16.0, 12.0, 0u8, .Color { color: t.tono(x) }) }
+
+priv fn corridas(s: Estado, t: Tema, mut v: ui.View<Msg>, alto: f32) {
+    v.col("corridas", ui.Box { w: fijo(ANCHO_CORRIDAS), h: fijo(alto) }) { mut v =>
+        franja(mut v, t, "t", FRANJA) { mut v =>
+            negrita(mut v, "t", "Corridas", t.ink)
+            v.space()
+            boton_icono(mut v, t, "borrar", "Borrar corrida", "xmark", .Plano, !s.corriendo && s.corridas.len() > 0, .CorridaBorrar)
+        }
+        raya(mut v, t, "r")
+        if s.corridas.len() == 0 { vacio(mut v, t, "Sin corridas todavía.", ANCHO_CORRIDAS); return }
+        // Los scripts de la corrida elegida se muestran debajo de ella.
+        let hijos = s.corridas[s.ver].guiones.len()
+        rodante(mut v, t, "lista", s, R_CORRIDAS, s.corridas.len() + hijos, alto - FRANJA - 3.0, FILA) { mut v, k =>
+            if k > s.ver && k <= s.ver + hijos {
+                let g = k - s.ver - 1
+                let elegida = s.filtro == .Some(g)
+                let st = v.style(ui.Style { bg: .Some(if elegida { t.sel } else { t.pane }), hover_bg: .Some(if elegida { t.sel } else { t.hov }), pad: ui.Insets { left: 24.0, right: 4.0, top: 0.0, bottom: 0.0 } })
+                v.row_at("g", g, ui.Box { h: fijo(FILA), align: .Center, gap: 6.0, style: st }) { mut v =>
+                    v.on_click(.CorridaFiltro(g))
+                    v.describe_label("Ver solo ${s.corridas[s.ver].guiones[g].nombre}")
+                    icono(mut v, t, "i", s.corridas[s.ver].guion(g))
+                    celda(mut v, "n", s.corridas[s.ver].guiones[g].nombre, ANCHO_CORRIDAS - 66.0, t.ink, ui.FACE_REGULAR, false)
+                }
+                return
+            }
+            let i = if k > s.ver { k - hijos } else { k }
+            let c = s.corridas[i]
+            let elegida = i == s.ver && s.filtro is .None
+            let st = v.style(ui.Style { bg: .Some(if elegida { t.sel } else { t.pane }), hover_bg: .Some(if elegida { t.sel } else { t.hov }), pad: ui.Insets { left: 8.0, right: 4.0, top: 0.0, bottom: 0.0 } })
+            v.row_at("c", s.corridas.len() - i, ui.Box { h: fijo(FILA), align: .Center, gap: 6.0, style: st }) { mut v =>
+                v.on_click(.CorridaVer(i))
+                v.describe_label("${c.clase.nombre()} ${c.hora}: ${c.texto}")
+                icono(mut v, t, "i", if !c.termino { .Activo } else if c.grave { .Mal } else { .Bien })
+                celda(mut v, "n", "${c.clase.nombre()} ${c.hora}", ANCHO_CORRIDAS - 50.0, t.ink, ui.FACE_SEMIBOLD, false)
+            }
+        }
+    }
+}
+
+priv fn ejecutado_en(s: Estado, t: Tema, mut v: ui.View<Msg>, alto: f32) {
+    v.col("en", ui.Box { w: fijo(ANCHO_EN), h: fijo(alto) }) { mut v =>
+        let hay = s.ver < s.corridas.len()
+        let n: u64 = 0
+        if hay { for x in s.corridas[s.ver].visible { if x { n += 1 } } }
+        franja(mut v, t, "t", FRANJA) { mut v =>
+            casilla(mut v, t, "c", "Mostrar todas", if !hay || n == 0 { .No } else if s.corridas[s.ver].todas_visibles() { .Si } else { .Media }, hay, .EnTodas)
+            v.spacer("e", fijo(3.0), fijo(1.0))
+            negrita(mut v, "t", "Ejecutado en", t.ink)
+        }
+        raya(mut v, t, "r")
+        if !hay { return }
+        rodante(mut v, t, "lista", s, R_EN, s.corridas[s.ver].bases.len(), alto - FRANJA - 3.0, FILA) { mut v, i =>
+            let c = s.corridas[s.ver]
+            let (que, tono) = bmsql.corrida.de_fase(c.fases[i])
+            let st = v.style(ui.Style { hover_bg: .Some(t.hov), pad: ui.Insets { left: 8.0, right: 4.0, top: 0.0, bottom: 0.0 } })
+            v.row_ix(i, ui.Box { h: fijo(FILA), align: .Center, gap: 6.0, style: st }) { mut v =>
+                v.on_click(.EnSolo(i))
+                v.describe_label("Ver solo ${c.bases[i].completo()}: $que")
+                casilla(mut v, t, "c", "Mostrar ${c.bases[i].completo()}", marca(c.visible[i]), true, .EnIncluir(i))
+                icono(mut v, t, "i", tono)
+                cilindro(mut v, "m", c.bases[i].motor)
+                celda(mut v, "n", c.bases[i].nombre, ANCHO_EN - 98.0, if c.visible[i] { t.ink } else { t.dim }, ui.FACE_REGULAR, false)
+            }
+        }
+    }
+}
+
+priv fn solapa(mut v: ui.View<Msg>, t: Tema, k: u64, rotulo: str, elegida: bool) {
+    let f = ui.Font.sized(13.0, if elegida { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let w = v.measure_text(rotulo, f) + 22.0
+    v.stack("s$k", ui.Box { w: fijo(w), h: fijo(FRANJA) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, text_align: .Some(.Center), pad: ui.Insets { top: centro(FRANJA), left: 0.0, right: 0.0, bottom: centro(FRANJA) }, focus_for: id })
+        v.button_box("b", rotulo, .Fill, .Fill, st, .Pestania(k))
+        v.describe(if elegida { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if elegida {
+            v.col("l", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                v.spacer("a", fijo(1.0), fijo(FRANJA - 2.0))
+                let raya_st = v.style(ui.Style { bg: .Some(t.acc) })
+                v.rect("r", ui.Box { w: fijo(w), h: fijo(2.0), style: raya_st })
+            }
+        }
+    }
+}
+
+priv fn detalle(s: Estado, t: Tema, mut v: ui.View<Msg>, w: f32, alto: f32) {
+    v.col("detalle", ui.Box { w: fijo(w), h: fijo(alto) }) { mut v =>
+        let filas: u64 = 0
+        for g in s.grupos { filas += g.filas }
+        let hay = s.ver < s.corridas.len()
+        let compara = s.con_comparacion()
+        franja(mut v, t, "t", FRANJA) { mut v =>
+            solapa(mut v, t, 0, "Mensajes", s.pestania == 0)
+            solapa(mut v, t, 1, if filas > 0 { "Resultados ($filas)" } else { "Resultados" }, s.pestania == 1)
+            solapa(mut v, t, 2, "Estado", s.pestania == 2)
+            if compara {
+                let d = bmsql.corrida.distintas(s.corridas[s.ver].comparacion())
+                solapa(mut v, t, 3, if d > 0 { "Comparación ($d)" } else { "Comparación" }, s.pestania == 3)
+            }
+            v.space()
+            // Con poco lugar, Resultados deja el espacio a sus propias opciones.
+            let chico = w < 790.0
+            if hay && !(chico && s.pestania == 1) { if s.corridas[s.ver].termino { boton_de(mut v, t, "informe", "Informe…", "", "", .Comun, true, 28.0, .Informe) } }
+            if s.pestania == 1 {
+                desplegable(mut v, s, t, "formato", "Formato", .Formato, 106.0, true, ["Cuadrícula", "Texto"], if s.en_texto { 1 } else { 0 }) { i => Msg.Formato(i == 1) }
+                if chico { casilla(mut v, t, "base", "Incluir base", marca(s.con_base), true, .ConBase) } else { opcion(mut v, t, "base", "Incluir base", marca(s.con_base), true, .ConBase) }
+                boton_de(mut v, t, "exportar", "Exportar…", "", "", .Comun, filas > 0, 28.0, .Exportar)
+            }
+        }
+        raya(mut v, t, "r")
+        let queda = alto - FRANJA - 3.0
+        if !hay { vacio(mut v, t, "Validá o ejecutá para ver acá los mensajes y resultados de cada base, a medida que llegan.", w); return }
+        match s.pestania {
+            1 => resultados(s, t, mut v, w, queda)
+            2 => matriz(s, t, mut v, w, queda)
+            3 => comparacion(s, t, mut v, w, queda)
+            _ => mensajes(s, t, mut v, w, queda)
+        }
+    }
+}
+
+priv fn mensajes(s: Estado, t: Tema, mut v: ui.View<Msg>, w: f32, alto: f32) {
+    let c = s.corridas[s.ver]
+    rodante(mut v, t, "mensajes", s, R_MENSAJES, s.partes.len(), alto, 20.0) { mut v, i =>
+        let p = s.partes[i]
+        let m = c.mensajes[p.mensaje]
+        let primera = p.desde == 0
+        let mal = m.tipo == .Error
+        let st = v.style(ui.Style { bg: .Some(if mal { t.errb } else { t.pane }), pad: ui.Insets.xy(8.0, 0.0) })
+        v.row_ix(i, ui.Box { h: fijo(20.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+            celda(mut v, "h", if primera { m.hora } else { "" }, 66.0, if mal { t.err } else { t.dim }, ui.FACE_MONO, false)
+            celda(mut v, "b", if primera && m.base < c.bases.len() { c.bases[m.base].nombre } else { "" }, 150.0, if mal { t.err } else { t.ink }, ui.FACE_MONO, false)
+            celda(mut v, "t", m.texto[p.desde..p.hasta], std.num.max(w - 276.0, 40.0), if mal { t.err } else if m.tipo == .Salida { t.acc } else { t.ink }, ui.FACE_REGULAR, false)
+            if mal && m.base < c.bases.len() {
+                v.on_click(.IrError(p.mensaje))
+                if primera { v.describe_label("Ir al error de ${c.bases[m.base].nombre}") }
+            }
+        }
+    }
+}
+
+priv fn resultados(s: Estado, t: Tema, mut v: ui.View<Msg>, w: f32, alto: f32) {
+    if s.datos.len() == 0 {
+        let c = s.corridas[s.ver]
+        vacio(mut v, t, if c.filas > 0 && c.tablas.len() == 0 { "Las filas de esta corrida ya no están en memoria." } else { "No hay filas para mostrar." }, w)
+        return
+    }
+    let c = s.corridas[s.ver]
+    let cara = if s.en_texto { ui.FACE_MONO } else { ui.FACE_REGULAR }
+    let por_letra: f32 = if s.en_texto { 7.0 } else { 7.2 }
+    // Ancho de la columna Base, igual para todas las tablas.
+    let base_w: f32 = 0.0
+    if s.con_base { for b in c.bases { base_w = std.num.max(base_w, bmsql.corrida.letras(b.completo()).to_f32() * por_letra + 18.0) }; base_w = std.num.min(base_w, 300.0) }
+    let total: f32 = 0.0
+    for g in s.grupos {
+        let x = base_w
+        for a in g.anchos { x += ancho_columna(a, por_letra) }
+        total = std.num.max(total, x + 24.0)
+    }
+    let sobra = total > w
+    rodante(mut v, t, "datos", s, R_DATOS, s.datos.len(), alto - (if sobra { 12.0 } else { 0.0 }), 24.0) { mut v, i =>
+        let d = s.datos[i]
+        let g = s.grupos[d.grupo]
+        if d.clase == .Titulo {
+            let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+            v.row_ix(i, ui.Box { h: fijo(24.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+                negrita(mut v, "t", c.guiones[g.guion].nombre, t.ink)
+                texto(mut v, "n", "${cuantas(g.filas, "fila", "filas")}${if g.cortada { ", se muestran las primeras" } else { "" }}", if g.cortada { t.warn } else { t.dim })
+            }
+            return
+        }
+        let cabeza = d.clase == .Cabecera
+        let st = v.style(ui.Style { bg: .Some(if cabeza { t.sub } else { t.pane }), hover_bg: .Some(if cabeza { t.sub } else { t.hov }) })
+        v.col_at("f", i, ui.Box { h: fijo(24.0), style: st }) { mut v =>
+            v.row("c", ui.Box { h: fijo(23.0), align: .Center }) { mut v =>
+                let x: f32 = 0.0
+                // La base queda fija a la izquierda; las demás columnas se corren de a una.
+                let pasar = std.num.min(s.lado[R_DATOS], std.num.max(total - w, 0.0))
+                if s.con_base {
+                    let tb = match d.clase { .Cabecera => "Base", .Raya => "-".repeat(((base_w - 18.0) / por_letra).to_u64()), _ => c.bases[c.tablas[d.tabla].base].completo() }
+                    casillero(mut v, t, "b", tb, base_w, if cabeza { ui.FACE_SEMIBOLD } else { cara }, s.en_texto, t.ink)
+                    x += base_w
+                }
+                for k in 0..g.anchos.len() {
+                    let a = ancho_columna(g.anchos[k], por_letra)
+                    if pasar >= a && k + 1 < g.anchos.len() { pasar -= a; continue }
+                    pasar = 0.0
+                    if x > w { break }
+                    let tx = match d.clase { .Cabecera => if g.columnas[k].len() == 0 { "(sin nombre)" } else { g.columnas[k].clone() }, .Raya => "-".repeat(((a - 18.0) / por_letra).to_u64()), _ => bmsql.corrida.plana(c.tablas[d.tabla].datos.filas[d.fila][k]) }
+                    casillero(mut v, t, "c$k", tx, a, if cabeza { ui.FACE_SEMIBOLD } else { cara }, s.en_texto, if d.clase == .Fila && tx == "NULL" { t.dim } else { t.ink })
+                    x += a
+                }
+            }
+            if !s.en_texto { raya(mut v, t, "r") }
+        }
+    }
+    if sobra { barra_h(mut v, t, s, R_DATOS, total, w) }
+}
+
+fn ancho_columna(letras_max: u64, por_letra: f32) -> f32 { std.num.min(letras_max, 60).to_f32() * por_letra + 18.0 }
+
+priv fn casillero(mut v: ui.View<Msg>, t: Tema, key: str, tx: str, w: f32, cara: u8, sin_raya: bool, c: ui.Color) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    v.row(key, ui.Box { w: fijo(w), h: fijo(23.0), align: .Center, style: st }) { mut v =>
+        celda(mut v, "t", tx, w - 10.0, c, cara, false)
+        if !sin_raya { v.space(); borde(mut v, t, "r", 23.0) }
+    }
+}
+
+priv fn matriz(s: Estado, t: Tema, mut v: ui.View<Msg>, w: f32, alto: f32) {
+    let c = s.corridas[s.ver]
+    let filas: Vec<u64> = []
+    for i in 0..c.bases.len() { if c.visible[i] { filas.push(i) } }
+    let cols: Vec<u64> = []
+    for g in 0..c.guiones.len() { if s.filtro is .None || s.filtro == .Some(g) { cols.push(g) } }
+    let cg: f32 = 150.0
+    // Sin scripts, como al comprobar, se muestra el estado de la base.
+    let cb = limitar(w - std.num.max(cols.len(), 1).to_f32() * cg - 14.0, 180.0, 340.0)
+    let total = cb + cols.len().to_f32() * cg + 14.0
+    let salta = std.num.min((s.lado[R_ESTADO] / cg).to_u64(), std.num.max(cols.len(), 1) - 1)
+    let cabeza = v.style(ui.Style { bg: .Some(t.sub) })
+    v.row("cabeza", ui.Box { h: fijo(26.0), align: .Center, style: cabeza }) { mut v =>
+        casillero(mut v, t, "b", "Base", cb, ui.FACE_SEMIBOLD, false, t.ink)
+        if cols.len() == 0 { casillero(mut v, t, "e", "Estado", cg, ui.FACE_SEMIBOLD, false, t.ink) }
+        for k in salta..cols.len() { casillero(mut v, t, "g$k", c.guiones[cols[k]].nombre, cg, ui.FACE_SEMIBOLD, false, t.ink) }
+    }
+    raya(mut v, t, "rc")
+    let sobra = total > w
+    rodante(mut v, t, "estado", s, R_ESTADO, filas.len(), alto - 27.0 - (if sobra { 12.0 } else { 0.0 }), 24.0) { mut v, i =>
+        let b = filas[i]
+        v.col_at("f", b, ui.Box { h: fijo(24.0) }) { mut v =>
+            v.row("c", ui.Box { h: fijo(23.0), align: .Center }) { mut v =>
+                casillero(mut v, t, "b", c.bases[b].completo(), cb, ui.FACE_REGULAR, false, t.ink)
+                if cols.len() == 0 { let (que, tono) = bmsql.corrida.de_fase(c.fases[b]); casillero(mut v, t, "e", que, cg, ui.FACE_REGULAR, false, t.tono(tono)) }
+                for k in salta..cols.len() {
+                    let (que, tono) = c.celda(b, cols[k])
+                    casillero(mut v, t, "g$k", que, cg, ui.FACE_REGULAR, false, t.tono(tono))
+                }
+            }
+            raya(mut v, t, "r")
+        }
+    }
+    if sobra { barra_h(mut v, t, s, R_ESTADO, total, w) }
+}
+
+priv fn comparacion(s: Estado, t: Tema, mut v: ui.View<Msg>, w: f32, alto: f32) {
+    let c = s.corridas[s.ver]
+    let d: Vec<bmsql.corrida.Dif> = []
+    for x in c.comparacion() { if c.visible[x.base] && (s.filtro is .None || s.filtro == .Some(x.guion)) { d.push(x) } }
+    let n = bmsql.corrida.distintas(d)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("titulo", ui.Box { h: fijo(28.0), align: .Center, style: st }) { mut v =>
+        negrita(mut v, "t", if n == 0 { "Las filas afectadas coinciden con la validación" } else { "${cuantas(n, "diferencia", "diferencias")} entre lo validado y lo ejecutado" }, if n == 0 { t.ok } else { t.warn })
+    }
+    diferencias(mut v, s, t, R_COMPARACION, d, w, alto - 28.0)
+}
+
+/// Tabla de filas afectadas al validar y al ejecutar.
+fn diferencias(mut v: ui.View<Msg>, s: Estado, t: Tema, que: u64, d: Vec<bmsql.corrida.Dif>, w: f32, alto: f32) {
+    let c = s.corridas[if que == R_DIFIEREN { 0 } else { s.ver }]
+    let cn: f32 = 100.0
+    let cb = (w - cn * 3.0 - 14.0) * 0.52
+    let cg = (w - cn * 3.0 - 14.0) * 0.48
+    let cabeza = v.style(ui.Style { bg: .Some(t.sub) })
+    v.row("cabeza", ui.Box { h: fijo(26.0), align: .Center, style: cabeza }) { mut v =>
+        casillero(mut v, t, "b", "Base", cb, ui.FACE_SEMIBOLD, false, t.ink)
+        casillero(mut v, t, "g", "Script", cg, ui.FACE_SEMIBOLD, false, t.ink)
+        casillero(mut v, t, "a", "Al validar", cn, ui.FACE_SEMIBOLD, false, t.ink)
+        casillero(mut v, t, "e", "Al ejecutar", cn, ui.FACE_SEMIBOLD, false, t.ink)
+        casillero(mut v, t, "d", "Diferencia", cn, ui.FACE_SEMIBOLD, false, t.ink)
+    }
+    raya(mut v, t, "rc")
+    rodante(mut v, t, "filas", s, que, d.len(), alto - 27.0, 24.0) { mut v, i =>
+        v.col_at("f", i, ui.Box { h: fijo(24.0) }) { mut v =>
+            v.row("c", ui.Box { h: fijo(23.0), align: .Center }) { mut v =>
+                let x = d[i]
+                let otra = x.antes != x.ahora
+                casillero(mut v, t, "b", c.bases[x.base].completo(), cb, ui.FACE_REGULAR, false, t.ink)
+                casillero(mut v, t, "g", c.guiones[x.guion].nombre, cg, ui.FACE_REGULAR, false, t.ink)
+                casillero(mut v, t, "a", "${x.antes}", cn, ui.FACE_REGULAR, false, t.ink)
+                casillero(mut v, t, "e", "${x.ahora}", cn, ui.FACE_REGULAR, false, t.ink)
+                casillero(mut v, t, "d", if !otra { "igual" } else if x.ahora > x.antes { "+${x.ahora - x.antes}" } else { "${x.ahora - x.antes}" }, cn, ui.FACE_REGULAR, false, if otra { t.warn } else { t.dim })
+            }
+            raya(mut v, t, "r")
+        }
+    }
+}

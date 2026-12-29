@@ -1,0 +1,273 @@
+/// Analiza scripts sin ejecutarlos: separa los lotes de `GO`, detecta sentencias que romperían la
+/// transacción y avisa de las riesgosas. Ignora comentarios, textos e identificadores entre comillas.
+namespace bmsql.texto
+
+@derive(Copy, Eq, std.Json) pub enum Motor { SqlServer, Postgres, MySql }
+
+pub const MOTORES: [Motor; 3] = [.SqlServer, .Postgres, .MySql]
+
+pub fn Motor.nombre(m: Motor) -> str { match m { .SqlServer => "SQL Server", .Postgres => "PostgreSQL", .MySql => "MySQL" } }
+
+pub struct Lote { pub sql: str, pub linea: u64, pub veces: u64 }
+pub struct Nota { pub linea: u64, pub texto: str }
+pub struct Analisis { pub lotes: Vec<Lote>, pub avisos: Vec<Nota>, pub bloqueos: Vec<Nota> }
+
+priv struct Palabra { t: str, linea: u64 }
+
+/// Tramo de un texto SQL, para colorear.
+@derive(Copy, Eq) pub enum Clase { Normal, Comentario, Cadena, Clave, Numero }
+
+priv fn de_palabra(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '@' || b == '#' || b == '$' || b >= 128
+}
+
+/// Desde `i` (después de la apertura) hasta pasar el cierre `fin`, que se escapa duplicándolo.
+priv fn saltar(s: str, i: u64, fin: u8, barra: bool) -> u64 {
+    let p = i
+    while p < s.len() {
+        let b = s.byte(p)
+        if barra && b == '\\' { p += 2; continue }
+        if b == fin {
+            if p + 1 < s.len() && s.byte(p + 1) == fin { p += 2; continue }
+            return p + 1
+        }
+        p += 1
+    }
+    s.len()
+}
+
+priv fn saltar_bloque(s: str, i: u64) -> u64 {
+    let p = i
+    let nivel: u64 = 1
+    while p + 1 < s.len() {
+        if s.byte(p) == '*' && s.byte(p + 1) == '/' {
+            nivel -= 1
+            p += 2
+            if nivel == 0 { return p }
+        } else if s.byte(p) == '/' && s.byte(p + 1) == '*' { nivel += 1; p += 2 } else { p += 1 }
+    }
+    s.len()
+}
+
+/// Largo de una marca `$etiqueta$` en `i`, o 0.
+priv fn marca_dolar(s: str, i: u64) -> u64 {
+    let p = i + 1
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '$' { return p + 1 - i }
+        if !de_palabra(b) || b == '@' || b == '#' || (p == i + 1 && b >= '0' && b <= '9') { return 0 }
+        p += 1
+    }
+    0
+}
+
+/// Si en `i` empieza un comentario o un texto, devuelve dónde termina; si no, devuelve `i`.
+priv fn opaco(s: str, i: u64, motor: Motor) -> u64 {
+    let b = s.byte(i)
+    let sig: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    if b == '-' && sig == '-' { return s.find_from("\n", i) ?? s.len() }
+    if b == '#' && motor == .MySql { return s.find_from("\n", i) ?? s.len() }
+    if b == '/' && sig == '*' { return saltar_bloque(s, i + 2) }
+    if b == '`' && motor == .MySql { return saltar(s, i + 1, '`', false) }
+    if b == '"' && motor == .MySql { return std.num.min(saltar(s, i + 1, '"', true), s.len()) }
+    if b == '\'' {
+        let con_barra = motor == .MySql || motor == .Postgres && i > 0 && (s.byte(i - 1) == 'E' || s.byte(i - 1) == 'e') && (i < 2 || !de_palabra(s.byte(i - 2)))
+        return std.num.min(saltar(s, i + 1, '\'', con_barra), s.len())
+    }
+    if b == '"' { return saltar(s, i + 1, '"', false) }
+    if b == '[' && motor == .SqlServer { return saltar(s, i + 1, ']', false) }
+    if b == '$' && motor == .Postgres && (i == 0 || !de_palabra(s.byte(i - 1))) {
+        let n = marca_dolar(s, i)
+        if n > 0 {
+            let cierre = s.find_from(s[i..i + n], i + n) ?? s.len()
+            return std.num.min(cierre + n, s.len())
+        }
+    }
+    i
+}
+
+priv fn contar_lineas(s: str, desde: u64, hasta: u64) -> u64 {
+    let n: u64 = 0
+    for i in desde..hasta { if s.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Reconoce una línea `GO` o `GO n`. Devuelve las veces, o 0 si no es un separador.
+priv fn linea_go(linea: str) -> u64 {
+    let corte = linea.find("--") ?? linea.len()
+    let t = std.text.ascii_upper_str(linea[0..corte].trim())
+    if t == "GO" || t == "GO;" { return 1 }
+    if !t.starts_with("GO ") && !t.starts_with("GO\t") { return 0 }
+    std.num.parse_u64(t[3..t.len()].trim()) ?? 0
+}
+
+priv fn solo_blanco(s: str) -> bool { s.trim().len() == 0 }
+
+pub fn lotes(s: str, motor: Motor) -> Vec<Lote> {
+    let out: Vec<Lote> = []
+    let inicio: u64 = 0
+    let linea_inicio: u64 = 1
+    let linea: u64 = 1
+    let i: u64 = 0
+    let al_comienzo = true
+    while i < s.len() {
+        if al_comienzo && motor == .SqlServer {
+            let fin = s.find_from("\n", i) ?? s.len()
+            let veces = linea_go(s[i..fin])
+            if veces > 0 {
+                let t = s[inicio..i].clone()
+                if !solo_blanco(t) { out.push(Lote { sql: move t, linea: linea_inicio, veces }) }
+                i = std.num.min(fin + 1, s.len())
+                linea += 1
+                inicio = i
+                linea_inicio = linea
+                continue
+            }
+        }
+        al_comienzo = false
+        let fin = opaco(s, i, motor)
+        if fin > i {
+            linea += contar_lineas(s, i, fin)
+            i = fin
+            continue
+        }
+        if s.byte(i) == '\n' { linea += 1; al_comienzo = true }
+        i += 1
+    }
+    let resto = s[inicio..s.len()].clone()
+    if !solo_blanco(resto) { out.push(Lote { sql: move resto, linea: linea_inicio, veces: 1 }) }
+    out
+}
+
+priv fn palabras(s: str, linea0: u64, motor: Motor) -> Vec<Palabra> {
+    let out: Vec<Palabra> = []
+    let linea = linea0
+    let i: u64 = 0
+    while i < s.len() {
+        let fin = opaco(s, i, motor)
+        if fin > i {
+            let b = s.byte(i)
+            if b == '"' || b == '[' || b == '`' { out.push(Palabra { t: "?", linea }) }
+            linea += contar_lineas(s, i, fin)
+            i = fin
+            continue
+        }
+        let b = s.byte(i)
+        if de_palabra(b) {
+            let j = i
+            while j < s.len() && de_palabra(s.byte(j)) { j += 1 }
+            out.push(Palabra { t: std.text.ascii_upper_str(s[i..j].clone()), linea })
+            i = j
+            continue
+        }
+        if b == '\n' { linea += 1 }
+        if b == ';' { out.push(Palabra { t: ";", linea }) }
+        if b == '(' { out.push(Palabra { t: "(", linea }) }
+        if b == ')' { out.push(Palabra { t: ")", linea }) }
+        i += 1
+    }
+    out
+}
+
+priv fn en(t: str, lista: [str]) -> bool {
+    for x in lista { if x == t { return true } }
+    false
+}
+
+const EMPIEZAN: [str; 20] = ["INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "IF", "WHILE", "DECLARE", "PRINT", "BEGIN", "END", "RETURN", "GRANT", "REVOKE", "ELSE"]
+
+priv fn palabra(ps: Vec<Palabra>, i: u64) -> str { if i < ps.len() { ps[i].t.clone() } else { "" } }
+
+/// Un `CREATE PROCEDURE` guarda su cuerpo, no lo ejecuta: sus COMMIT y DELETE no corren ahora.
+priv fn define_rutina(ps: Vec<Palabra>) -> bool {
+    let a = palabra(ps, 0)
+    if a != "CREATE" && a != "ALTER" { return false }
+    let i: u64 = if palabra(ps, 1) == "OR" { 3 } else { 1 }
+    en(palabra(ps, i), ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"])
+}
+
+priv fn sin_where(ps: Vec<Palabra>, desde: u64) -> bool {
+    let nivel: i64 = 0
+    for i in desde + 1..ps.len() {
+        let t = ps[i].t.clone()
+        if t == "(" { nivel += 1 } else if t == ")" { nivel -= 1 } else if nivel <= 0 {
+            if t == "WHERE" { return false }
+            if t == ";" || en(t, EMPIEZAN) { return true }
+        }
+    }
+    true
+}
+
+/// En MySQL casi todo lo que no es datos confirma la transacción al instante: solo se acepta lo que se puede revertir.
+priv fn mysql_revierte(ps: Vec<Palabra>, i: u64) -> bool {
+    let t = ps[i].t.clone()
+    if t == "SET" {
+        let j = i + 1
+        while j < ps.len() && ps[j].t != ";" { if en(ps[j].t, ["AUTOCOMMIT", "@@AUTOCOMMIT", "PASSWORD", "ROLE", "TRANSACTION"]) { return false }; j += 1 }
+        return true
+    }
+    if t == "CREATE" || t == "DROP" { return palabra(ps, i + 1) == "TEMPORARY" }
+    en(t, [";", "(", "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "CALL", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "DO", "SAVEPOINT", "VALUES", "TABLE"])
+}
+
+priv fn alguna(s: str, motor: Motor, lista: [str]) -> bool {
+    for p in palabras(s, 1, motor) { if en(p.t, lista) { return true } }
+    false
+}
+
+/// El script puede cambiar algo: no son solo consultas.
+pub fn cambia(s: str, motor: Motor) -> bool {
+    alguna(s, motor, ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "ALTER", "CREATE", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "CALL", "DO", "GRANT", "REVOKE", "INTO", "DENY", "COMMENT"])
+}
+
+pub fn cambia_filas(s: str, motor: Motor) -> bool { alguna(s, motor, ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]) }
+
+pub fn llama_rutinas(s: str, motor: Motor) -> bool { alguna(s, motor, ["CALL"]) }
+
+pub fn analizar(s: str, motor: Motor) -> Analisis {
+    let r = Analisis { lotes: lotes(s, motor), avisos: [], bloqueos: [] }
+    for l in r.lotes {
+        let ps = palabras(l.sql, l.linea, motor)
+        if motor == .SqlServer && define_rutina(ps) { continue }
+        if motor == .MySql && l.sql.contains("/*!") { r.bloqueos.push(Nota { linea: l.linea, texto: "Los comentarios /*! */ de MySQL se ejecutan y no se pueden revisar." }) }
+        let atomico = false
+        for p in ps { if p.t == "ATOMIC" { atomico = true } }
+        for i in 0..ps.len() {
+            let t = ps[i].t.clone()
+            let linea = ps[i].linea
+            let antes = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+            let sig = palabra(ps, i + 1)
+            if motor == .MySql {
+                if antes == ";" && !mysql_revierte(ps, i) {
+                    r.bloqueos.push(Nota { linea, texto: "MySQL no puede revertir $t: lo confirma al instante, junto con todo lo anterior." })
+                    continue
+                }
+            }
+            let base = en(t, ["CREATE", "ALTER", "DROP"]) && sig == "DATABASE" && palabra(ps, i + 2) != "SCOPED" && (antes == ";" || motor == .SqlServer)
+            let fuera = base || (motor == .Postgres && (t == "CONCURRENTLY" || (t == "VACUUM" && antes == ";"))) || (motor == .SqlServer && en(t, ["BACKUP", "RESTORE", "RECONFIGURE"]) && (antes == ";" || i == 0))
+            if fuera {
+                r.bloqueos.push(Nota { linea, texto: "$t${if base { " DATABASE" } else { "" }} no se puede correr dentro de una transacción." })
+                continue
+            }
+            let cierra = (t == "COMMIT" && antes != "ON")
+                || (t == "ROLLBACK" && sig != "TO" && !(motor == .Postgres && palabra(ps, i + 2) == "TO"))
+                || (motor == .Postgres && !atomico && antes == ";" && (t == "END" || t == "ABORT"))
+                || (motor == .Postgres && t == "PREPARE" && sig == "TRANSACTION")
+                || (motor == .SqlServer && t == "IMPLICIT_TRANSACTIONS")
+            if cierra {
+                r.bloqueos.push(Nota { linea, texto: "$t maneja la transacción desde el script. Quitalo: la aplicación confirma o revierte por vos." })
+                continue
+            }
+            let accion = !en(antes, ["ON", "FOR", "AFTER", "OF", "THEN", "DO", "OR", "BEFORE", "INSTEAD", "(", "GRANT", "REVOKE", "KEY"])
+            if t == "DELETE" && accion && sin_where(ps, i) { r.avisos.push(Nota { linea, texto: "DELETE sin WHERE: borra todas las filas." }) }
+            if t == "UPDATE" && accion && sig != "STATISTICS" && sin_where(ps, i) { r.avisos.push(Nota { linea, texto: "UPDATE sin WHERE: modifica todas las filas." }) }
+            if t == "TRUNCATE" && accion { r.avisos.push(Nota { linea, texto: "TRUNCATE vacía la tabla." }) }
+            if t == "DROP" && en(sig, ["TABLE", "DATABASE", "SCHEMA", "COLUMN", "VIEW", "PROCEDURE", "PROC", "FUNCTION", "INDEX", "TYPE", "TRIGGER"]) {
+                r.avisos.push(Nota { linea, texto: "DROP $sig elimina el objeto." })
+            }
+            if t == "USE" && motor == .SqlServer && (antes == ";" || i == 0) { r.avisos.push(Nota { linea, texto: "USE cambia de base: lo que sigue no corre en la base elegida." }) }
+            if t == "XP_CMDSHELL" { r.avisos.push(Nota { linea, texto: "xp_cmdshell actúa fuera de la base y no se puede revertir." }) }
+        }
+    }
+    r
+}

@@ -1,0 +1,153 @@
+/// Servidores, listas y scripts elegidos. Se guarda en %APPDATA%\BloodMultiSQL\config.json, sin contraseñas.
+namespace bmsql.config
+
+@derive(std.Eq, std.Json) pub struct Servidor {
+    pub id: u64 = 0
+    pub nombre: str = ""
+    pub motor: bmsql.texto.Motor = .SqlServer
+    pub host: str = ""
+    pub puerto: str = ""
+    pub windows: bool = false
+    pub usuario: str = ""
+    /// Acepta un certificado que Windows no puede verificar.
+    pub confiar: bool = false
+}
+
+@derive(Copy, std.Eq, std.Json) pub enum Ambiente { Produccion, Prueba, Desarrollo }
+
+pub const AMBIENTES: [Ambiente; 3] = [.Produccion, .Prueba, .Desarrollo]
+
+pub fn Ambiente.nombre(a: Ambiente) -> str { match a { .Produccion => "Producción", .Prueba => "Prueba", .Desarrollo => "Desarrollo" } }
+
+@derive(std.Eq, std.Json) pub struct Base { pub servidor: u64, pub nombre: str, pub incluir: bool }
+
+@derive(std.Eq, std.Json) pub struct Lista { pub nombre: str, pub bases: Vec<Base>, pub ambiente: Ambiente = .Prueba }
+
+/// `solo`: 0 en todas, 1 SQL Server, 2 PostgreSQL, 3 MySQL.
+/// `copiado`: el SQL está en `copia` porque se editó (`editado`) o porque vino en un proyecto y el archivo no está o cambió.
+/// `repetir`: correrlo también donde ya se ejecutó.
+@derive(std.Eq, std.Json) pub struct Archivo {
+    pub ruta: str
+    pub incluir: bool
+    pub solo: u64
+    pub copiado: bool = false
+    pub copia: str = ""
+    pub editado: bool = false
+    pub repetir: bool = false
+}
+
+pub fn Archivo.motor(a: Archivo) -> Option<bmsql.texto.Motor> { match a.solo { 1 => .Some(.SqlServer), 2 => .Some(.Postgres), 3 => .Some(.MySql), _ => .None } }
+
+@derive(std.Eq, std.Json) pub struct Config {
+    pub version: u64 = 1
+    pub proximo: u64 = 1
+    pub servidores: Vec<Servidor> = []
+    pub listas: Vec<Lista> = []
+    pub lista: u64 = 0
+    pub archivos: Vec<Archivo> = []
+    pub todas: bool = true
+    pub paralelo: u64 = 6
+    /// Ruta del proyecto abierto y si tiene cambios sin guardar.
+    pub proyecto: str = ""
+    pub sucio: bool = false
+    pub recientes: Vec<str> = []
+    // Ancho de Scripts, ancho de la lista de bases y alto de los resultados.
+    pub izq: f32 = 220.0
+    pub der: f32 = 430.0
+    pub abajo: f32 = 290.0
+}
+
+pub const PARALELOS: [u64; 4] = [1, 6, 12, 25]
+
+pub fn paralelo_valido(n: u64) -> u64 {
+    for p in PARALELOS { if n <= p { return p } }
+    25
+}
+
+pub enum Error { NoSePudo { motivo: str } }
+
+pub fn nueva() -> Config { Config { listas: [Lista { nombre: "Lista principal", bases: [] }] } }
+
+pub fn Config.servidor(c: Config, id: u64) -> Option<Servidor> {
+    for s in c.servidores { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+/// `BMSQL_CONFIG` cambia la carpeta; lo usan las pruebas para no tocar la configuración real.
+pub fn carpeta() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BMSQL_CONFIG") is .Some(c) { return c.clone() }
+    "${std.sys.Env.var("APPDATA") ?? "."}\\BloodMultiSQL"
+}
+
+pub fn carpeta_historial() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BMSQL_CONFIG") is .Some(c) { return "$c\\corridas" }
+    "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\BloodMultiSQL\\corridas"
+}
+
+/// Un archivo dañado no se pisa: se informa y se conserva.
+pub fn cargar(dir: str) -> Config needs { std.sys.Fs } fails { Error } {
+    let ruta = "$dir\\config.json"
+    let hay = std.sys.Fs.exists(ruta) catch { std.sys.IoError { .. } => false }
+    if !hay { return nueva() }
+    let b = std.sys.Fs.read(ruta) catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo leer $ruta" } }
+    let c = std.json.decode<Config>(bmsql.archivo.decodificar(b)) catch { std.json.Bad { .. } => fail Error.NoSePudo { motivo: "La configuración guardada está dañada: $ruta" } }
+    if c.listas.len() == 0 { c.listas = nueva().listas }
+    if c.lista >= c.listas.len() { c.lista = 0 }
+    c.paralelo = paralelo_valido(c.paralelo)
+    c
+}
+
+pub fn guardar(dir: str, c: Config) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\config.json", std.bytes.of_str(std.json.encode(c)))?
+    } catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo guardar la configuración en $dir" } }
+}
+
+/// Valor de una cadena ODBC entre llaves, para que un `;` o una llave no la corten.
+priv fn valor(s: str) -> str { "{${s.replace("}", "}}")}}" }
+
+/// El driver de Postgres solo entiende llaves en la contraseña: `problema` y `base_valida` rechazan lo que cortaría la cadena.
+/// `driver` solo hace falta en MySQL, porque su nombre cambia con cada versión.
+pub fn Servidor.cadena(s: Servidor, base: str, clave: str, driver: str) -> str {
+    match s.motor {
+        .SqlServer => {
+            let puerto = if s.puerto.len() > 0 { ",${s.puerto}" } else { "" }
+            let acceso = if s.windows { "Trusted_Connection=yes" } else { "UID=${valor(s.usuario)};PWD=${valor(clave)}" }
+            let confiar = if s.confiar { "yes" } else { "no" }
+            "Driver={ODBC Driver 18 for SQL Server};Server=${valor("${s.host}$puerto")};Database=${valor(base)};$acceso;Encrypt=yes;TrustServerCertificate=$confiar;APP=Blood MultiSQL"
+        }
+        .Postgres => {
+            let puerto = if s.puerto.len() > 0 { s.puerto.clone() } else { "5432" }
+            let ssl = if s.confiar { "prefer" } else { "require" }
+            "Driver={PostgreSQL Unicode(x64)};Server=${s.host};Port=$puerto;Database=$base;Uid=${s.usuario};Pwd=${valor(clave)};SSLmode=$ssl;LFConversion=0"
+        }
+        .MySql => {
+            let puerto = if s.puerto.len() > 0 { s.puerto.clone() } else { "3306" }
+            let ssl = if s.confiar { "PREFERRED" } else { "REQUIRED" }
+            "Driver=${valor(driver)};Server=${s.host};Port=$puerto;Database=$base;Uid=${s.usuario};Pwd=${valor(clave)};SSLMODE=$ssl;CHARSET=utf8mb4;MULTI_STATEMENTS=1"
+        }
+    }
+}
+
+pub fn Servidor.base_inicial(s: Servidor) -> str { match s.motor { .SqlServer => "master", .Postgres => "postgres", .MySql => "" } }
+
+/// Nombre que no cambia aunque se borre y se vuelva a registrar el servidor.
+pub fn Servidor.clave_base(s: Servidor, base: str) -> str { std.text.lower("${s.motor.nombre()}|${s.host}|${s.puerto}|$base") }
+
+pub fn base_valida(m: bmsql.texto.Motor, n: str) -> bool { m == .SqlServer || !(n.contains(";") || n.contains("{") || n.contains("}")) }
+
+/// Revisa los datos antes de guardar. Vacío si están bien.
+pub fn Servidor.problema(s: Servidor) -> str {
+    if s.nombre.trim().len() == 0 { return "Falta el nombre." }
+    if s.host.trim().len() == 0 { return "Falta la dirección." }
+    if s.host.contains(";") || s.host.contains("{") || s.host.contains("}") { return "La dirección tiene caracteres no permitidos." }
+    if s.puerto.len() > 0 {
+        let p = std.num.parse_u64(s.puerto) ?? 0
+        if p == 0 || p > 65535 { return "El puerto tiene que ser un número entre 1 y 65535." }
+    }
+    if s.motor != .SqlServer && !base_valida(s.motor, s.usuario) { return "El usuario tiene caracteres no permitidos." }
+    if s.motor != .SqlServer && s.windows { return "${s.motor.nombre()} necesita usuario y contraseña." }
+    if !s.windows && s.usuario.trim().len() == 0 { return "Falta el usuario." }
+    ""
+}

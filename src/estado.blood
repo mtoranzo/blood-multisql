@@ -1,0 +1,357 @@
+/// Estado de la ventana y las cuentas que necesita el dibujo.
+namespace bmsql.ventana
+
+@derive(Copy, Eq) pub enum Dialogo { Ninguno, Listas, Servidor, Confirmar, Cierre, SinGuardar, Historial, Detalle, Previa, Contenido, Donde, Informe, Difieren, AbrirProyecto, Pisar, Descartar, Aviso }
+
+@derive(Copy, Eq) pub enum Menu { Ninguno, Proyecto, Modo, Paralelo, Lista, Destino, Formato, Ambiente, PreviaBase, PreviaMomento, Motor, Acceso }
+
+/// Lo que espera la respuesta sobre los cambios sin guardar.
+@derive(Copy, Eq) pub enum Pendiente { Nada, Nuevo, Abrir }
+
+pub struct Guion {
+    pub sql: str
+    pub error: str
+    pub lineas: Vec<Vec<bmsql.texto.Tramo>>
+    pub avisos: Vec<bmsql.texto.Nota>
+    pub bloqueos: Vec<bmsql.texto.Nota>
+    pub huella: str
+    pub editor: bmsql.editor.Editor
+    /// Motores con los que se analizó.
+    pub motores: Vec<bmsql.texto.Motor> = []
+    /// Huella del archivo al leerlo; vacía si se trabaja sobre una copia.
+    pub disco: str = ""
+    /// En cuántas de las bases elegidas ya se ejecutó.
+    pub ya: u64 = 0
+}
+
+/// Renglón de texto con color para los cuadros que muestran SQL o mensajes.
+@derive(Copy, Eq) pub enum Clase { Titulo, Codigo, Nota, Error, Comun }
+pub struct Renglon { pub clase: Clase, pub texto: str, pub tramos: Vec<bmsql.texto.Tramo> = [] }
+
+/// Parte visible de un mensaje largo: `mensaje` es su posición y `desde..hasta` el tramo de texto.
+@derive(Copy) pub struct Parte { pub mensaje: u64, pub desde: u64, pub hasta: u64 }
+
+/// Fila visible de Resultados.
+@derive(Copy, Eq) pub enum DatoClase { Titulo, Cabecera, Raya, Fila }
+@derive(Copy) pub struct Dato { pub clase: DatoClase, pub grupo: u64, pub tabla: u64, pub fila: u64 }
+
+/// Bases que informó un servidor en "Listas y servidores".
+pub struct Catalogo { pub servidor: u64, pub bases: Vec<str>, pub error: str, pub cargando: bool }
+
+/// Fila del árbol: un servidor (`base` vacía), una base o un aviso.
+pub struct Nodo { pub servidor: u64, pub base: str, pub aviso: str }
+
+pub struct Estado {
+    pub dir: str
+    pub dir_hist: str = ""
+    pub cfg: bmsql.config.Config
+    pub registro: bmsql.registro.Registro = bmsql.registro.Registro {}
+    /// Si un archivo propio no se pudo leer, no se pisa.
+    pub solo_lectura: bool = false
+    pub registro_roto: bool = false
+    pub oscuro: bool = false
+    pub ancho: f32 = 1280.0
+    pub alto: f32 = 800.0
+
+    pub guiones: Vec<Guion> = []
+    pub sel: u64 = 0
+    /// Cuenta las ediciones: al dejar de escribir se guarda.
+    pub tecleo: u64 = 0
+    /// El texto del editor todavía no pasó al script (archivos grandes).
+    pub sin_asentar: bool = false
+
+    /// Cambia con todo lo que altera qué se va a ejecutar y dónde.
+    pub rev: u64 = 0
+    pub validada: Option<u64> = .None
+    pub validada_hora: str = ""
+    pub validada_ms: u64 = 0
+    /// Filas que afectó cada script en cada base al validar, en el orden del pedido; -1 si no se sabe.
+    pub previas: Vec<Vec<i64>> = []
+
+    // Lista de bases
+    pub base: u64 = 0
+    pub orden: u64 = 0
+    pub baja: bool = false
+    /// Por base de la lista: su ficha y su lugar en la corrida que se está viendo.
+    pub fichas: Vec<Option<u64>> = []
+    pub en_corrida: Vec<Option<u64>> = []
+
+    // Corridas de esta sesión, primero la más nueva
+    pub corridas: Vec<bmsql.corrida.Corrida> = []
+    pub ver: u64 = 0
+    pub filtro: Option<u64> = .None
+    pub corriendo: bool = false
+    pub t0: u64 = 0
+    pub aviso: str = "Listo"
+    /// Se incluye en el historial al terminar.
+    pub archivada: bmsql.historial.Resumen = bmsql.historial.Resumen {}
+
+    // Resultados
+    pub pestania: u64 = 0
+    pub en_texto: bool = false
+    pub con_base: bool = true
+    pub partes: Vec<Parte> = []
+    pub partidos: u64 = 0
+    pub grupos: Vec<bmsql.corrida.Grupo> = []
+    pub datos: Vec<Dato> = []
+
+    pub roda: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub lado: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// El teclado escribe en el editor.
+    pub foco: bool = false
+    pub apretado: bool = false
+    /// Medida que se está arrastrando, al empezar.
+    pub agarre: f32 = 0.0
+
+    pub dialogo: Dialogo = .Ninguno
+    pub menu: Menu = .Ninguno
+    pub campos: Vec<ui.TextField> = []
+    pub form: bmsql.config.Servidor = bmsql.config.Servidor {}
+    pub form_error: str = ""
+    pub lista_ed: u64 = 0
+    pub catalogo: Vec<Catalogo> = []
+    pub acepto: bool = false
+    pub pendiente: Pendiente = .Nada
+    pub quitar_todos: bool = false
+    pub titulo_aviso: str = ""
+    pub copiado: bool = false
+    /// Texto de Vista previa, contenido del proyecto e informe.
+    pub hoja: Vec<Renglon> = []
+    pub hoja_texto: str = ""
+    pub previa_ejecutar: bool = false
+    pub previa_base: u64 = 0
+    pub historial: Vec<bmsql.historial.Resumen> = []
+    pub vista_historial: u64 = 0
+}
+
+// Campos de texto
+pub const C_NOMBRE: u64 = 0
+pub const C_HOST: u64 = 1
+pub const C_PUERTO: u64 = 2
+pub const C_USUARIO: u64 = 3
+pub const C_LISTA: u64 = 4
+pub const C_BUSCAR: u64 = 5
+pub const C_ARBOL: u64 = 6
+const CAMPOS: u64 = 7
+
+// Zonas con desplazamiento
+pub const R_SQL: u64 = 0
+pub const R_BASES: u64 = 1
+pub const R_MENSAJES: u64 = 2
+pub const R_DATOS: u64 = 3
+pub const R_ARBOL: u64 = 4
+pub const R_GUIONES: u64 = 5
+pub const R_HISTORIAL: u64 = 6
+pub const R_HOJA: u64 = 7
+pub const R_CORRIDAS: u64 = 8
+pub const R_EN: u64 = 9
+pub const R_ESTADO: u64 = 10
+pub const R_COMPARACION: u64 = 11
+pub const R_LISTAS: u64 = 12
+pub const R_MENU: u64 = 13
+pub const R_DIFIEREN: u64 = 14
+pub const R_RECIENTES: u64 = 15
+
+/// Desplazamiento que sigue pegado al final cuando llegan filas nuevas.
+pub const FONDO: f32 = 1000000000.0
+
+pub fn Estado.bases_elegidas(s: Estado) -> u64 {
+    let n: u64 = 0
+    for b in s.cfg.listas[s.cfg.lista].bases { if b.incluir { n += 1 } }
+    n
+}
+
+pub fn Estado.guiones_elegidos(s: Estado) -> u64 {
+    let n: u64 = 0
+    for a in s.cfg.archivos { if a.incluir { n += 1 } }
+    n
+}
+
+pub fn Estado.bloqueado(s: Estado) -> bool {
+    for i in 0..s.guiones.len() { if s.cfg.archivos[i].incluir && (s.guiones[i].bloqueos.len() > 0 || s.guiones[i].error.len() > 0) { return true } }
+    false
+}
+
+/// Hay algo elegido y nada corriendo.
+pub fn Estado.puede_correr(s: Estado) -> bool { !s.corriendo && s.bases_elegidas() > 0 && s.guiones_elegidos() > 0 }
+pub fn Estado.puede_validar(s: Estado) -> bool { s.puede_correr() && !s.bloqueado() }
+pub fn Estado.puede_ejecutar(s: Estado) -> bool { s.puede_correr() && s.validada == .Some(s.rev) }
+
+pub fn Estado.motor_base(s: Estado, i: u64) -> Option<bmsql.texto.Motor> {
+    if s.cfg.servidor(s.cfg.listas[s.cfg.lista].bases[i].servidor) is .Some(x) { .Some(x.motor) } else { .None }
+}
+
+pub fn Estado.nombre_servidor(s: Estado, id: u64) -> str { if s.cfg.servidor(id) is .Some(x) { x.nombre.clone() } else { "(servidor borrado)" } }
+
+/// Servidor y base juntos.
+pub fn Estado.nombre_base(s: Estado, i: u64) -> str {
+    let b = s.cfg.listas[s.cfg.lista].bases[i].clone()
+    "${s.nombre_servidor(b.servidor)}.${b.nombre}"
+}
+
+/// Motores de la lista: con más de uno hace falta decir a cuál va cada script.
+pub fn Estado.motores(s: Estado) -> Vec<bmsql.texto.Motor> {
+    let out: Vec<bmsql.texto.Motor> = []
+    for m in bmsql.texto.MOTORES {
+        let hay = false
+        for b in s.cfg.listas[s.cfg.lista].bases { if s.cfg.servidor(b.servidor) is .Some(x) { if x.motor == m { hay = true; break } } }
+        if hay { out.push(m) }
+    }
+    out
+}
+
+/// Motores de las bases elegidas donde corre el script.
+fn Estado.motores_de(s: Estado, a: bmsql.config.Archivo) -> Vec<bmsql.texto.Motor> {
+    let out: Vec<bmsql.texto.Motor> = []
+    let mezcla = s.motores().len() > 1
+    for m in bmsql.texto.MOTORES {
+        if mezcla && !(a.motor() is .None) && a.motor() != .Some(m) { continue }
+        for b in s.cfg.listas[s.cfg.lista].bases {
+            if !b.incluir { continue }
+            if s.cfg.servidor(b.servidor) is .Some(x) { if x.motor == m { out.push(m); break } }
+        }
+    }
+    out
+}
+
+/// El script corre en esa base de la lista.
+fn Estado.aplica(s: Estado, a: bmsql.config.Archivo, base: u64, mezcla: bool) -> bool { !mezcla || a.motor() is .None || a.motor() == s.motor_base(base) }
+
+pub fn Estado.titulo(s: Estado) -> str {
+    let n = if s.cfg.proyecto.len() > 0 { bmsql.archivo.nombre(s.cfg.proyecto) } else { "Proyecto sin título" }
+    "Blood MultiSQL - $n${if s.sin_guardar() { "*" } else { "" }}"
+}
+
+/// Hay trabajo que se perdería al abrir otro proyecto.
+fn Estado.sin_guardar(s: Estado) -> bool { if s.cfg.proyecto.len() == 0 { s.cfg.archivos.len() > 0 } else { s.cfg.sucio } }
+
+pub fn tamanio(mb: u64) -> str { if mb < 1024 { "$mb MB" } else { let d = mb * 10 / 1024; "${d / 10},${d % 10} GB" } }
+
+pub fn segundos(ms: u64) -> str { "${ms / 1000},${(ms % 1000) / 100} s" }
+
+pub fn cuantas(n: u64, una: str, varias: str) -> str { if n == 1 { "1 $una" } else { "$n $varias" } }
+
+/// Estado que muestra la lista de bases, según la corrida que se está viendo.
+pub fn Estado.estado_base(s: Estado, i: u64) -> Option<(str, bmsql.corrida.Tono)> {
+    if i >= s.en_corrida.len() || s.ver >= s.corridas.len() { return .None }
+    if s.en_corrida[i] is .Some(k) { .Some(bmsql.corrida.de_fase(s.corridas[s.ver].fases[k])) } else { .None }
+}
+
+/// Bases de la lista que pasan la búsqueda, en el orden elegido.
+pub fn Estado.bases_visibles(s: Estado) -> Vec<u64> {
+    let f = std.text.lower(s.campos[C_BUSCAR].value.trim())
+    let v: Vec<(str, u64)> = []
+    let l = s.cfg.listas[s.cfg.lista]
+    for i in 0..l.bases.len() {
+        let servidor = s.nombre_servidor(l.bases[i].servidor)
+        if f.len() > 0 && !std.text.lower("$servidor.${l.bases[i].nombre}").contains(f) { continue }
+        let clave = match s.orden {
+            1 => std.text.lower(l.bases[i].nombre)
+            2 => std.text.lower(servidor)
+            3 => { let mb: u64 = 0; if s.ficha(i) is .Some(x) { mb = x.mb }; let n = "$mb"; "${"0".repeat(20 - n.len())}$n" }
+            4 => if s.estado_base(i) is .Some(e) { e.0.clone() } else { "" }
+            _ => ""
+        }
+        v.push((clave, i))
+    }
+    // El orden original desempata, para que las filas iguales no se muevan.
+    if s.orden > 0 { v.sort_by { a, b => { let c = std.text.cmp(a.0, b.0); if c == .Equal { if a.1 < b.1 { .Less } else { .Greater } } else if s.baja { if c == .Less { .Greater } else { .Less } } else { c } } } }
+    let out: Vec<u64> = []
+    for x in v { out.push(x.1) }
+    out
+}
+
+pub fn Estado.ficha(s: Estado, i: u64) -> Option<bmsql.registro.Ficha> {
+    if i >= s.fichas.len() { return .None }
+    if s.fichas[i] is .Some(k) { .Some(s.registro.fichas[k].clone()) } else { .None }
+}
+
+/// Bases de la lista que quedaron sin aplicar en la última corrida.
+pub fn Estado.pendientes(s: Estado) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.ver >= s.corridas.len() { return out }
+    let c = s.corridas[s.ver]
+    if !c.termino || c.clase == .Comprobacion || c.sin_conexion > 0 { return out }
+    for i in 0..s.en_corrida.len() {
+        if s.en_corrida[i] is .Some(k) { match c.fases[k] { .Error | .Revertida | .NoEjecutada | .Cancelada => out.push(i), _ => {} } }
+    }
+    out
+}
+
+/// Bases elegidas que no respondieron en la corrida que se está viendo.
+pub fn Estado.sin_conexion(s: Estado) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.ver >= s.corridas.len() { return out }
+    let c = s.corridas[s.ver]
+    if !c.termino { return out }
+    for i in 0..s.en_corrida.len() {
+        if s.en_corrida[i] is .Some(k) { if c.fases[k] == .SinConexion && s.cfg.listas[s.cfg.lista].bases[i].incluir { out.push(i) } }
+    }
+    out
+}
+
+/// Árbol de "Listas y servidores": lo que informó cada servidor más lo que ya está en la lista.
+pub fn Estado.arbol(s: Estado) -> Vec<Nodo> {
+    let f = std.text.lower(s.campos[C_ARBOL].value.trim())
+    let out: Vec<Nodo> = []
+    for x in s.cfg.servidores {
+        out.push(Nodo { servidor: x.id, base: "", aviso: "" })
+        for b in s.bases_de(x.id, f) { out.push(Nodo { servidor: x.id, base: b.clone(), aviso: "" }) }
+        for c in s.catalogo {
+            if c.servidor != x.id { continue }
+            if c.cargando { out.push(Nodo { servidor: x.id, base: "", aviso: "Buscando bases" }) }
+            if c.error.len() > 0 { out.push(Nodo { servidor: x.id, base: "", aviso: c.error.clone() }) }
+        }
+    }
+    out
+}
+
+fn Estado.bases_de(s: Estado, servidor: u64, filtro: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.catalogo { if c.servidor == servidor { for b in c.bases { out.push(b.clone()) } } }
+    let de_catalogo = out.len()
+    for b in s.cfg.listas[s.lista_ed].bases {
+        if b.servidor != servidor { continue }
+        let ya = false
+        for i in 0..de_catalogo { if out[i] == b.nombre { ya = true; break } }
+        if !ya { out.push(b.nombre.clone()) }
+    }
+    if filtro.len() == 0 { return out }
+    let v: Vec<str> = []
+    for b in out { if std.text.lower(b).contains(filtro) { v.push(b.clone()) } }
+    v
+}
+
+pub fn Estado.en_lista(s: Estado, servidor: u64, base: str) -> bool {
+    for b in s.cfg.listas[s.lista_ed].bases { if b.servidor == servidor && b.nombre == base { return true } }
+    false
+}
+
+/// Letras que entran en un renglón de Mensajes con el ancho actual.
+fn Estado.letras_mensaje(s: Estado) -> u64 { std.num.max((s.ancho - 16.0 - 440.0 - 62.0 - 160.0 - 50.0) / 6.7, 24.0).to_u64() }
+
+/// Corta un texto en renglones por palabras, sin perder nada. Devuelve posiciones.
+fn partir(t: str, tope: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let desde: u64 = 0
+    let espacio: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '\n' { out.push((desde, i)); i += 1; desde = i; espacio = i; n = 0; continue }
+        if t.byte(i) == ' ' { espacio = i + 1 }
+        n += 1
+        i += 1
+        while i < t.len() && !t.is_char_boundary(i) { i += 1 }
+        if n >= tope && i < t.len() {
+            let corte = if espacio > desde { espacio } else { i }
+            out.push((desde, corte))
+            desde = corte
+            i = corte
+            espacio = corte
+            n = 0
+        }
+    }
+    out.push((desde, t.len()))
+    out
+}

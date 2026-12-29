@@ -1,0 +1,16 @@
+# Bases descartables para probar Blood MultiSQL. Solo escuchan en esta PC.
+name: bloodmultisql-pruebas
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${BMSQL_PWD}
+    ports: ["127.0.0.1:14333:1433"]
+    mem_limit: 3g
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${BMSQL_PWD}
+    ports: ["127.0.0.1:54329:5432"]

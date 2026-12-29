@@ -1,0 +1,64 @@
+/// Lo que el programa recuerda de cada base: sus datos y qué scripts ya se confirmaron ahí.
+/// Está en %APPDATA%\BloodMultiSQL\registro.json. Una base se reconoce por dirección, puerto y nombre.
+namespace bmsql.registro
+
+@derive(std.Eq, std.Json) pub struct Ficha {
+    pub base: str = ""
+    pub version: str = ""
+    pub mb: u64 = 0
+    pub backup: str = ""
+    pub permisos: str = ""
+    pub ultima: str = ""
+}
+
+/// `huella` identifica el SQL: si el script cambia, cuenta como otro.
+@derive(std.Eq, std.Json) pub struct Hecho { pub base: str = "", pub huella: str = "", pub fecha: str = "" }
+
+@derive(std.Eq, std.Json) pub struct Registro { pub fichas: Vec<Ficha> = [], pub hechos: Vec<Hecho> = [] }
+
+pub enum Error { NoSePudo { motivo: str } }
+
+pub fn huella(sql: str) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str(sql.replace("\r", "").trim()).view_of())
+    let v: Vec<u8> = []
+    for b in h { v.push(b) }
+    std.text.to_hex(v)
+}
+
+pub fn Registro.ficha(r: Registro, base: str) -> Option<u64> {
+    for i in 0..r.fichas.len() { if r.fichas[i].base == base { return .Some(i) } }
+    .None
+}
+
+/// Posición de la ficha, que se crea si no estaba.
+pub fn Registro.asegurar(mut r: Registro, base: str) -> u64 {
+    if r.ficha(base) is .Some(i) { return i }
+    r.fichas.push(Ficha { base: base.clone() })
+    r.fichas.len() - 1
+}
+
+/// Fecha en que se confirmó el script en la base; vacía si nunca.
+pub fn Registro.hecho(r: Registro, base: str, h: str) -> str {
+    for x in r.hechos { if x.huella == h && x.base == base { return x.fecha.clone() } }
+    ""
+}
+
+pub fn Registro.anotar(mut r: Registro, base: str, h: str, fecha: str) {
+    for i in 0..r.hechos.len() { if r.hechos[i].huella == h && r.hechos[i].base == base { r.hechos[i].fecha = fecha.clone(); return } }
+    r.hechos.push(Hecho { base: base.clone(), huella: h.clone(), fecha: fecha.clone() })
+}
+
+pub fn cargar(dir: str) -> Registro needs { std.sys.Fs } fails { Error } {
+    let ruta = "$dir\\registro.json"
+    let hay = std.sys.Fs.exists(ruta) catch { std.sys.IoError { .. } => false }
+    if !hay { return Registro {} }
+    let b = std.sys.Fs.read(ruta) catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo leer $ruta" } }
+    std.json.decode<Registro>(bmsql.archivo.decodificar(b)) catch { std.json.Bad { .. } => fail Error.NoSePudo { motivo: "El registro de ejecuciones está dañado: $ruta" } }
+}
+
+pub fn guardar(dir: str, r: Registro) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\registro.json", std.bytes.of_str(std.json.encode(r)))?
+    } catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo guardar el registro en $dir" } }
+}

@@ -1,0 +1,45 @@
+namespace bmsql.corrida
+
+fn ejemplo() -> Corrida {
+    let c = Corrida { clase: .Ejecucion, fecha: "hoy", texto: "Todo revertido" }
+    for n in ["a", "b"] {
+        c.bases.push(Base { nombre: n.clone(), servidor: "srv", motor: .SqlServer, clave: n.clone() })
+        c.fases.push(.Aplicada)
+        c.visible.push(true)
+        c.celdas.push([Celda { paso: .Some(.Bien), afectadas: 3, previa: 3 }, Celda {}])
+    }
+    c.guiones = [Guion { nombre: "uno.sql", sql: "", huella: "", archivo: 0 }, Guion { nombre: "dos.sql", sql: "", huella: "", archivo: 1 }]
+    for b in 0..2u64 { c.tablas.push(Tabla { base: b, guion: 0, orden: 0, datos: bmsql.odbc.Tabla { columnas: ["id", "nota"], filas: [["1", "x, \"y\""]], cortada: false } }) }
+    c
+}
+
+test "junta las tablas iguales y respeta los filtros" {
+    let c = ejemplo()
+    assert c.grupos(.None).len() == 1 && c.grupos(.None)[0].filas == 2
+    c.visible[0] = false
+    assert c.grupos(.None)[0].filas == 1
+    assert c.grupos(.Some(1)).len() == 0
+}
+
+test "exporta CSV con comillas y texto alineado" {
+    let c = ejemplo()
+    assert c.exportar(.None, true, true) == "Base,id,nota\r\nsrv.a,1,\"x, \"\"y\"\"\"\r\nsrv.b,1,\"x, \"\"y\"\"\"\r\n"
+    assert c.exportar(.None, false, false).starts_with("uno.sql\r\nid  nota  \r\n--  ------\r\n1   x, \"y\"")
+}
+
+test "el estado de un script depende de cómo terminó la base" {
+    let c = ejemplo()
+    assert c.celda(0, 0).0 == "confirmado" && c.celda(0, 1).0 == "no ejecutado"
+    c.fases[0] = .Error
+    assert c.celda(0, 0).0 == "revertido"
+    c.celdas[1][0].afectadas = 5
+    let d = c.comparacion()
+    assert d.len() == 2 && d[0].base == 1 && distintas(d) == 1
+}
+
+test "el PDF tiene la tabla de posiciones correcta" {
+    let p = bmsql.informe.pdf("Validación (1)\n${"x".repeat(200)}")
+    let k = p.find("2 0 obj") ?? 0
+    assert k > 0 && p.contains("0000000009 00000 n") && p.contains("Validaci\\363n \\(1\\)")
+    assert bmsql.informe.html(ejemplo()).contains("srv.b")
+}

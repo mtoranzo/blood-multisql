@@ -1,0 +1,46 @@
+/// Separa un script en líneas y tramos para mostrarlo con colores.
+namespace bmsql.texto
+
+pub struct Tramo { pub clase: Clase, pub texto: str }
+
+const CLAVES: [str; 78] = ["SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "LIKE", "BETWEEN", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON", "AS", "GROUP", "ORDER", "BY", "HAVING", "UNION", "ALL", "DISTINCT", "TOP", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "TABLE", "VIEW", "INDEX", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "SCHEMA", "DATABASE", "COLUMN", "CONSTRAINT", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "UNIQUE", "CHECK", "ADD", "IF", "ELSE", "BEGIN", "END", "CASE", "WHEN", "THEN", "DECLARE", "EXEC", "EXECUTE", "RETURN", "RETURNS", "PRINT", "GO", "WHILE", "TRY", "CATCH", "WITH", "LANGUAGE"]
+
+priv fn agregar(mut lineas: Vec<Vec<Tramo>>, clase: Clase, s: str) {
+    let desde: u64 = 0
+    for i in 0..=s.len() {
+        if i < s.len() && s.byte(i) != '\n' { continue }
+        let t = s[desde..i].clone().replace("\r", "").replace("\t", "    ")
+        if t.len() > 0 {
+            let u = lineas.len() - 1
+            lineas[u].push(Tramo { clase, texto: move t })
+        }
+        if i < s.len() { lineas.push([]) }
+        desde = i + 1
+    }
+}
+
+pub fn colorear(s: str, motor: Motor) -> Vec<Vec<Tramo>> {
+    let out: Vec<Vec<Tramo>> = [[]]
+    let i: u64 = 0
+    let normal: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let fin = opaco(s, i, motor)
+        let clase: Clase = .Normal
+        if fin > i {
+            if b == '-' || b == '/' || b == '#' { clase = .Comentario } else if b == '\'' || b == '$' || (b == '"' && motor == .MySql) { clase = .Cadena }
+        } else if de_palabra(b) {
+            fin = i
+            while fin < s.len() && de_palabra(s.byte(fin)) { fin += 1 }
+            if b >= '0' && b <= '9' { clase = .Numero } else if en(std.text.ascii_upper_str(s[i..fin].clone()), CLAVES) { clase = .Clave }
+        } else { fin = i + 1 }
+        if clase != .Normal {
+            if i > normal { agregar(mut out, .Normal, s[normal..i]) }
+            agregar(mut out, clase, s[i..fin])
+            normal = fin
+        }
+        i = fin
+    }
+    if s.len() > normal { agregar(mut out, .Normal, s[normal..s.len()]) }
+    out
+}

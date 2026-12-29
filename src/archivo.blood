@@ -1,0 +1,89 @@
+/// Lee scripts respetando su codificación: SSMS guarda en UTF-16 y muchos archivos viejos están en ANSI.
+namespace bmsql.archivo
+
+pub enum Error { NoSePudo { motivo: str } }
+
+pub const ALTOS: [u32; 32] = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178]
+
+pub fn decodificar(b: Vec<u8>) -> str {
+    let n = b.len()
+    if n >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF)) {
+        let chico = b[0] == 0xFF
+        let u: Vec<u16> = Vec.with_capacity(n / 2)
+        let i: u64 = 2
+        while i + 1 < n {
+            let bajo = (if chico { b[i] } else { b[i + 1] }).to_u16()
+            let alto = (if chico { b[i + 1] } else { b[i] }).to_u16()
+            u.push(alto * 256 + bajo)
+            i += 2
+        }
+        return std.utf16.utf16_to_utf8_lossy(u)
+    }
+    let desde: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    let directo = try std.text.from_utf8_slice(b.view_of()[desde..n])
+    if move directo is .Ok(s) { return s }
+    // Windows-1252
+    let u: Vec<u16> = Vec.with_capacity(n)
+    for x in b { u.push(if x >= 0x80 && x < 0xA0 { ALTOS[(x - 0x80).to_u64()].to_u16() } else { x.to_u16() }) }
+    std.utf16.utf16_to_utf8_lossy(u)
+}
+
+pub fn leer(ruta: str) -> str needs { std.sys.Fs } fails { Error } {
+    let b = std.sys.Fs.read(ruta) catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo leer $ruta" } }
+    decodificar(b)
+}
+
+/// Guarda con la codificación que ya tenía el archivo. Uno nuevo va en UTF-8, con marca si tiene acentos: SSMS la necesita.
+pub fn guardar(ruta: str, sql: str) needs { std.sys.Fs } fails { Error } {
+    let hay = std.sys.Fs.exists(ruta) catch { std.sys.IoError { .. } => false }
+    let viejo: Vec<u8> = if hay { std.sys.Fs.read(ruta) catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo leer $ruta" } } } else { [] }
+    std.sys.Fs.write_atomic(ruta, codificar(sql, viejo)) catch { std.sys.IoError { .. } => fail Error.NoSePudo { motivo: "No se pudo guardar $ruta" } }
+}
+
+fn es_utf8(b: Vec<u8>) -> bool { try { let _ = std.text.from_utf8_slice(b)?; true } catch { std.Malformed { .. } => false } }
+
+fn codificar(s: str, viejo: Vec<u8>) -> Vec<u8> {
+    let n = viejo.len()
+    let b: Vec<u8> = []
+    let chico = n >= 2 && viejo[0] == 0xFF && viejo[1] == 0xFE
+    if chico || (n >= 2 && viejo[0] == 0xFE && viejo[1] == 0xFF) {
+        let u: Vec<u16> = [0xFEFF]
+        for x in std.utf16.utf8_to_utf16(s) { u.push(x) }
+        for x in u {
+            let (bajo, alto) = ((x % 256).to_u8(), (x / 256).to_u8())
+            b.push(if chico { bajo } else { alto })
+            b.push(if chico { alto } else { bajo })
+        }
+        return b
+    }
+    let marca = n >= 3 && viejo[0] == 0xEF && viejo[1] == 0xBB && viejo[2] == 0xBF
+    let ascii = true
+    for x in viejo { if x >= 128 { ascii = false } }
+    let utf8 = es_utf8(viejo)
+    if !utf8 {
+        // Windows-1252, si todo el texto entra.
+        let v: Vec<u8> = []
+        let entra = true
+        for x in std.utf16.utf8_to_utf16(s) {
+            let c = x.to_u32()
+            if c < 128 || (c >= 0xA0 && c < 256) { v.push(c.to_u8()); continue }
+            let k: u64 = 32
+            for i in 0..32u64 { if ALTOS[i] == c { k = i } }
+            if k == 32 { entra = false; break }
+            v.push((128 + k).to_u8())
+        }
+        if entra { for x in v { b.push(x) }; return b }
+    }
+    let acentos = false
+    for i in 0..s.len() { if s.byte(i) >= 128 { acentos = true; break } }
+    if marca || (acentos && (ascii || !utf8)) { b.push(0xEF); b.push(0xBB); b.push(0xBF) }
+    for i in 0..s.len() { b.push(s.byte(i)) }
+    b
+}
+
+/// Último tramo de una ruta de Windows.
+pub fn nombre(ruta: str) -> str {
+    let desde: u64 = 0
+    for i in 0..ruta.len() { if ruta.byte(i) == '\\' || ruta.byte(i) == '/' { desde = i + 1 } }
+    ruta[desde..ruta.len()].clone()
+}

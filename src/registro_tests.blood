@@ -1,0 +1,22 @@
+namespace bmsql.registro
+
+test "recuerda por base y por contenido del script" {
+    let r = Registro {}
+    let h = huella("UPDATE t SET a = 1\r\n")
+    assert h == huella("UPDATE t SET a = 1") && h.len() == 64
+    r.anotar("srv||a", h, "ayer")
+    r.anotar("srv||a", h, "hoy")
+    assert r.hechos.len() == 1 && r.hecho("srv||a", h) == "hoy"
+    assert r.hecho("srv||b", h) == "" && r.hecho("srv||a", huella("UPDATE t SET a = 2")) == ""
+}
+
+test "guarda y vuelve a leer" {
+    provide { std.sys.MemFs } {
+        let r = Registro {}
+        let i = r.asegurar("s||ñandú")
+        r.fichas[i].mb = 7
+        assert r.asegurar("s||ñandú") == i
+        let bien = try { guardar("cfg", r)?; cargar("cfg")? == r } catch { Error.NoSePudo { .. } => false }
+        assert bien
+    }
+}

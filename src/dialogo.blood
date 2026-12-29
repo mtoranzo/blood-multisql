@@ -1,0 +1,70 @@
+/// Lo que se le pide a Windows: cuadros de archivos, carpetas, portapapeles y tema.
+namespace bmsql.dialogo
+
+pub extern service Api {
+    fn abrir(que: i32, mut out: [u16]) -> i32 = "bmsql_abrir"
+    fn mostrar(ruta: [u16]) -> i32 = "bmsql_mostrar"
+    fn copiar(t: [u16]) -> i32 = "bmsql_copiar"
+    fn pegar(mut out: [u16]) -> i64 = "bmsql_pegar"
+    fn oscuro() -> i32 = "bmsql_oscuro"
+}
+
+pub enum Error { NoSePudo }
+
+/// Rutas de una respuesta: una sola ruta, o la carpeta seguida de los nombres.
+pub fn separar(w: [u16]) -> Vec<str> {
+    let partes: Vec<str> = []
+    let desde: u64 = 0
+    for i in 0..w.len() {
+        if w[i] != 0 { continue }
+        if i == desde { break }
+        partes.push(std.utf16.utf16_to_utf8_lossy(w[desde..i]))
+        desde = i + 1
+    }
+    if partes.len() < 2 { return partes }
+    let out: Vec<str> = []
+    let sep = if partes[0].ends_with("\\") { "" } else { "\\" }
+    for i in 1..partes.len() { out.push("${partes[0]}$sep${partes[i]}") }
+    out
+}
+
+/// Vacío si se cancela.
+pub fn abrir() -> Vec<str> needs { Api } fails { Error } {
+    let buf = Vec.filled<u16>(65000, 0)
+    let r = Api.abrir(0, mut buf)
+    if r < 0 { fail Error.NoSePudo }
+    if r == 0 { [] } else { separar(buf) }
+}
+
+@derive(Copy, Eq) pub enum Que { AbrirProyecto, GuardarProyecto, GuardarScript, Exportar, Informe }
+
+/// Una sola ruta, con un nombre propuesto. Vacía si se cancela.
+pub fn elegir(que: Que, propuesto: str) -> str needs { Api } fails { Error } {
+    let buf = Vec.filled<u16>(4096, 0)
+    let w = std.utf16.utf8_to_utf16(propuesto)
+    if w.len() < 4000 { for i in 0..w.len() { buf[i] = w[i] } }
+    let r = Api.abrir(match que { .AbrirProyecto => 1, .GuardarProyecto => 2, .GuardarScript => 3, .Exportar => 4, .Informe => 5 }, mut buf)
+    if r < 0 { fail Error.NoSePudo }
+    if r == 0 { return "" }
+    let p = separar(buf)
+    if p.len() == 1 { p[0].clone() } else { "" }
+}
+
+/// Con más de esto no se pega: es seguro un error y congelaría la ventana.
+const MAX_PEGAR: u64 = 20_000_000
+
+pub fn copiar(t: str) -> bool needs { Api } { Api.copiar(std.utf16.utf8_to_utf16(t.replace("\r\n", "\n").replace("\n", "\r\n"))) == 1 }
+
+pub fn pegar() -> str needs { Api } {
+    let vacia: Vec<u16> = []
+    let n = Api.pegar(mut vacia)
+    if n <= 0 || n.to_u64() > MAX_PEGAR { return "" }
+    let buf = Vec.filled<u16>(n.to_u64(), 0)
+    let k = Api.pegar(mut buf)
+    std.utf16.utf16_to_utf8_lossy(buf[0..std.num.max(k, 0).to_u64()])
+}
+
+/// Windows está en modo oscuro.
+pub fn oscuro() -> bool needs { Api } { Api.oscuro() != 0 }
+
+pub fn mostrar(ruta: str) -> bool needs { Api } { Api.mostrar(std.utf16.utf8_to_utf16(ruta)) == 1 }
