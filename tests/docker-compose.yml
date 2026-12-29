@@ -1,5 +1,5 @@
-# Bases descartables para probar Blood MultiSQL. Solo escuchan en esta PC.
-name: bloodmultisql-pruebas
+# Throwaway databases to test Blood MultiSQL. They only listen on this PC.
+name: bloodmultisql-tests
 services:
   sqlserver:
     image: mcr.microsoft.com/mssql/server:2022-latest

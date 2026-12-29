@@ -1,0 +1,131 @@
+/// Report of a run, to copy or save as a web page or PDF.
+namespace bmsql.report
+
+fn seconds(ms: u64, lang: bmsql.lang.Lang) -> str { lang.tr("${ms / 1000}.${(ms % 1000) / 100} s", "${ms / 1000},${(ms % 1000) / 100} s") }
+
+pub fn text(c: bmsql.run.Run) -> str {
+    let o: Vec<str> = []
+    o.push(c.lang.tr("${c.kind.name(c.lang)} of ${c.date}", "${c.kind.name(c.lang)} del ${c.date}"))
+    o.push(c.lang.tr("Project: ${if c.project.len() > 0 { c.project } else { "untitled" }}", "Proyecto: ${if c.project.len() > 0 { c.project } else { "sin título" }}"))
+    o.push(c.lang.tr("List: ${c.list} (${c.environment})", "Lista: ${c.list} (${c.environment})"))
+    if c.kind != .Check { o.push(c.lang.tr("On error: ${if c.all { "roll back every database" } else { "roll back only that database" }}", "Si hay error: ${if c.all { "volver atrás en todas las bases" } else { "volver atrás solo en esa base" }}")) }
+    o.push(c.lang.tr("Duration: ${seconds(c.ms, c.lang)}", "Duración: ${seconds(c.ms, c.lang)}"))
+    o.push(c.lang.tr("Result: ${c.text}", "Resultado: ${c.text}"))
+    o.push("")
+    let names: Vec<str> = []
+    let count_of: Vec<u64> = []
+    for f in c.phases {
+        let (t, _) = bmsql.run.of_phase(f, c.lang)
+        let k = names.len()
+        for i in 0..names.len() { if names[i] == t { k = i } }
+        if k == names.len() { names.push(t.clone()); count_of.push(0) }
+        count_of[k] += 1
+    }
+    let parts: Vec<str> = []
+    for i in 0..names.len() { parts.push("${count_of[i]} ${names[i]}") }
+    o.push(c.lang.tr("Databases (${c.dbs.len()}): ${std.text.join(parts, ", ")}", "Bases (${c.dbs.len()}): ${std.text.join(parts, ", ")}"))
+    if c.scripts.len() > 0 {
+        o.push("")
+        o.push("Scripts:")
+        for i in 0..c.scripts.len() { o.push("  ${i + 1}. ${c.scripts[i].name}") }
+    }
+    let errors: Vec<str> = []
+    for m in c.messages { if m.kind == .Error { errors.push(if m.db < c.dbs.len() { "  ${c.dbs[m.db].full_name()}: ${m.text}" } else { "  ${m.text}" }) } }
+    o.push("")
+    o.push(if errors.len() == 0 { c.lang.tr("Errors: none", "Errores: ninguno") } else { c.lang.tr("Errors: ${errors.len()}", "Errores: ${errors.len()}") })
+    for e in errors { o.push(e.clone()) }
+    if c.kind == .Execution && c.offline == 0 {
+        let d = c.comparison()
+        let n = bmsql.run.different(d)
+        o.push("")
+        o.push(if n == 0 { c.lang.tr("Differences from the validation: none", "Diferencias con la validación: ninguna") } else { c.lang.tr("Differences from the validation: $n", "Diferencias con la validación: $n") })
+        for i in 0..n { o.push(c.lang.tr("  ${c.dbs[d[i].db].full_name()}, ${c.scripts[d[i].script].name}: ${d[i].before} when validating, ${d[i].now} when running", "  ${c.dbs[d[i].db].full_name()}, ${c.scripts[d[i].script].name}: ${d[i].before} al validar, ${d[i].now} al ejecutar")) }
+    }
+    o.push("")
+    o.push(c.lang.tr("Details per database:", "Detalle por base:"))
+    for i in 0..c.dbs.len() { o.push("  ${c.dbs[i].full_name()}: ${bmsql.run.of_phase(c.phases[i], c.lang).0}") }
+    std.text.join(o, "\n")
+}
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+pub fn html(c: bmsql.run.Run) -> str {
+    let o = std.text.Builder.new()
+    o.push_str("<!DOCTYPE html>\n<html lang=\"${c.lang.code()}\"><head><meta charset=\"utf-8\"><title>${escape(c.lang.tr("${c.kind.name(c.lang)} of ${c.date}", "${c.kind.name(c.lang)} del ${c.date}"))}</title>\n<style>body{font:14px/1.5 \"Segoe UI\",sans-serif;margin:32px;color:#1b1b1b}h1{font-size:20px}pre{font:13px/1.5 Consolas,monospace;white-space:pre-wrap}table{border-collapse:collapse}td,th{border:1px solid #d9dde2;padding:4px 10px;text-align:left}.bad{color:#b71c1c}.good{color:#0b6e3b}</style></head><body>\n")
+    o.push_str("<h1>${escape(c.lang.tr("${c.kind.name(c.lang)} of ${c.date}", "${c.kind.name(c.lang)} del ${c.date}"))}</h1>\n<p class=\"${if c.severe { "bad" } else { "good" }}\">${escape(c.text)}</p>\n")
+    if c.scripts.len() > 0 {
+        o.push_str(c.lang.tr("<table><tr><th>Database</th>", "<table><tr><th>Base</th>"))
+        for g in c.scripts { o.push_str("<th>${escape(g.name)}</th>") }
+        o.push_str("</tr>\n")
+        for b in 0..c.dbs.len() {
+            o.push_str("<tr><td>${escape(c.dbs[b].full_name())}</td>")
+            for g in 0..c.scripts.len() {
+                let (t, k) = c.cell(b, g)
+                o.push_str("<td class=\"${if k == .Bad { "bad" } else if k == .Good { "good" } else { "" }}\">$t</td>")
+            }
+            o.push_str("</tr>\n")
+        }
+        o.push_str("</table>\n")
+    }
+    o.push_str("<pre>${escape(text(c))}</pre>\n</body></html>\n")
+    o.finish()
+}
+
+/// Text between PDF parentheses in Windows-1252; what doesn't fit is written as "?".
+fn pdf_text(s: str) -> str {
+    let o = ""
+    for ch in s.chars() {
+        let x: u32 = ch
+        let b: u32 = if x >= 32 && x < 127 { x } else if x >= 0xA0 && x < 256 { x } else { 63 }
+        for i in 0..32u64 { if bmsql.file.HIGH_CODES[i] == x && x > 255 { b = 128 + i.to_u32() } }
+        if b == 40 || b == 41 || b == 92 { o.push("\\"); o.push_scalar(b) }
+        else if b < 127 { o.push_scalar(b) }
+        else { o.push("\\${b / 64}${(b / 8) % 8}${b % 8}") }
+    }
+    o
+}
+
+const PER_LINE: u64 = 95
+const PER_SHEET: u64 = 62
+
+/// Minimal PDF: A4 sheets with a fixed-width font.
+pub fn pdf(s: str) -> str {
+    let lines: Vec<str> = []
+    for l in s.split("\n") {
+        let part = ""
+        let n: u64 = 0
+        for ch in l.chars() {
+            if n == PER_LINE { lines.push(part.clone()); part = "    "; n = 4 }
+            part.push_scalar(ch)
+            n += 1
+        }
+        lines.push(move part)
+    }
+    let sheets = (lines.len() + PER_SHEET - 1) / PER_SHEET
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>"]
+    let children: Vec<str> = []
+    for h in 0..sheets { children.push("${4 + h * 2} 0 R") }
+    objects.push("<< /Type /Pages /Kids [${std.text.join(children, " ")}] /Count $sheets >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+    for h in 0..sheets {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + h * 2} 0 R >>")
+        let t = "BT /F1 9 Tf 12 TL 40 796 Td\n"
+        for i in h * PER_SHEET..std.num.min((h + 1) * PER_SHEET, lines.len()) { t.push("(${pdf_text(lines[i])}) Tj T*\n") }
+        t.push("ET")
+        objects.push("<< /Length ${t.len()} >>\nstream\n$t\nendstream")
+    }
+    let o = "%PDF-1.4\n"
+    let start: Vec<u64> = []
+    for i in 0..objects.len() {
+        start.push(o.len())
+        o.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let index = o.len()
+    o.push("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for d in start {
+        let n = "$d"
+        o.push("${"0".repeat(10 - n.len())}$n 00000 n \n")
+    }
+    o.push("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$index\n%%EOF\n")
+    o
+}

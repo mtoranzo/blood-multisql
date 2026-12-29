@@ -1,0 +1,45 @@
+namespace bmsql.run
+
+fn sample() -> Run {
+    let c = Run { kind: .Execution, date: "today", text: "Everything rolled back" }
+    for n in ["a", "b"] {
+        c.dbs.push(Db { name: n.clone(), server: "srv", engine: .SqlServer, key: n.clone() })
+        c.phases.push(.Committed)
+        c.visible.push(true)
+        c.cells.push([Cell { step: .Some(.Good), affected: 3, preview: 3 }, Cell {}])
+    }
+    c.scripts = [Script { name: "one.sql", sql: "", fingerprint: "", file: 0 }, Script { name: "two.sql", sql: "", fingerprint: "", file: 1 }]
+    for b in 0..2u64 { c.tables.push(Table { db: b, script: 0, order: 0, data: bmsql.odbc.Table { columns: ["id", "note"], rows: [["1", "x, \"y\""]], truncated: false } }) }
+    c
+}
+
+test "joins equal tables and honors the filters" {
+    let c = sample()
+    assert c.groups(.None).len() == 1 && c.groups(.None)[0].rows == 2
+    c.visible[0] = false
+    assert c.groups(.None)[0].rows == 1
+    assert c.groups(.Some(1)).len() == 0
+}
+
+test "exports CSV with quotes and aligned text" {
+    let c = sample()
+    assert c.export_rows(.None, true, true) == "Database,id,note\r\nsrv.a,1,\"x, \"\"y\"\"\"\r\nsrv.b,1,\"x, \"\"y\"\"\"\r\n"
+    assert c.export_rows(.None, false, false).starts_with("one.sql\r\nid  note  \r\n--  ------\r\n1   x, \"y\"")
+}
+
+test "the status of a script depends on how the database ended" {
+    let c = sample()
+    assert c.cell(0, 0).0 == "committed" && c.cell(0, 1).0 == "not run"
+    c.phases[0] = .Error
+    assert c.cell(0, 0).0 == "rolled back"
+    c.cells[1][0].affected = 5
+    let d = c.comparison()
+    assert d.len() == 2 && d[0].db == 1 && different(d) == 1
+}
+
+test "the PDF has a correct offset table" {
+    let p = bmsql.report.pdf("Validación (1)\n${"x".repeat(200)}")
+    let k = p.find("2 0 obj") ?? 0
+    assert k > 0 && p.contains("0000000009 00000 n") && p.contains("Validaci\\363n \\(1\\)")
+    assert bmsql.report.html(sample()).contains("srv.b")
+}

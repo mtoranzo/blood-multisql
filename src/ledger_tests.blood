@@ -1,0 +1,22 @@
+namespace bmsql.ledger
+
+test "remembers by database and by script contents" {
+    let r = Ledger {}
+    let h = fingerprint("UPDATE t SET a = 1\r\n")
+    assert h == fingerprint("UPDATE t SET a = 1") && h.len() == 64
+    r.note_down("srv||a", h, "yesterday")
+    r.note_down("srv||a", h, "today")
+    assert r.done.len() == 1 && r.done("srv||a", h) == "today"
+    assert r.done("srv||b", h) == "" && r.done("srv||a", fingerprint("UPDATE t SET a = 2")) == ""
+}
+
+test "saves and reads back" {
+    provide { std.sys.MemFs } {
+        let r = Ledger {}
+        let i = r.ensure("s||ñandú")
+        r.facts[i].mb = 7
+        assert r.ensure("s||ñandú") == i
+        let ok = try { save("cfg", r, .En)?; load("cfg", .En)? == r } catch { Error.Failed { .. } => false }
+        assert ok
+    }
+}

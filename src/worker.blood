@@ -1,0 +1,71 @@
+/// Thread that does the slow work (connecting, listing databases, running scripts) so the window never freezes.
+namespace bmsql.worker
+
+pub enum Order {
+    Run { pub request: bmsql.runner.Request }
+    ListDbs { pub servers: Vec<Query> }
+}
+
+pub struct Query { pub server: u64, pub engine: bmsql.sql.Engine, pub conn_str: str }
+
+pub struct Listing { pub server: u64, pub dbs: Vec<str>, pub error: str, pub denied: bool }
+
+pub struct Desk {
+    pub channel: bmsql.runner.Channel
+    pub orders: std.sync.Mutex<Vec<Order>>
+    pub listings: std.sync.Mutex<Vec<Listing>>
+    pub quit_flag: std.sync.Atomic<bool>
+}
+
+pub fn Desk.new(lang: bmsql.lang.Lang) -> Desk {
+    Desk {
+        channel: bmsql.runner.Channel.new(lang)
+        orders: std.sync.Mutex.new<Vec<Order>>([])
+        listings: std.sync.Mutex.new<Vec<Listing>>([])
+        quit_flag: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Desk.close(move m: Desk) {
+    let Desk { channel, orders, listings, .. } = move m
+    bmsql.runner.Channel.close(move channel)
+    let _ = std.sync.Mutex.into_inner(move orders)
+    let _ = std.sync.Mutex.into_inner(move listings)
+}
+
+pub fn Desk.ask(m: Desk, move o: Order) {
+    if o is .Run { .. } { m.channel.cancel_flag.store(false, .SeqCst) }
+    m.orders.with { mut v => v.push(move o) }
+}
+
+priv fn list_dbs(m: Desk, server: u64, engine: bmsql.sql.Engine, conn_str: str) needs { bmsql.odbc.Api } {
+    let sql = match engine {
+        .SqlServer => "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND database_id > 4 ORDER BY name"
+        .Postgres => "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY datname"
+        .MySql => "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY schema_name"
+    }
+    let l: Listing = try {
+        let c = bmsql.odbc.Conn.open(conn_str)?
+        defer c.close()
+        let s = c.run(sql, m.channel.active)?
+        let dbs: Vec<str> = []
+        for t in s.tables { for f in t.rows { dbs.push(f[0].clone()) } }
+        Listing { server, dbs, error: "", denied: false }
+    } catch { bmsql.odbc.Error.Sql { msg, denied, .. } => Listing { server, dbs: [], error: bmsql.config.with_hint(m.channel.lang.odbc(msg), conn_str, m.channel.lang), denied } }
+    m.listings.with { mut v => v.push(move l) }
+}
+
+pub fn serve(m: Desk) needs { bmsql.odbc.Api, std.tasks.Tasks } {
+    let f = std.sync.WaitFlag.new()
+    while !m.quit_flag.load(.SeqCst) {
+        let batch = m.orders.with { mut v => std.mem.take(mut v) }
+        for o in batch {
+            match o {
+                .Run { request } => bmsql.runner.run(m.channel, request)
+                .ListDbs { servers } => { let _ = std.tasks.for_n_bounded(servers.len(), 8) { i => { let q = servers[i]; list_dbs(m, q.server, q.engine, q.conn_str); true } } }
+            }
+        }
+        if batch.len() == 0 { let _ = f.wait_timeout(30_000_000) }
+    }
+    std.sync.WaitFlag.close(move f)
+}

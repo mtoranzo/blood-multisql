@@ -1,43 +1,53 @@
 namespace bmsql.config
 
-test "un ; o una llave en la clave no cortan la cadena" {
-    let s = Servidor { nombre: "a", host: "10.0.0.1", puerto: "1433", usuario: "sa" }
-    assert s.cadena("mi;base", "a}b;c", "").contains("Database={mi;base};UID={sa};PWD={a}}b;c};Encrypt=yes;TrustServerCertificate=no")
+test "a ; or a brace in the password doesn't cut the string" {
+    let s = Server { name: "a", host: "10.0.0.1", port: "1433", user: "sa" }
+    assert s.conn_str("mi;base", "a}b;c", "").contains("Database={mi;base};UID={sa};PWD={a}}b;c};Encrypt=yes;TrustServerCertificate=no")
 }
 
-test "Postgres recibe el usuario sin llaves" {
-    let s = Servidor { nombre: "a", motor: .Postgres, host: "h", usuario: "ana" }
-    assert s.cadena("b", "x;y", "").contains("Database=b;Uid=ana;Pwd={x;y};SSLmode=require")
-    s.usuario = "a;b"
-    assert s.problema() != ""
+test "Postgres receives the user without braces" {
+    let s = Server { name: "a", engine: .Postgres, host: "h", user: "ana" }
+    assert s.conn_str("b", "x;y", "").contains("Database=b;Uid=ana;Pwd={x;y};SSLmode=require")
+    s.user = "a;b"
+    assert s.problem(.En) != ""
 }
 
-test "valida los datos del servidor" {
-    let s = Servidor { nombre: "a", host: "h", usuario: "u" }
-    assert s.problema() == ""
-    s.puerto = "99999"
-    assert s.problema() != ""
-    s.puerto = ""
+test "validates the server details" {
+    let s = Server { name: "a", host: "h", user: "u" }
+    assert s.problem(.En) == ""
+    s.port = "99999"
+    assert s.problem(.En) != ""
+    s.port = ""
     s.host = "h;PWD=x"
-    assert s.problema() != ""
+    assert s.problem(.En) != ""
 }
 
-test "guarda, vuelve a leer y no pisa un archivo dañado" {
+test "saves, reads back and doesn't overwrite a damaged file" {
     provide { std.sys.MemFs } {
-        let c = nueva()
-        c.servidores.push(Servidor { id: 1, nombre: "Ñandú", motor: .Postgres, host: "h" })
-        c.archivos.push(Archivo { ruta: "C:\\a\\b.sql", incluir: true, solo: 2 })
-        let bien = try { guardar("cfg", c)?; cargar("cfg")? == c } catch { Error.NoSePudo { .. } => false }
-        assert bien
+        let c = blank(.En)
+        c.servers.push(Server { id: 1, name: "Ñandú", engine: .Postgres, host: "h" })
+        c.files.push(File { path: "C:\\a\\b.sql", include: true, only: 2 })
+        let ok = try { save("cfg", c, .En)?; load("cfg", .En)? == c } catch { Error.Failed { .. } => false }
+        assert ok
     }
 }
 
-test "lee la configuración de la versión anterior" {
+test "reads the settings of the previous version" {
     provide { std.sys.MemFs } {
-        let viejo = "{\"version\":1,\"proximo\":2,\"servidores\":[],\"listas\":[{\"nombre\":\"A\",\"bases\":[]}],\"lista\":0,\"archivos\":[{\"ruta\":\"C:\\\\a.sql\",\"incluir\":true,\"solo\":0}],\"todas\":true,\"paralelo\":4}"
+        let old = "{\"version\":1,\"proximo\":2,\"servidores\":[],\"listas\":[{\"nombre\":\"A\",\"bases\":[{\"servidor\":1,\"nombre\":\"b\",\"incluir\":true}],\"ambiente\":\"Produccion\"}],\"lista\":0,\"archivos\":[{\"ruta\":\"C:\\\\a.sql\",\"incluir\":true,\"solo\":0}],\"todas\":true,\"paralelo\":4}"
         let _ = try std.sys.Fs.make_dir_all("cfg")
-        let _ = try std.sys.Fs.write_atomic("cfg\\config.json", std.bytes.of_str(viejo))
-        let c = try { cargar("cfg")? } catch { Error.NoSePudo { .. } => nueva() }
-        assert c.archivos.len() == 1 && !c.archivos[0].copiado && c.proyecto == ""
+        let _ = try std.sys.Fs.write_atomic("cfg\\config.json", std.bytes.of_str(old))
+        let c = try { load("cfg", .En)? } catch { Error.Failed { .. } => blank(.En) }
+        assert c.files.len() == 1 && !c.files[0].copied && c.project == "" && c.next_id == 2
+        assert c.lists[0].name == "A" && c.lists[0].environment == .Production && c.lists[0].dbs[0].name == "b"
     }
+}
+
+test "explains a certificate error only when it isn't trusted" {
+    let s = Server { name: "a", host: "h", user: "u" }
+    let msg = "SSL Provider: x linkid=2226722"
+    assert with_hint(msg, s.conn_str("b", "", ""), .En).contains("Trust the certificate")
+    s.trust = true
+    assert with_hint(msg, s.conn_str("b", "", ""), .En) == msg
+    assert with_hint("Login failed", s.conn_str("b", "", ""), .En) == "Login failed"
 }

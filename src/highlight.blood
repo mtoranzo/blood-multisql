@@ -1,0 +1,46 @@
+/// Splits a script into lines and spans to show it in color.
+namespace bmsql.sql
+
+pub struct Span { pub kind: Kind, pub text: str }
+
+const KEYWORDS: [str; 78] = ["SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "LIKE", "BETWEEN", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON", "AS", "GROUP", "ORDER", "BY", "HAVING", "UNION", "ALL", "DISTINCT", "TOP", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "TABLE", "VIEW", "INDEX", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "SCHEMA", "DATABASE", "COLUMN", "CONSTRAINT", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "UNIQUE", "CHECK", "ADD", "IF", "ELSE", "BEGIN", "END", "CASE", "WHEN", "THEN", "DECLARE", "EXEC", "EXECUTE", "RETURN", "RETURNS", "PRINT", "GO", "WHILE", "TRY", "CATCH", "WITH", "LANGUAGE"]
+
+priv fn add(mut lines: Vec<Vec<Span>>, kind: Kind, s: str) {
+    let start: u64 = 0
+    for i in 0..=s.len() {
+        if i < s.len() && s.byte(i) != '\n' { continue }
+        let t = s[start..i].clone().replace("\r", "").replace("\t", "    ")
+        if t.len() > 0 {
+            let u = lines.len() - 1
+            lines[u].push(Span { kind, text: move t })
+        }
+        if i < s.len() { lines.push([]) }
+        start = i + 1
+    }
+}
+
+pub fn colorize(s: str, engine: Engine) -> Vec<Vec<Span>> {
+    let out: Vec<Vec<Span>> = [[]]
+    let i: u64 = 0
+    let normal: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let finish_at = opaque(s, i, engine)
+        let kind: Kind = .Normal
+        if finish_at > i {
+            if b == '-' || b == '/' || b == '#' { kind = .Comment } else if b == '\'' || b == '$' || (b == '"' && engine == .MySql) { kind = .Quoted }
+        } else if is_word_byte(b) {
+            finish_at = i
+            while finish_at < s.len() && is_word_byte(s.byte(finish_at)) { finish_at += 1 }
+            if b >= '0' && b <= '9' { kind = .Number } else if one_of(std.text.ascii_upper_str(s[i..finish_at].clone()), KEYWORDS) { kind = .Keyword }
+        } else { finish_at = i + 1 }
+        if kind != .Normal {
+            if i > normal { add(mut out, .Normal, s[normal..i]) }
+            add(mut out, kind, s[i..finish_at])
+            normal = finish_at
+        }
+        i = finish_at
+    }
+    if s.len() > normal { add(mut out, .Normal, s[normal..s.len()]) }
+    out
+}

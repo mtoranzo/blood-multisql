@@ -1,0 +1,74 @@
+/// What we ask of Windows: file dialogs, folders, clipboard, theme and language.
+namespace bmsql.system
+
+pub extern service Api {
+    fn open(what: i32, mut out: [u16]) -> i32 = "bmsql_open"
+    fn reveal(path: [u16]) -> i32 = "bmsql_reveal"
+    fn copy_text(t: [u16]) -> i32 = "bmsql_copy"
+    fn paste(mut out: [u16]) -> i64 = "bmsql_paste"
+    fn dark() -> i32 = "bmsql_dark"
+    fn spanish() -> i32 = "bmsql_spanish"
+}
+
+pub enum Error { Failed }
+
+/// Paths in an answer: a single path, or the folder followed by the names.
+pub fn split_paths(w: [u16]) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..w.len() {
+        if w[i] != 0 { continue }
+        if i == start { break }
+        parts.push(std.utf16.utf16_to_utf8_lossy(w[start..i]))
+        start = i + 1
+    }
+    if parts.len() < 2 { return parts }
+    let out: Vec<str> = []
+    let sep = if parts[0].ends_with("\\") { "" } else { "\\" }
+    for i in 1..parts.len() { out.push("${parts[0]}$sep${parts[i]}") }
+    out
+}
+
+/// Empty if canceled.
+pub fn open() -> Vec<str> needs { Api } fails { Error } {
+    let buf = Vec.filled<u16>(65000, 0)
+    let r = Api.open(0, mut buf)
+    if r < 0 { fail Error.Failed }
+    if r == 0 { [] } else { split_paths(buf) }
+}
+
+@derive(Copy, Eq) pub enum Purpose { OpenProject, SaveProject, SaveScript, Export, Report }
+
+/// A single path, with a suggested name. Empty if canceled.
+pub fn select(what: Purpose, suggested: str) -> str needs { Api } fails { Error } {
+    let buf = Vec.filled<u16>(4096, 0)
+    let w = std.utf16.utf8_to_utf16(suggested)
+    if w.len() < 4000 { for i in 0..w.len() { buf[i] = w[i] } }
+    let r = Api.open(match what { .OpenProject => 1, .SaveProject => 2, .SaveScript => 3, .Export => 4, .Report => 5 }, mut buf)
+    if r < 0 { fail Error.Failed }
+    if r == 0 { return "" }
+    let p = split_paths(buf)
+    if p.len() == 1 { p[0].clone() } else { "" }
+}
+
+/// Anything larger isn't pasted: it is surely a mistake and would freeze the window.
+const MAX_PASTE: u64 = 20_000_000
+
+pub fn copy_text(t: str) -> bool needs { Api } { Api.copy_text(std.utf16.utf8_to_utf16(t.replace("\r\n", "\n").replace("\n", "\r\n"))) == 1 }
+
+pub fn paste() -> str needs { Api } {
+    let empty: Vec<u16> = []
+    let n = Api.paste(mut empty)
+    if n <= 0 || n.to_u64() > MAX_PASTE { return "" }
+    let buf = Vec.filled<u16>(n.to_u64(), 0)
+    let k = Api.paste(mut buf)
+    std.utf16.utf16_to_utf8_lossy(buf[0..std.num.max(k, 0).to_u64()])
+}
+
+/// Windows is in dark mode.
+pub fn dark() -> bool needs { Api } { Api.dark() != 0 }
+
+pub fn reveal(path: str) -> bool needs { Api } { Api.reveal(std.utf16.utf8_to_utf16(path)) == 1 }
+
+/// Spanish if Windows is in Spanish; English otherwise.
+pub fn language() -> bmsql.lang.Lang needs { Api } { if Api.spanish() != 0 { .Es } else { .En } }

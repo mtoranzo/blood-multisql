@@ -1,16 +1,16 @@
 Package {
     name: "bmsql"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bmsql.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
     ]
-    windows: Windows { icon: "nativo/gota.ico", product: "Blood MultiSQL", description: "Blood MultiSQL" }
+    windows: Windows { icon: "native/logo.ico", product: "Blood MultiSQL", description: "Blood MultiSQL" }
     ffi: .Some { value: Ffi {
         symbols: ["SQL*", "bmsql_*"]
         windows: Link {
-            c_sources: ["nativo/clave.c", "nativo/dialogo.c", "nativo/sistema.c", "nativo/inicio.c"]
+            c_sources: ["native/credentials.c", "native/dialogs.c", "native/system.c", "native/start.c"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
             c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-Wall", "-Wextra"]
             libs: ["odbc32", "advapi32", "credui", "comdlg32", "shell32", "ole32"]

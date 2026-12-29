@@ -1,0 +1,348 @@
+/// Window colors and controls, with the look of Windows 11.
+namespace bmsql.window
+
+pub struct Theme {
+    pub lang: bmsql.lang.Lang
+    pub mica: ui.Color, pub pane: ui.Color, pub sub: ui.Color, pub ink: ui.Color, pub dim: ui.Color, pub line: ui.Color, pub hov: ui.Color, pub sel: ui.Color
+    pub accent: ui.Color, pub on: ui.Color, pub ok: ui.Color, pub err: ui.Color, pub errb: ui.Color, pub warn: ui.Color, pub warnb: ui.Color
+    pub kw: ui.Color, pub str_c: ui.Color, pub com: ui.Color, pub num: ui.Color, pub mark: ui.Color
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn theme(dark: bool, lang: bmsql.lang.Lang) -> Theme {
+    if dark {
+        Theme {
+            lang
+            mica: rgb(0x202224), pane: rgb(0x2A2C2F), sub: rgb(0x242628), ink: rgb(0xF2F2F2), dim: rgb(0xB0B5BC), line: rgb(0x3D4044), hov: rgb(0x36393D), sel: rgb(0x1D4058)
+            accent: rgb(0x62C4F7), on: rgb(0x00263A), ok: rgb(0x74D99F), err: rgb(0xFF9A9A), errb: rgb(0x4A2020), warn: rgb(0xF3C969), warnb: rgb(0x423410)
+            kw: rgb(0x7FB7FF), str_c: rgb(0xF0A58A), com: rgb(0x86C691), num: rgb(0xB5CEA8), mark: rgb(0x24557A)
+        }
+    } else {
+        Theme {
+            lang
+            mica: rgb(0xEEF2F6), pane: rgb(0xFFFFFF), sub: rgb(0xF7F8FA), ink: rgb(0x1B1B1B), dim: rgb(0x5A6069), line: rgb(0xD9DDE2), hov: rgb(0xE9EDF2), sel: rgb(0xD5E7F7)
+            accent: rgb(0x005FB8), on: rgb(0xFFFFFF), ok: rgb(0x0B6E3B), err: rgb(0xB71C1C), errb: rgb(0xFDEAEA), warn: rgb(0x7D5200), warnb: rgb(0xFFF4D6)
+            kw: rgb(0x0033C9), str_c: rgb(0xA31515), com: rgb(0x0B6E3B), num: rgb(0x07704F), mark: rgb(0xADD0F0)
+        }
+    }
+}
+
+fn Theme.tone(t: Theme, x: bmsql.run.Tone) -> ui.Color { match x { .Good => t.ok, .Bad => t.err, .Attention => t.warn, .Active => t.accent, .Gray => t.dim } }
+
+fn tone_icon(x: bmsql.run.Tone) -> str { match x { .Good => "checkmark", .Bad => "xmark", .Attention => "arrow.uturn.backward", .Active => "clock", .Gray => "minus" } }
+
+fn fixed(x: f32) -> ui.Sizing { .Fixed { pt: x } }
+
+/// Single-line text, without a box.
+fn text(mut v: ui.View<Msg>, key: str, t: str, c: ui.Color) { text_of(mut v, key, t, c, 13.0, ui.FACE_REGULAR) }
+fn bold(mut v: ui.View<Msg>, key: str, t: str, c: ui.Color) { text_of(mut v, key, t, c, 13.0, ui.FACE_SEMIBOLD) }
+
+fn text_of(mut v: ui.View<Msg>, key: str, t: str, c: ui.Color, pt: f32, face: u8) {
+    let st = v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face) })
+    v.text(key, t, st)
+}
+
+/// Text that takes a given width and is cut with an ellipsis if it doesn't fit.
+fn cell(mut v: ui.View<Msg>, key: str, t: str, w: f32, c: ui.Color, face: u8, align_right: bool) {
+    let f = ui.Font.sized(if face == ui.FACE_MONO { 12.5 } else { 13.0 }, face)
+    let st = v.style(ui.Style { font: f, color: .Some(c), clip_children: true, text_align: .Some(if align_right { .Right } else { .Left }), pad: ui.Insets.zero() })
+    v.text_box(key, fitted(mut v, t, f, w), fixed(w), fixed(20.0), st)
+}
+
+/// The whole text, or what fits with an ellipsis at the end.
+fn fitted(mut v: ui.View<Msg>, t: str, f: ui.Font, w: f32) -> str {
+    // A narrow letter is wider than 2 points: this avoids measuring huge texts.
+    let short = t[0..t.floor_char_boundary(std.num.min(t.len(), 600))].clone()
+    if short.len() == t.len() && v.measure_text(short, f) <= w { return short }
+    let a: u64 = 0
+    let b = short.len()
+    while a < b {
+        let m = short.floor_char_boundary((a + b + 1) / 2)
+        if m <= a { break }
+        if v.measure_text("${short[0..m]}…", f) <= w { a = m } else { b = std.num.max(m, 1) - 1 }
+    }
+    "${short[0..short.floor_char_boundary(a)]}…"
+}
+
+/// Top space that centers a line.
+fn center_pad(height: f32) -> f32 { (height - 18.0) / 2.0 }
+
+/// Disabled control: `text_box` doesn't paint background or border, so they go separately.
+fn disabled_control(mut v: ui.View<Msg>, label: str, st: ui.StyleId) {
+    v.rect("f", ui.Box { w: .Fill, h: .Fill, style: st })
+    v.text_box("b", label, .Fill, .Fill, st)
+    v.describe(ui.DISABLED, "")
+}
+
+@derive(Copy, Eq) pub enum ButtonKind { Plain, Primary, Danger, Flat }
+
+/// Button with an optional icon. Without `label` it is square, and `name` describes it for screen readers.
+fn button_of(mut v: ui.View<Msg>, t: Theme, key: str, label: str, name: str, icon: str, kind: ButtonKind, enabled: bool, height: f32, move msg: Msg) {
+    let (back_color, hover_c, letter) = match kind {
+        .Primary => (t.accent, t.accent.with_alpha(0.88), t.on)
+        .Danger => (t.err, t.err.with_alpha(0.88), t.pane)
+        .Plain => (t.pane, t.hov, t.ink)
+        .Flat => (ui.Color.clear(), t.hov, t.ink)
+    }
+    let muted = t.dim.with_alpha(0.6)
+    if !enabled { back_color = if kind == .Flat { ui.Color.clear() } else { t.sub }; letter = muted }
+    let font_used = ui.Font.sized(13.0, if kind == .Primary { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let gap_w: f32 = if icon.len() > 0 { 23.0 } else { 0.0 }
+    let w = if label.len() == 0 { height } else { v.measure_text(label, font_used) + 24.0 + gap_w }
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(height) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let st = v.style(ui.Style {
+            bg: .Some(back_color), hover_bg: .Some(if enabled { hover_c } else { back_color }), pressed_bg: .Some(if enabled { hover_c } else { back_color }), color: .Some(letter), radius: 4.0, font: font_used
+            border_w: if kind == .Plain || !enabled && kind != .Flat { 1.0 } else { 0.0 }, border: .Some(t.line), pad: ui.Insets { left: 12.0 + gap_w, right: 0.0, top: center_pad(height), bottom: center_pad(height) }, focus_for: id
+        })
+        if enabled { v.button_box("b", label, .Fill, .Fill, st, move msg) } else { disabled_control(mut v, label, st) }
+        if name.len() > 0 { v.describe_label(name) }
+        if icon.len() > 0 {
+            let ic = v.style(ui.Style { pad: ui.Insets { left: if label.len() == 0 { (height - 16.0) / 2.0 } else { 11.0 }, top: 0.0, right: 0.0, bottom: 0.0 } })
+            v.row("i", ui.Box { h: .Fill, align: .Center, style: ic }) { mut v =>
+                v.decorative()
+                v.system_symbol("s", icon, 16.0, 13.0, 0u8, .Color { color: if enabled && kind != .Primary && kind != .Danger { t.ink } else { letter } })
+            }
+        }
+    }
+}
+
+/// Width of a common button with an icon.
+fn button_width(mut v: ui.View<Msg>, label: str) -> f32 { v.measure_text(label, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 47.0 }
+
+fn button(mut v: ui.View<Msg>, t: Theme, key: str, label: str, icon: str, kind: ButtonKind, enabled: bool, move msg: Msg) { button_of(mut v, t, key, label, "", icon, kind, enabled, 30.0, move msg) }
+
+fn icon_button(mut v: ui.View<Msg>, t: Theme, key: str, name: str, icon: str, kind: ButtonKind, enabled: bool, move msg: Msg) { button_of(mut v, t, key, "", name, icon, kind, enabled, 28.0, move msg) }
+
+/// Checkbox state: empty, partial or checked.
+@derive(Copy, Eq) pub enum Mark { No, Partial, Yes }
+
+fn mark(yes: bool) -> Mark { if yes { .Yes } else { .No } }
+
+fn checkbox(mut v: ui.View<Msg>, t: Theme, key: str, name: str, m: Mark, enabled: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: fixed(16.0), h: fixed(16.0) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let filled = m != .No
+        let ink_c = if enabled { t.accent } else { t.dim.with_alpha(0.5) }
+        let st = v.style(ui.Style { radius: 3.0, border_w: 1.0, border: .Some(if filled { ink_c } else { t.dim.with_alpha(if enabled { 1.0 } else { 0.5 }) }), bg: .Some(if filled { ink_c } else { t.pane }), hover_bg: .Some(if filled { ink_c } else { t.hov }), pad: ui.Insets.zero(), focus_for: id })
+        if enabled { v.button_box("b", "", .Fill, .Fill, st, move msg) } else { disabled_control(mut v, "", st) }
+        v.describe_switch(m == .Yes)
+        v.describe_label(name)
+        if filled {
+            v.row("i", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.system_symbol("s", if m == .Yes { "checkmark" } else { "minus" }, 14.0, 10.0, 0u8, .Color { color: t.on })
+            }
+        }
+    }
+}
+
+/// Checkbox with its text; either can be clicked.
+fn option(mut v: ui.View<Msg>, t: Theme, key: str, label: str, m: Mark, enabled: bool, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+        checkbox(mut v, t, "c", label, m, enabled, msg.clone())
+        text(mut v, "t", label, if enabled { t.ink } else { t.dim })
+        if enabled { v.on_click(move msg) }
+    }
+}
+
+/// Drop-down list. `what` is the menu it opens.
+fn dropdown(mut v: ui.View<Msg>, s: State, t: Theme, key: str, name: str, what: Menu, w: f32, enabled: bool, options: Vec<str>, current: u64, select: u64 -> Msg) {
+    let is_open = s.menu == what
+    v.col(key, ui.Box { w: fixed(w), h: fixed(30.0) }) { mut v =>
+        v.stack("c", ui.Box { h: fixed(30.0) }) { mut v =>
+            let id = v.scope_id().child("b")
+            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            let st = v.style(ui.Style { bg: .Some(if enabled { t.pane } else { t.sub }), hover_bg: .Some(if enabled { t.hov } else { t.sub }), color: .Some(if enabled { t.ink } else { t.dim.with_alpha(0.6) }), border_w: 1.0, border: .Some(t.line), radius: 4.0, font: f, pad: ui.Insets { left: 10.0, right: 0.0, top: center_pad(30.0), bottom: center_pad(30.0) }, focus_for: id })
+            let label = if current < options.len() { fitted(mut v, options[current], f, w - 38.0) } else { "" }
+            if enabled { v.button_box("b", label, .Fill, .Fill, st, .Menu(if is_open { .NoneOpen } else { what })) } else { disabled_control(mut v, label, st) }
+            v.describe_label("$name: ${if current < options.len() { options[current] } else { "" }}")
+            v.describe(if is_open { ui.EXPANDED } else if enabled { 0u8 } else { ui.DISABLED }, "")
+            let ic = v.style(ui.Style { pad: ui.Insets { right: 9.0, left: 0.0, top: 0.0, bottom: 0.0 } })
+            v.row("i", ui.Box { h: .Fill, align: .Center, style: ic }) { mut v =>
+                v.decorative()
+                v.space()
+                v.system_symbol("s", "chevron.down", 12.0, 9.0, 0u8, .Color { color: t.dim })
+            }
+        }
+        // In a dialog the menu is drawn last, so that what follows doesn't cover it.
+        if is_open && s.dialog == .NoneOpen { list_menu(mut v, s, t, w, options, current, select) }
+    }
+}
+
+fn list_menu(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, options: Vec<str>, current: u64, select: u64 -> Msg) {
+    let height = std.num.min(options.len().to_f32() * 30.0, 300.0)
+    popup(mut v, t, "menu", w) { mut v =>
+        scroller(mut v, t, "ops", s, R_MENU, options.len(), height, 30.0) { mut v, i =>
+            v.row_ix(i, ui.Box { h: fixed(30.0), align: .Center }) { mut v =>
+                let f = ui.Font.sized(13.0, if i == current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                let st = v.style(ui.Style { bg: .Some(if i == current { t.sel } else { t.pane }), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, radius: 3.0, pad: ui.Insets { left: 8.0, right: 0.0, top: center_pad(30.0), bottom: center_pad(30.0) } })
+                let r = fitted(mut v, options[i], f, w - 28.0)
+                v.button_box("o", r, .Fill, .Fill, st, select(i))
+                v.describe_label(options[i])
+            }
+        }
+    }
+}
+
+/// Floating panel of a menu, below whatever opens it.
+fn popup(mut v: ui.View<Msg>, t: Theme, key: str, w: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), radius: 6.0, border_w: 1.0, border: .Some(t.line), pad: ui.Insets.all(4.0), overlay: true, blocks_input: true, shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.25 })
+    v.col(key, ui.Box { w: fixed(w), style: st }) { mut v => body(mut v) }
+}
+
+/// Vertical bar that can be dragged.
+fn vbar(mut v: ui.View<Msg>, t: Theme, s: State, what: u64, total: f32, height: f32, y: f32) {
+    let limit = total - height
+    let length = std.num.max(height * height / total, 26.0)
+    let scale = limit / std.num.max(height - length, 1.0)
+    let grab = s.grab
+    v.col("bar", ui.Box { w: fixed(12.0), h: fixed(height) }) { mut v =>
+        v.decorative()
+        v.spacer("before", fixed(12.0), fixed((height - length) * y / limit))
+        v.row("mango", ui.Box { w: fixed(12.0), h: fixed(length), justify: .Center }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(t.dim.with_alpha(0.45)), hover_bg: .Some(t.dim), radius: 3.0 })
+            v.rect("r", ui.Box { style: st, w: fixed(6.0), h: fixed(length) })
+        }
+        v.on_drag { d => match d.kind { .Start => .Some(.Grab(y)), .Cancel => .None, _ => .Some(.ScrollTo { what, y: std.num.min(grab + d.dy * scale, limit) }) } }
+    }
+}
+
+/// Horizontal bar, for what is wider than its place.
+fn hbar(mut v: ui.View<Msg>, t: Theme, s: State, what: u64, total: f32, width: f32) {
+    let limit = std.num.max(total - width, 1.0)
+    let x = std.num.min(s.side[what], limit)
+    let length = std.num.max(width * width / std.num.max(total, 1.0), 30.0)
+    let scale = limit / std.num.max(width - length, 1.0)
+    let grab = s.grab
+    v.row("hbar", ui.Box { w: fixed(width), h: fixed(12.0), align: .Center }) { mut v =>
+        v.decorative()
+        v.spacer("before", fixed((width - length) * x / limit), fixed(1.0))
+        v.row("mango", ui.Box { w: fixed(length), h: fixed(12.0), align: .Center }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(t.dim.with_alpha(0.45)), hover_bg: .Some(t.dim), radius: 3.0 })
+            v.rect("r", ui.Box { style: st, w: fixed(length), h: fixed(6.0) })
+        }
+        v.on_drag { d => match d.kind { .Start => .Some(.Grab(x)), .Cancel => .None, _ => .Some(.SideTo { what, x: std.num.min(grab + d.dx * scale, limit) }) } }
+    }
+}
+
+/// Long list: draws only the visible rows. The mouse wheel moves `scroll[what]`.
+fn scroller(mut v: ui.View<Msg>, t: Theme, key: str, s: State, what: u64, n: u64, height: f32, row: f32, draw: (mut ui.View<Msg>, u64) -> ()) {
+    let total = n.to_f32() * row
+    let limit = std.num.max(total - height, 0.0)
+    let y = std.num.min(s.scroll[what], limit)
+    let start = (y / row).to_u64()
+    // At the very end it aligns to the bottom, so the last row is fully visible.
+    let run_shift = if limit > 0.0 && y >= limit { start.to_f32() * row - y } else { 0.0 }
+    let end = std.num.min(start + (height / row).to_u64() + 2, n)
+    let frame = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { h: fixed(height), style: frame }) { mut v =>
+        let rows = v.style(ui.Style { clip_children: true })
+        v.col("rows", ui.Box { h: .Fill, style: rows, justify: if run_shift < 0.0 { .End } else { .Start } }) { mut v => for i in start..end { draw(mut v, i) } }
+        if limit > 0.0 { vbar(mut v, t, s, what, total, height, y) }
+    }
+    v.on_input { move e => match e.kind {
+        // Starts from the visible position, so there is no dead travel at the end.
+        // With Shift, the wheel moves sideways.
+        .Wheel { dx, dy, .. } => if e.mods.shift { .Send(.Scroll { what, dx: dx + dy, dy: 0.0 }) }
+            else if what == R_MESSAGES && dy > 0.0 && y + dy >= limit { .Send(.ScrollTo { what, y: BOTTOM }) }
+            else { .Send(.Scroll { what, dx, dy: y + dy - s.scroll[what] }) }
+        _ => .Pass
+    } }
+}
+
+fn panel(mut v: ui.View<Msg>, t: Theme, key: str, w: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), radius: 6.0, clip_children: true })
+    v.col(key, ui.Box { w: fixed(w), h: fixed(h), style: st }) { mut v => body(mut v) }
+}
+
+/// Header or footer strip of a panel.
+fn strip(mut v: ui.View<Msg>, t: Theme, key: str, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { h: fixed(h), align: .Center, gap: 5.0, style: st }) { mut v => body(mut v) }
+}
+
+fn rule(mut v: ui.View<Msg>, t: Theme, key: str) {
+    let st = v.style(ui.Style { bg: .Some(t.line) })
+    v.rect(key, ui.Box { w: .Fill, h: fixed(1.0), style: st })
+}
+
+/// Gray text for an area without content, in lines that fit in `w`.
+fn empty_state(mut v: ui.View<Msg>, t: Theme, empty_text: str, w: f32) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0) })
+    v.col("empty_state", ui.Box { style: st, gap: 2.0 }) { mut v => paragraph(mut v, t.dim, "p", empty_text, w - 32.0) }
+}
+
+/// Text spread over as many lines as needed.
+fn paragraph(mut v: ui.View<Msg>, c: ui.Color, key: str, s: str, w: f32) {
+    let r = wrap_text(s, std.num.max(w / 6.6, 12.0).to_u64())
+    v.col(key, ui.Box {}) { mut v => for i in 0..r.len() { v.row_ix(i, ui.Box { h: fixed(20.0), align: .Center }) { mut v => text(mut v, "t", s[r[i].0..r[i].1].trim(), c) } }
+    }
+}
+
+/// Database cylinder with the letters of the engine.
+fn cylinder(mut v: ui.View<Msg>, key: str, m: bmsql.sql.Engine) {
+    let (engine_letters, c) = match m { .SqlServer => ("MS", rgb(0xB3252B)), .Postgres => ("PG", rgb(0x31648C)), .MySql => ("My", rgb(0xA35F00)) }
+    v.stack(key, ui.Box { w: fixed(21.0), h: fixed(18.0) }) { mut v =>
+        let back_color = v.style(ui.Style { bg: .Some(c), radius: 5.0 })
+        v.rect("f", ui.Box { w: .Fill, h: .Fill, style: back_color })
+        let st = v.style(ui.Style { color: .Some(rgb(0xFFFFFF)), font: ui.Font.sized(8.5, ui.FACE_BOLD), text_align: .Some(.Center), pad: ui.Insets { top: 4.0, left: 0.0, right: 0.0, bottom: 0.0 } })
+        v.text_box("t", engine_letters, .Fill, .Fill, st)
+        v.describe_label(m.name())
+        v.canvas_static("o", ui.Size.new(21.0, 18.0)) { mut c =>
+            c.quad_bezier(ui.canvas.Pt.new(1.0, 3.0), ui.canvas.Pt.new(10.5, 7.5), ui.canvas.Pt.new(20.0, 3.0), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0xFFFFFF).with_alpha(0.55) })
+        }
+    }
+}
+
+fn environment_color(t: Theme, a: bmsql.config.Environment) -> ui.Color { match a { .Production => t.err, .Test => t.warn, .Development => t.ok } }
+
+fn pill(mut v: ui.View<Msg>, t: Theme, key: str, a: bmsql.config.Environment) {
+    let c = environment_color(t, a)
+    let f = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let w = v.measure_text(a.name(t.lang), f) + 20.0
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(c), radius: 10.0 })
+    v.row(key, ui.Box { w: fixed(w), h: fixed(21.0), align: .Center, justify: .Center, style: st }) { mut v => text_of(mut v, "t", a.name(t.lang), c, 12.0, ui.FACE_SEMIBOLD) }
+}
+
+fn field(mut v: ui.View<Msg>, s: State, t: Theme, which: u64, name: str, hint: str, w: ui.Sizing) {
+    v.stack("campo$which", ui.Box { w, h: fixed(30.0) }) { mut v =>
+        let id = v.scope_id().child("f")
+        let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 4.0, focus_for: id, bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), color: if s.fields[which].value.len() == 0 { .None } else { .Some(t.ink) }, font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.text_field("f", hint, s.fields[which], ui.FieldSpec { style: st, h: fixed(30.0) }) { move change => Msg.Field { which, change: move change } }
+        v.describe_label(name)
+    }
+}
+
+/// Line of code in color, starting at letter `skip`.
+fn spans(mut v: ui.View<Msg>, t: Theme, line: Vec<bmsql.sql.Span>, cw: f32, skip: u64, end: u64, height: f32) {
+    let skipping = skip
+    let left_over = end
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+    for k in 0..line.len() {
+        if left_over == 0 { break }
+        let c = match line[k].kind { .Normal => t.ink, .Comment => t.com, .Quoted => t.str_c, .Keyword => t.kw, .Number => t.num }
+        let length = bmsql.run.letters(line[k].text)
+        if skipping >= length { skipping -= length; continue }
+        let n = std.num.min(length - skipping, left_over)
+        let st = v.style(ui.Style { font: mono, color: .Some(c), pad: ui.Insets.zero() })
+        v.text_box("t$k", slice_letters(line[k].text, skipping, n), fixed(n.to_f32() * cw), fixed(height), st)
+        left_over -= n
+        skipping = 0
+    }
+}
+
+/// `n` letters starting at letter `start`.
+fn slice_letters(t: str, start: u64, n: u64) -> str {
+    let a: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < t.len() && k < start + n {
+        if k == start { a = i }
+        i += 1
+        while i < t.len() && !t.is_char_boundary(i) { i += 1 }
+        k += 1
+    }
+    if k <= start { "" } else { t[a..i].clone() }
+}

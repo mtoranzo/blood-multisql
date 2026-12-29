@@ -1,69 +1,69 @@
 namespace bmsql.editor
 
-test "escribe, borra y conserva los finales de línea" {
-    let e = Editor.de("SELECT 1\r\nGO\r\n")
-    assert e.lineas.len() == 3 && e.texto() == "SELECT 1\r\nGO\r\n"
-    e.ir(Pos { fila: 0, col: 8 }, false)
-    e.escribir("0, 'ñ'")
-    assert e.lineas[0] == "SELECT 10, 'ñ'"
-    let _ = e.mover(.Left, false, false, 10)
-    e.borrar(true, false)
-    assert e.lineas[0] == "SELECT 10, ''"
+test "types, deletes and keeps line endings" {
+    let e = Editor.of("SELECT 1\r\nGO\r\n")
+    assert e.lines.len() == 3 && e.text() == "SELECT 1\r\nGO\r\n"
+    e.go_to(Pos { row: 0, col: 8 }, false)
+    e.write_text("0, 'ñ'")
+    assert e.lines[0] == "SELECT 10, 'ñ'"
+    let _ = e.move_cursor(.Left, false, false, 10)
+    e.delete(true, false)
+    assert e.lines[0] == "SELECT 10, ''"
     e.enter()
-    assert e.texto() == "SELECT 10, '\r\n'\r\nGO\r\n"
+    assert e.text() == "SELECT 10, '\r\n'\r\nGO\r\n"
 }
 
-test "deshacer y rehacer vuelven al mismo texto" {
-    let e = Editor.de("a\nb\nc")
-    e.ir(Pos { fila: 1, col: 1 }, false)
-    for t in ["u", "n", "o", " ", "d"] { e.escribir(t) }
-    e.todo()
-    e.escribir("x\ny")
-    e.borrar(true, false)
-    let final = e.texto()
+test "undo and redo return to the same text" {
+    let e = Editor.of("a\nb\nc")
+    e.go_to(Pos { row: 1, col: 1 }, false)
+    for t in ["u", "n", "o", " ", "d"] { e.write_text(t) }
+    e.select_all()
+    e.write_text("x\ny")
+    e.delete(true, false)
+    let final = e.text()
     assert final == "x\n"
-    assert e.deshacer() && e.texto() == "x\ny"
-    assert e.deshacer() && e.texto() == "a\nbuno d\nc"
-    assert e.deshacer() && e.texto() == "a\nbuno \nc"
-    while e.deshacer() {}
-    assert e.texto() == "a\nb\nc"
-    while e.rehacer() {}
-    assert e.texto() == final
+    assert e.undo() && e.text() == "x\ny"
+    assert e.undo() && e.text() == "a\nbuno d\nc"
+    assert e.undo() && e.text() == "a\nbuno \nc"
+    while e.undo() {}
+    assert e.text() == "a\nb\nc"
+    while e.redo() {}
+    assert e.text() == final
 }
 
-test "selección de varias líneas y sangría" {
-    let e = Editor.de("uno\ndos\ntres")
-    e.ir(Pos { fila: 0, col: 1 }, false)
-    let _ = e.mover(.Down, true, false, 10)
-    assert e.seleccion() == "no\nd"
+test "multi-line selection and indentation" {
+    let e = Editor.of("uno\ndos\ntres")
+    e.go_to(Pos { row: 0, col: 1 }, false)
+    let _ = e.move_cursor(.Down, true, false, 10)
+    assert e.selection() == "no\nd"
     e.tab(false)
-    assert e.texto() == "    uno\n    dos\ntres"
+    assert e.text() == "    uno\n    dos\ntres"
     e.tab(true)
-    assert e.texto() == "uno\ndos\ntres"
-    e.escribir("X")
-    assert e.texto() == "X\ntres"
+    assert e.text() == "uno\ndos\ntres"
+    e.write_text("X")
+    assert e.text() == "X\ntres"
 }
 
-test "celdas con tabuladores y acentos" {
-    assert celdas("\tñb", 3) == 5
-    assert columna("\tñb", 5) == 3
-    assert columna("\tñb", 1) == 0
-    assert columna("abc", 99) == 3
+test "cells with tabs and accents" {
+    assert cells("\tñb", 3) == 5
+    assert column("\tñb", 5) == 3
+    assert column("\tñb", 1) == 0
+    assert column("abc", 99) == 3
 }
 
-test "el cursor recuerda la columna, salta palabras y elige con doble clic" {
-    let e = Editor.de("largo renglon\nx\nlargo renglon")
-    e.ir(Pos { fila: 0, col: 9 }, false)
-    let _ = e.mover(.Down, false, false, 10)
-    assert e.cursor == Pos { fila: 1, col: 1 }
-    let _ = e.mover(.Down, false, false, 10)
-    assert e.cursor == Pos { fila: 2, col: 9 }
-    let _ = e.mover(.Left, false, true, 10)
+test "the cursor remembers the column, jumps words and selects with a double click" {
+    let e = Editor.of("largo renglon\nx\nlargo renglon")
+    e.go_to(Pos { row: 0, col: 9 }, false)
+    let _ = e.move_cursor(.Down, false, false, 10)
+    assert e.cursor == Pos { row: 1, col: 1 }
+    let _ = e.move_cursor(.Down, false, false, 10)
+    assert e.cursor == Pos { row: 2, col: 9 }
+    let _ = e.move_cursor(.Left, false, true, 10)
     assert e.cursor.col == 6
-    let _ = e.mover(.End, false, true, 10)
-    assert e.cursor == Pos { fila: 2, col: 13 }
-    e.clic(0, 7, 2u32, false)
-    assert e.seleccion() == "renglon"
-    e.clic(0, 7, 3u32, false)
-    assert e.seleccion() == "largo renglon\n"
+    let _ = e.move_cursor(.End, false, true, 10)
+    assert e.cursor == Pos { row: 2, col: 13 }
+    e.click(0, 7, 2u32, false)
+    assert e.selection() == "renglon"
+    e.click(0, 7, 3u32, false)
+    assert e.selection() == "largo renglon\n"
 }

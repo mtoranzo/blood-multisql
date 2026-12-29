@@ -1,0 +1,375 @@
+/// Window state and the calculations the drawing needs.
+namespace bmsql.window
+
+@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, Overwrite, Discard, Notice }
+
+@derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access }
+
+/// What is waiting for the answer about unsaved changes.
+@derive(Copy, Eq) pub enum Pending { Nothing, New, Open }
+
+pub struct Script {
+    pub sql: str
+    pub error: str
+    pub lines: Vec<Vec<bmsql.sql.Span>>
+    pub warnings: Vec<bmsql.sql.Note>
+    pub blockers: Vec<bmsql.sql.Note>
+    pub fingerprint: str
+    pub editor: bmsql.editor.Editor
+    /// Engines it was analyzed with.
+    pub engines: Vec<bmsql.sql.Engine> = []
+    /// Fingerprint of the file when read; empty when working on a copy.
+    pub on_disk: str = ""
+    /// On how many of the selected databases it was already run.
+    pub already: u64 = 0
+}
+
+/// Line of colored text for the dialogs that show SQL or messages.
+@derive(Copy, Eq) pub enum Kind { Title, Code, Note, Error, Plain }
+pub struct Line { pub kind: Kind, pub text: str, pub spans: Vec<bmsql.sql.Span> = [] }
+
+/// Visible part of a long message: `message` is its position and `start..end` the piece of text.
+@derive(Copy) pub struct Part { pub message: u64, pub start: u64, pub end: u64 }
+
+/// Visible row of Results.
+@derive(Copy, Eq) pub enum DatumKind { Title, Header, Rule, Row }
+@derive(Copy) pub struct Datum { pub kind: DatumKind, pub group: u64, pub table: u64, pub row: u64 }
+
+/// Databases reported by a server in "Lists and servers".
+pub struct Catalog { pub server: u64, pub dbs: Vec<str>, pub error: str, pub loading: bool }
+
+/// Tree row: a server (empty `db`), a database or a notice.
+pub struct Node { pub server: u64, pub db: str, pub notice: str }
+
+pub struct State {
+    pub lang: bmsql.lang.Lang = .En
+    pub dir: str
+    pub history_dir: str = ""
+    pub cfg: bmsql.config.Config
+    pub ledger: bmsql.ledger.Ledger = bmsql.ledger.Ledger {}
+    /// If one of our own files couldn't be read, it isn't overwritten.
+    pub read_only: bool = false
+    pub ledger_broken: bool = false
+    pub dark: bool = false
+    pub width: f32 = 1280.0
+    pub height: f32 = 800.0
+
+    pub scripts: Vec<Script> = []
+    pub sel: u64 = 0
+    /// Counts edits: when typing stops, it saves.
+    pub typing: u64 = 0
+    /// The editor text hasn't reached the script yet (large files).
+    pub unsettled: bool = false
+
+    /// Changes with everything that alters what will run and where.
+    pub rev: u64 = 0
+    pub validated: Option<u64> = .None
+    pub validated_time: str = ""
+    pub validated_ms: u64 = 0
+    /// Rows each script affected on each database when validating, in request order; -1 if unknown.
+    pub previous: Vec<Vec<i64>> = []
+
+    // Database list
+    pub db: u64 = 0
+    pub order: u64 = 0
+    pub descending: bool = false
+    /// For each database in the list: its facts and its place in the run being viewed.
+    pub facts: Vec<Option<u64>> = []
+    pub in_run: Vec<Option<u64>> = []
+
+    // Runs of this session, newest first
+    pub runs: Vec<bmsql.run.Run> = []
+    pub viewed: u64 = 0
+    pub filter: Option<u64> = .None
+    pub running: bool = false
+    pub t0: u64 = 0
+    pub notice: str = ""
+    /// Added to the history at the end.
+    pub archived: bmsql.history.Summary = bmsql.history.Summary {}
+
+    // Results
+    pub tab: u64 = 0
+    pub as_text: bool = false
+    pub with_db: bool = true
+    pub parts: Vec<Part> = []
+    pub split_count: u64 = 0
+    pub groups: Vec<bmsql.run.Group> = []
+    pub data: Vec<Datum> = []
+
+    pub scroll: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub side: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// The keyboard types in the editor.
+    pub focus: bool = false
+    pub pressed: bool = false
+    /// Measure being dragged, at the start.
+    pub grab: f32 = 0.0
+
+    pub dialog: Dialog = .NoneOpen
+    pub menu: Menu = .NoneOpen
+    pub fields: Vec<ui.TextField> = []
+    pub form: bmsql.config.Server = bmsql.config.Server {}
+    pub form_error: str = ""
+    /// Connection test of the server dialog: `test_key` is what was tested and `test_login` whose password was typed.
+    pub testing: bool = false
+    pub test_count: u64 = 0
+    pub test_key: str = ""
+    pub test_login: str = ""
+    pub test_text: str = ""
+    pub test_failed: bool = false
+    pub test_denied: bool = false
+    pub edited_list: u64 = 0
+    pub catalog: Vec<Catalog> = []
+    pub accepted: bool = false
+    pub pending: Pending = .Nothing
+    pub remove_all: bool = false
+    pub notice_title: str = ""
+    pub copied: bool = false
+    /// Text of Preview, project contents and report.
+    pub sheet: Vec<Line> = []
+    pub sheet_text: str = ""
+    pub preview_run: bool = false
+    pub preview_db: u64 = 0
+    pub history: Vec<bmsql.history.Summary> = []
+    pub viewed_history: u64 = 0
+}
+
+// Text fields
+pub const C_NAME: u64 = 0
+pub const C_HOST: u64 = 1
+pub const C_PORT: u64 = 2
+pub const C_USER: u64 = 3
+pub const C_LIST: u64 = 4
+pub const C_SEARCH: u64 = 5
+pub const C_TREE: u64 = 6
+const FIELDS: u64 = 7
+
+// Scrolling areas
+pub const R_SQL: u64 = 0
+pub const R_DBS: u64 = 1
+pub const R_MESSAGES: u64 = 2
+pub const R_DATA: u64 = 3
+pub const R_TREE: u64 = 4
+pub const R_SCRIPTS: u64 = 5
+pub const R_HISTORY: u64 = 6
+pub const R_SHEET: u64 = 7
+pub const R_RUNS: u64 = 8
+pub const R_RAN_ON: u64 = 9
+pub const R_STATUS: u64 = 10
+pub const R_COMPARISON: u64 = 11
+pub const R_LISTS: u64 = 12
+pub const R_MENU: u64 = 13
+pub const R_DIFFER: u64 = 14
+pub const R_RECENT: u64 = 15
+
+/// Scroll position that stays at the bottom when new rows arrive.
+pub const BOTTOM: f32 = 1000000000.0
+
+pub fn State.selected_dbs(s: State) -> u64 {
+    let n: u64 = 0
+    for b in s.cfg.lists[s.cfg.list].dbs { if b.include { n += 1 } }
+    n
+}
+
+pub fn State.selected_scripts(s: State) -> u64 {
+    let n: u64 = 0
+    for a in s.cfg.files { if a.include { n += 1 } }
+    n
+}
+
+pub fn State.blocked(s: State) -> bool {
+    for i in 0..s.scripts.len() { if s.cfg.files[i].include && (s.scripts[i].blockers.len() > 0 || s.scripts[i].error.len() > 0) { return true } }
+    false
+}
+
+/// What the server dialog says now: a test result only counts while this stays the same.
+pub fn State.form_key(s: State) -> str {
+    let f = s.form.clone()
+    f.host = s.fields[C_HOST].value.trim().clone()
+    f.port = s.fields[C_PORT].value.trim().clone()
+    f.user = if f.windows { "" } else { s.fields[C_USER].value.trim().clone() }
+    "${f.login()}|${f.trust}"
+}
+
+/// Something is selected and nothing is running.
+pub fn State.can_start(s: State) -> bool { !s.running && s.selected_dbs() > 0 && s.selected_scripts() > 0 }
+pub fn State.can_validate(s: State) -> bool { s.can_start() && !s.blocked() }
+pub fn State.can_execute(s: State) -> bool { s.can_start() && s.validated == .Some(s.rev) }
+
+pub fn State.db_engine(s: State, i: u64) -> Option<bmsql.sql.Engine> {
+    if s.cfg.server(s.cfg.lists[s.cfg.list].dbs[i].server) is .Some(x) { .Some(x.engine) } else { .None }
+}
+
+pub fn State.server_name(s: State, id: u64) -> str { if s.cfg.server(id) is .Some(x) { x.name.clone() } else { s.lang.tr("(deleted server)", "(servidor borrado)") } }
+
+/// Server and database together.
+pub fn State.full_db_name(s: State, i: u64) -> str {
+    let b = s.cfg.lists[s.cfg.list].dbs[i].clone()
+    "${s.server_name(b.server)}.${b.name}"
+}
+
+/// Engines in the list: with more than one, each script needs to say which it targets.
+pub fn State.engines(s: State) -> Vec<bmsql.sql.Engine> {
+    let out: Vec<bmsql.sql.Engine> = []
+    for m in bmsql.sql.ENGINES {
+        let exists = false
+        for b in s.cfg.lists[s.cfg.list].dbs { if s.cfg.server(b.server) is .Some(x) { if x.engine == m { exists = true; break } } }
+        if exists { out.push(m) }
+    }
+    out
+}
+
+/// Engines of the selected databases where the script runs.
+fn State.engines_of(s: State, a: bmsql.config.File) -> Vec<bmsql.sql.Engine> {
+    let out: Vec<bmsql.sql.Engine> = []
+    let mixed = s.engines().len() > 1
+    for m in bmsql.sql.ENGINES {
+        if mixed && !(a.engine() is .None) && a.engine() != .Some(m) { continue }
+        for b in s.cfg.lists[s.cfg.list].dbs {
+            if !b.include { continue }
+            if s.cfg.server(b.server) is .Some(x) { if x.engine == m { out.push(m); break } }
+        }
+    }
+    out
+}
+
+/// The script runs on that database of the list.
+fn State.applies(s: State, a: bmsql.config.File, db: u64, mixed: bool) -> bool { !mixed || a.engine() is .None || a.engine() == s.db_engine(db) }
+
+pub fn State.title(s: State) -> str {
+    let n = if s.cfg.project.len() > 0 { bmsql.file.name(s.cfg.project) } else { s.lang.tr("Untitled project", "Proyecto sin título") }
+    "Blood MultiSQL - $n${if s.unsaved() { "*" } else { "" }}"
+}
+
+/// There is work that would be lost by opening another project.
+fn State.unsaved(s: State) -> bool { if s.cfg.project.len() == 0 { s.cfg.files.len() > 0 } else { s.cfg.dirty } }
+
+pub fn size_text(mb: u64, lang: bmsql.lang.Lang) -> str { if mb < 1024 { "$mb MB" } else { let d = mb * 10 / 1024; lang.tr("${d / 10}.${d % 10} GB", "${d / 10},${d % 10} GB") } }
+
+pub fn seconds(ms: u64, lang: bmsql.lang.Lang) -> str { lang.tr("${ms / 1000}.${(ms % 1000) / 100} s", "${ms / 1000},${(ms % 1000) / 100} s") }
+
+pub fn count_of(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Status shown in the database list, according to the run being viewed.
+pub fn State.db_status(s: State, i: u64) -> Option<(str, bmsql.run.Tone)> {
+    if i >= s.in_run.len() || s.viewed >= s.runs.len() { return .None }
+    if s.in_run[i] is .Some(k) { .Some(bmsql.run.of_phase(s.runs[s.viewed].phases[k], s.lang)) } else { .None }
+}
+
+/// Databases of the list that pass the search, in the chosen order.
+pub fn State.visible_dbs(s: State) -> Vec<u64> {
+    let f = std.text.lower(s.fields[C_SEARCH].value.trim())
+    let v: Vec<(str, u64)> = []
+    let l = s.cfg.lists[s.cfg.list]
+    for i in 0..l.dbs.len() {
+        let server = s.server_name(l.dbs[i].server)
+        if f.len() > 0 && !std.text.lower("$server.${l.dbs[i].name}").contains(f) { continue }
+        let key = match s.order {
+            1 => std.text.lower(l.dbs[i].name)
+            2 => std.text.lower(server)
+            3 => { let mb: u64 = 0; if s.facts(i) is .Some(x) { mb = x.mb }; let n = "$mb"; "${"0".repeat(20 - n.len())}$n" }
+            4 => if s.db_status(i) is .Some(e) { e.0.clone() } else { "" }
+            _ => ""
+        }
+        v.push((key, i))
+    }
+    // The original order breaks ties, so equal rows don't move.
+    if s.order > 0 { v.sort_by { a, b => { let c = std.text.cmp(a.0, b.0); if c == .Equal { if a.1 < b.1 { .Less } else { .Greater } } else if s.descending { if c == .Less { .Greater } else { .Less } } else { c } } } }
+    let out: Vec<u64> = []
+    for x in v { out.push(x.1) }
+    out
+}
+
+pub fn State.facts(s: State, i: u64) -> Option<bmsql.ledger.Facts> {
+    if i >= s.facts.len() { return .None }
+    if s.facts[i] is .Some(k) { .Some(s.ledger.facts[k].clone()) } else { .None }
+}
+
+/// Databases of the list left without changes in the last run.
+pub fn State.pending_dbs(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.viewed >= s.runs.len() { return out }
+    let c = s.runs[s.viewed]
+    if !c.finished || c.kind == .Check || c.offline > 0 { return out }
+    for i in 0..s.in_run.len() {
+        if s.in_run[i] is .Some(k) { match c.phases[k] { .Error | .RolledBack | .NotRun | .Canceled => out.push(i), _ => {} } }
+    }
+    out
+}
+
+/// Selected databases that didn't respond in the run being viewed.
+pub fn State.offline(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.viewed >= s.runs.len() { return out }
+    let c = s.runs[s.viewed]
+    if !c.finished { return out }
+    for i in 0..s.in_run.len() {
+        if s.in_run[i] is .Some(k) { if c.phases[k] == .Offline && s.cfg.lists[s.cfg.list].dbs[i].include { out.push(i) } }
+    }
+    out
+}
+
+/// Tree of "Lists and servers": what each server reported plus what is already in the list.
+pub fn State.tree(s: State) -> Vec<Node> {
+    let f = std.text.lower(s.fields[C_TREE].value.trim())
+    let out: Vec<Node> = []
+    for x in s.cfg.servers {
+        out.push(Node { server: x.id, db: "", notice: "" })
+        for b in s.dbs_of(x.id, f) { out.push(Node { server: x.id, db: b.clone(), notice: "" }) }
+        for c in s.catalog {
+            if c.server != x.id { continue }
+            if c.loading { out.push(Node { server: x.id, db: "", notice: s.lang.tr("Looking for databases", "Buscando bases") }) }
+            if c.error.len() > 0 { out.push(Node { server: x.id, db: "", notice: c.error.clone() }) }
+        }
+    }
+    out
+}
+
+fn State.dbs_of(s: State, server: u64, filter: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.catalog { if c.server == server { for b in c.dbs { out.push(b.clone()) } } }
+    let from_catalog = out.len()
+    for b in s.cfg.lists[s.edited_list].dbs {
+        if b.server != server { continue }
+        let already = false
+        for i in 0..from_catalog { if out[i] == b.name { already = true; break } }
+        if !already { out.push(b.name.clone()) }
+    }
+    if filter.len() == 0 { return out }
+    let v: Vec<str> = []
+    for b in out { if std.text.lower(b).contains(filter) { v.push(b.clone()) } }
+    v
+}
+
+pub fn State.in_list(s: State, server: u64, db: str) -> bool {
+    for b in s.cfg.lists[s.edited_list].dbs { if b.server == server && b.name == db { return true } }
+    false
+}
+
+/// Letters that fit on a line of Messages at the current width.
+fn State.message_letters(s: State) -> u64 { std.num.max((s.width - 16.0 - 440.0 - 62.0 - 160.0 - 50.0) / 6.7, 24.0).to_u64() }
+
+/// Splits a text into lines by words, without losing anything. Returns positions.
+fn wrap_text(t: str, limit: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let space_at: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '\n' { out.push((start, i)); i += 1; start = i; space_at = i; n = 0; continue }
+        if t.byte(i) == ' ' { space_at = i + 1 }
+        n += 1
+        i += 1
+        while i < t.len() && !t.is_char_boundary(i) { i += 1 }
+        if n >= limit && i < t.len() {
+            let cut = if space_at > start { space_at } else { i }
+            out.push((start, cut))
+            start = cut
+            i = cut
+            space_at = cut
+            n = 0
+        }
+    }
+    out.push((start, t.len()))
+    out
+}

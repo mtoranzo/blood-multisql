@@ -1,62 +1,73 @@
+<p align="center"><img src="docs/images/logo.png" width="128" alt=""></p>
+
 # Blood MultiSQL
 
-Aplicación de escritorio para Windows que ejecuta varios scripts SQL en muchas bases de datos a la vez. Primero valida sin aplicar cambios. Si algo falla al ejecutar, vuelve atrás en todas las bases o solo en la que falló.
+[Español](README-es.md)
 
-Está escrita en [BLOOD](https://blood.so) 0.0.26, un lenguaje en etapa pre-alfa.
+Windows desktop application that runs several SQL scripts on many databases at once. It validates first, without applying changes. If something fails during the run, it rolls back every database, or only the one that failed.
 
-![Ventana principal](docs/imagenes/claro.png)
+It is written in [BLOOD](https://blood.so) 0.0.26, a language in pre-alpha stage.
 
-## Qué hace
+![Main window](docs/images/light.png)
 
-- **Listas de distribución** con bases de distintos servidores y motores, y un ambiente: Producción, Prueba o Desarrollo.
-- **Scripts ordenados**, con editor propio y aviso de sentencias riesgosas, como un `DELETE` sin `WHERE`.
-- **Validar**: corre todo dentro de una transacción y la revierte.
-- **Ejecutar**: se habilita solo después de una validación correcta. Si las filas afectadas no coinciden con las de la validación, pregunta antes de confirmar (en el modo "todas las bases").
-- **Resultados al instante** por base, estado por script, comparación, informe (HTML, PDF o texto) y exportación.
-- **Proyectos** `.bmsql` con los scripts, las bases y las opciones, sin contraseñas.
-- **Historial** de ejecuciones. No repite un script que ya se ejecutó en una base, salvo que lo pidas.
+<details><summary>Dark theme</summary>
 
-## Estado
+![Main window, dark theme](docs/images/dark.png)
 
-| Motor | Estado |
+</details>
+
+## What it does
+
+- **Distribution lists** with databases from different servers and engines, and an environment: Production, Test or Development.
+- **Ordered scripts**, with a built-in editor and warnings about risky statements, such as a `DELETE` without `WHERE`.
+- **Validate**: runs everything inside a transaction and rolls it back.
+- **Run**: only enabled after a successful validation. If the affected rows don't match those of the validation, it asks before committing (in "every database" mode).
+- **Instant results** per database, status per script, comparison, report (HTML, PDF or text) and export.
+- **Projects** (`.bmsql`) with the scripts, the databases and the options, without passwords.
+- **Run history**. It doesn't repeat a script that was already run on a database, unless you ask for it.
+- **English and Spanish**: it follows the display language of Windows. Spanish on a Windows in Spanish, English on any other.
+
+## Status
+
+| Engine | Status |
 | --- | --- |
-| SQL Server | Probado con SQL Server 2022 y usuario y contraseña. Falta probar el acceso con usuario de Windows y las versiones anteriores a 2016. |
-| PostgreSQL | Probado con PostgreSQL 16. |
-| MySQL | Escrito, pero sin probar contra un servidor real. Solo acepta scripts que cambian datos, porque MySQL no puede volver atrás los cambios de estructura. |
+| SQL Server | Tested with SQL Server 2022 using a user name and password. Windows authentication and versions before 2016 haven't been tested. |
+| PostgreSQL | Tested with PostgreSQL 16. |
+| MySQL | Written, but not tested against a real server. It only accepts scripts that change data, because MySQL can't roll back schema changes. |
 
-Es un proyecto nuevo: probalo con bases de prueba antes de usarlo en producción, y leé los [límites](docs/guia.md#límites).
+This is a new project: try it on test databases before using it in production, and read the [limits](docs/guide.md#limits).
 
-## Compilar
+## Build
 
-Hace falta Windows 10 u 11 de 64 bits y:
+You need 64-bit Windows 10 or 11 and:
 
 - BLOOD 0.0.26
 - LLVM
-- Visual Studio Build Tools 2022 con C++
-- El driver ODBC de cada motor que uses: [ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) o [psqlODBC](https://odbc.postgresql.org/)
+- Visual Studio Build Tools 2022 with C++
+- The ODBC driver of each engine you use: [ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) or [psqlODBC](https://odbc.postgresql.org/)
 
 ```powershell
 .\blood.cmd build bmsql.main -o ..\bin\BloodMultiSQL.exe
 ```
 
-El programa queda en `bin\BloodMultiSQL.exe`.
+The program is written to `bin\BloodMultiSQL.exe`.
 
-## Probar
+## Test
 
 ```powershell
 .\blood.cmd test
 ```
 
-Las pruebas de integración usan Docker, con bases descartables que solo escuchan en tu PC. Están explicadas en la [guía](docs/guia.md#pruebas).
+The integration tests use Docker, with throwaway databases that only listen on your PC. The [guide](docs/guide.md#tests) explains them.
 
-## Carpetas
+## Folders
 
-| Carpeta | Contenido |
+| Folder | Contents |
 | --- | --- |
-| `src` | Código en BLOOD, y en `src/nativo` lo que necesita C: cuadros de Windows, portapapeles y credenciales |
-| `docs` | [Guía de uso](docs/guia.md) y [prototipo](docs/prototipo/index.html) de la interfaz |
-| `tests` | Contenedores y script de las pruebas de integración |
+| `src` | BLOOD code, and in `src/native` what needs C: Windows dialogs, clipboard, language and credentials |
+| `docs` | [User guide](docs/guide.md) and images. `docs/es` has the [guide in Spanish](docs/es/guia.md) and the original interface prototype |
+| `tests` | Containers and script of the integration tests |
 
-## Licencia
+## License
 
 [MIT](LICENSE)

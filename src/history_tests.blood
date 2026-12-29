@@ -1,0 +1,24 @@
+namespace bmsql.history
+
+test "saves, sorts newest first and skips damaged files" {
+    provide { std.sys.MemFs } {
+        let d = Details { scripts: [Script { name: "a.sql", target: "all", sql: "SELECT 'ñ'\r\nGO" }], messages: [Message { db: "x", error: true, text: "l1\nl2" }] }
+        let ok = try {
+            save("h", Summary { id: "20260101-000000-001", outcome: "1 committed" }, d, .En)?
+            save("h", Summary { id: "20270101-000000-001" }, d, .En)?
+            read("h", "20260101-000000-001", .En)? == d
+        } catch { Error.Failed { .. } => false }
+        assert ok
+        let _ = try std.sys.Fs.write("h\\20280101-000000-001.json", [1, 2, 3])
+        let l = list("h")
+        assert l.len() == 2
+        assert l[0].id == "20270101-000000-001" && l[0].outcome == ""
+        assert list("no_existe").len() == 0
+    }
+}
+
+test "summarizes the outcome" {
+    assert outcome([.Committed, .Committed], false, .En) == ("2 committed", false)
+    assert outcome([.Committed, .Error, .RolledBack, .Canceled], false, .En) == ("1 committed, 1 failed, 2 unchanged", true)
+    assert outcome([.Unsure], true, .En) == ("1 to check (stopped)", true)
+}

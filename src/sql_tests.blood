@@ -1,0 +1,79 @@
+namespace bmsql.sql
+
+priv fn blocks(s: str, m: Engine) -> u64 { analyze(s, m, .En).blockers.len() }
+priv fn warns(s: str, m: Engine) -> u64 { analyze(s, m, .En).warnings.len() }
+
+test "GO splits batches, with count, comment and line number" {
+    let l = batches("SELECT 1\nGO\n\nSELECT 2\ngo 3 -- tres veces\nSELECT 3", .SqlServer)
+    assert l.len() == 3
+    assert l[1].times == 3 && l[1].line == 3
+    assert l[2].sql == "SELECT 3" && l[2].line == 6
+}
+
+test "GO inside comments, texts or names doesn't split" {
+    assert batches("/* a\nGO\n*/ SELECT 'x\nGO\ny'", .SqlServer).len() == 1
+    assert batches("SELECT GOL FROM t\nGOTO fin", .SqlServer).len() == 1
+    assert batches("SELECT 1\r\nGO\r\nSELECT 2\r\n", .SqlServer).len() == 2
+    assert batches("SELECT 1\nGO\n", .Postgres).len() == 1
+}
+
+test "blocks whatever closes the transaction" {
+    assert blocks("BEGIN TRAN\nUPDATE t SET a=1 WHERE b=2\nCOMMIT", .SqlServer) == 1
+    assert blocks("begin try select 1 end try begin catch rollback transaction end catch", .SqlServer) == 1
+    assert blocks("SET IMPLICIT_TRANSACTIONS OFF", .SqlServer) == 1
+    assert blocks("BEGIN; SELECT 1; END;", .Postgres) == 1
+    assert blocks("SELECT 1; COMMIT;", .Postgres) == 1
+}
+
+test "doesn't block routine bodies, comments or texts" {
+    assert blocks("CREATE OR ALTER PROCEDURE p AS BEGIN TRAN; COMMIT", .SqlServer) == 0
+    assert blocks("-- COMMIT\nSELECT 'ROLLBACK', [COMMIT] /* COMMIT */", .SqlServer) == 0
+    assert blocks("CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN COMMIT; END; $$$$ LANGUAGE plpgsql", .Postgres) == 0
+    assert blocks("CREATE TEMP TABLE t(a int) ON COMMIT DROP", .Postgres) == 0
+    assert blocks("SELECT CASE WHEN a THEN 1 END FROM t; ROLLBACK TO SAVEPOINT s", .Postgres) == 0
+}
+
+test "warns about UPDATE and DELETE without WHERE" {
+    assert warns("DELETE FROM t", .SqlServer) == 1
+    assert warns("DELETE FROM t WHERE a = 1", .SqlServer) == 0
+    assert warns("UPDATE t SET a = (SELECT 1 FROM x WHERE y = 2)", .SqlServer) == 1
+    assert warns("UPDATE t SET a = 1\nDELETE FROM u WHERE b = 1", .SqlServer) == 1
+    assert warns("UPDATE STATISTICS t", .SqlServer) == 0
+    assert warns("CREATE TABLE a (b int REFERENCES c(d) ON DELETE CASCADE)", .Postgres) == 0
+    assert warns("INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 2", .Postgres) == 0
+}
+
+test "warns about DROP, TRUNCATE and USE" {
+    assert warns("DROP TABLE t; TRUNCATE TABLE u", .Postgres) == 2
+    assert warns("USE otra\nSELECT 1", .SqlServer) == 1
+    assert warns("ALTER TABLE t DROP COLUMN c", .SqlServer) == 1
+}
+
+test "unclosed texts don't break the analysis" {
+    assert batches("SELECT 'abierto", .SqlServer).len() == 1
+    assert batches("SELECT E'a\\", .Postgres).len() == 1
+    assert batches("/* abierto", .Postgres).len() == 1
+    assert batches("SELECT $$a$$ abierto", .Postgres).len() == 1
+    assert batches("", .SqlServer).len() == 0
+}
+
+test "blocks what can't run in a transaction" {
+    assert blocks("CREATE DATABASE x", .SqlServer) == 1
+    assert blocks("ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1", .SqlServer) == 0
+    assert blocks("CREATE INDEX CONCURRENTLY i ON t(a); VACUUM t", .Postgres) == 2
+    assert blocks("SELECT 1 AS backup", .SqlServer) == 0
+}
+
+test "MySQL: only what can be rolled back passes" {
+    assert blocks("INSERT INTO t VALUES ('a\\'; DROP TABLE x'); # DROP\nUPDATE `drop` SET a = 1 WHERE b = 2;", .MySql) == 0
+    assert blocks("ALTER TABLE t ADD c int", .MySql) == 1
+    assert blocks("SET autocommit = 1; TRUNCATE t; CREATE TEMPORARY TABLE x (a int)", .MySql) == 2
+    assert blocks("SELECT 1 /*!50000 ; DROP TABLE t */", .MySql) == 1
+    assert blocks("START TRANSACTION; COMMIT", .MySql) == 2
+}
+
+test "tells queries from changes" {
+    assert !changes("SELECT 'UPDATE' -- DELETE", .SqlServer)
+    assert changes("select * into x from t", .SqlServer)
+    assert changes("ALTER TABLE t ADD c int", .Postgres) && !changes_rows("ALTER TABLE t ADD c int", .Postgres)
+}

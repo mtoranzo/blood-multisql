@@ -1,291 +1,291 @@
-/// Texto editable: cursor, selección, deshacer y rehacer. No dibuja ni conoce la ventana.
+/// Editable text: cursor, selection, undo and redo. It doesn't draw or know about the window.
 namespace bmsql.editor
 
-/// `col` está en bytes, siempre al comienzo de una letra.
-@derive(Copy, Eq) pub struct Pos { pub fila: u64 = 0, pub col: u64 = 0 }
+/// `col` is in bytes, always at the start of a letter.
+@derive(Copy, Eq) pub struct Pos { pub row: u64 = 0, pub col: u64 = 0 }
 
-priv struct Cambio { desde: Pos, quitado: str, puesto: str, cursor: Pos, ancla: Pos }
+priv struct Change { start: Pos, removed: str, added_text: str, cursor: Pos, anchor: Pos }
 
 pub struct Editor {
-    pub lineas: Vec<str> = [""]
+    pub lines: Vec<str> = [""]
     pub cursor: Pos = Pos {}
-    pub ancla: Pos = Pos {}
+    pub anchor: Pos = Pos {}
     priv crlf: bool = false
-    priv hechos: Vec<Cambio> = []
-    priv deshechos: Vec<Cambio> = []
-    /// Celda a la que vuelve el cursor al subir o bajar por líneas más cortas.
-    priv celda: Option<u64> = .None
+    priv done: Vec<Change> = []
+    priv undone: Vec<Change> = []
+    /// Cell the cursor returns to when moving up or down through shorter lines.
+    priv cell: Option<u64> = .None
 }
 
-/// Un tabulador se dibuja como cuatro espacios.
+/// A tab is drawn as four spaces.
 const TAB: u64 = 4
-const MAX_HECHOS: u64 = 1000
+const MAX_UNDO: u64 = 1000
 
-pub fn Editor.de(sql: str) -> Editor {
-    let e = Editor { lineas: [], crlf: sql.contains("\r\n") }
-    for l in sql.replace("\r\n", "\n").replace("\r", "\n").split("\n") { e.lineas.push(l.clone()) }
+pub fn Editor.of(sql: str) -> Editor {
+    let e = Editor { lines: [], crlf: sql.contains("\r\n") }
+    for l in sql.replace("\r\n", "\n").replace("\r", "\n").split("\n") { e.lines.push(l.clone()) }
     e
 }
 
-pub fn Editor.texto(e: Editor) -> str { std.text.join(e.lineas, if e.crlf { "\r\n" } else { "\n" }) }
+pub fn Editor.text(e: Editor) -> str { std.text.join(e.lines, if e.crlf { "\r\n" } else { "\n" }) }
 
-priv fn menor(a: Pos, b: Pos) -> bool { a.fila < b.fila || (a.fila == b.fila && a.col < b.col) }
+priv fn less_than(a: Pos, b: Pos) -> bool { a.row < b.row || (a.row == b.row && a.col < b.col) }
 
-/// Extremos de la selección, en orden.
-pub fn Editor.rango(e: Editor) -> (Pos, Pos) { if menor(e.cursor, e.ancla) { (e.cursor, e.ancla) } else { (e.ancla, e.cursor) } }
+/// Ends of the selection, in order.
+pub fn Editor.range(e: Editor) -> (Pos, Pos) { if less_than(e.cursor, e.anchor) { (e.cursor, e.anchor) } else { (e.anchor, e.cursor) } }
 
-pub fn Editor.hay_seleccion(e: Editor) -> bool { e.cursor != e.ancla }
+pub fn Editor.has_selection(e: Editor) -> bool { e.cursor != e.anchor }
 
-priv fn Editor.entre(e: Editor, a: Pos, b: Pos) -> str {
-    if a.fila == b.fila { return e.lineas[a.fila][a.col..b.col].clone() }
-    let out = e.lineas[a.fila][a.col..e.lineas[a.fila].len()].clone()
-    for i in a.fila + 1..b.fila { out.push("\n"); out.push(e.lineas[i]) }
+priv fn Editor.between(e: Editor, a: Pos, b: Pos) -> str {
+    if a.row == b.row { return e.lines[a.row][a.col..b.col].clone() }
+    let out = e.lines[a.row][a.col..e.lines[a.row].len()].clone()
+    for i in a.row + 1..b.row { out.push("\n"); out.push(e.lines[i]) }
     out.push("\n")
-    out.push(e.lineas[b.fila][0..b.col])
+    out.push(e.lines[b.row][0..b.col])
     out
 }
 
-pub fn Editor.seleccion(e: Editor) -> str { let (a, b) = e.rango(); e.entre(a, b) }
+pub fn Editor.selection(e: Editor) -> str { let (a, b) = e.range(); e.between(a, b) }
 
-priv fn siguiente(l: str, col: u64) -> u64 {
+priv fn next_char(l: str, col: u64) -> u64 {
     let i = std.num.min(col + 1, l.len())
     while i < l.len() && !l.is_char_boundary(i) { i += 1 }
     i
 }
 
-priv fn previa(l: str, col: u64) -> u64 {
+priv fn preview(l: str, col: u64) -> u64 {
     if col == 0 { return 0 }
     let i = col - 1
     while i > 0 && !l.is_char_boundary(i) { i -= 1 }
     i
 }
 
-/// Celdas que ocupa la línea hasta `col`.
-pub fn celdas(l: str, col: u64) -> u64 {
+/// Cells the line takes up to `col`.
+pub fn cells(l: str, col: u64) -> u64 {
     let n: u64 = 0
     let i: u64 = 0
-    while i < col && i < l.len() { n += if l.byte(i) == '\t' { TAB } else { 1 }; i = siguiente(l, i) }
+    while i < col && i < l.len() { n += if l.byte(i) == '\t' { TAB } else { 1 }; i = next_char(l, i) }
     n
 }
 
-/// Letra más cercana a una celda.
-pub fn columna(l: str, celda: u64) -> u64 {
+/// Letter closest to a cell.
+pub fn column(l: str, cell: u64) -> u64 {
     let n: u64 = 0
     let i: u64 = 0
     while i < l.len() {
-        let paso = if l.byte(i) == '\t' { TAB } else { 1 }
-        if n + paso > celda { return if (celda - n) * 2 > paso { siguiente(l, i) } else { i } }
-        n += paso
-        i = siguiente(l, i)
+        let step = if l.byte(i) == '\t' { TAB } else { 1 }
+        if n + step > cell { return if (cell - n) * 2 > step { next_char(l, i) } else { i } }
+        n += step
+        i = next_char(l, i)
     }
     l.len()
 }
 
-/// Cambia el texto entre dos posiciones y devuelve dónde termina lo nuevo.
-priv fn Editor.poner(mut e: Editor, a: Pos, b: Pos, t: str) -> Pos {
-    let cola = e.lineas[b.fila][b.col..e.lineas[b.fila].len()].clone()
-    let partes: Vec<str> = []
-    for p in t.split("\n") { partes.push(p.clone()) }
-    let ultima = partes.len() - 1
-    let fin = Pos { fila: a.fila + ultima, col: if ultima == 0 { a.col + partes[0].len() } else { partes[ultima].len() } }
-    partes[0] = "${e.lineas[a.fila][0..a.col]}${partes[0]}"
-    partes[ultima].push(cola)
-    if partes.len() == b.fila - a.fila + 1 {
-        for i in 0..partes.len() { e.lineas[a.fila + i] = partes[i].clone() }
+/// Changes the text between two positions and returns where the new text ends.
+priv fn Editor.put(mut e: Editor, a: Pos, b: Pos, t: str) -> Pos {
+    let tail = e.lines[b.row][b.col..e.lines[b.row].len()].clone()
+    let parts: Vec<str> = []
+    for p in t.split("\n") { parts.push(p.clone()) }
+    let last = parts.len() - 1
+    let finish_at = Pos { row: a.row + last, col: if last == 0 { a.col + parts[0].len() } else { parts[last].len() } }
+    parts[0] = "${e.lines[a.row][0..a.col]}${parts[0]}"
+    parts[last].push(tail)
+    if parts.len() == b.row - a.row + 1 {
+        for i in 0..parts.len() { e.lines[a.row + i] = parts[i].clone() }
     } else {
-        let nuevas: Vec<str> = Vec.with_capacity(e.lineas.len() + partes.len())
-        for i in 0..a.fila { nuevas.push(e.lineas[i].clone()) }
-        for p in partes { nuevas.push(p.clone()) }
-        for i in b.fila + 1..e.lineas.len() { nuevas.push(e.lineas[i].clone()) }
-        e.lineas = move nuevas
+        let fresh: Vec<str> = Vec.with_capacity(e.lines.len() + parts.len())
+        for i in 0..a.row { fresh.push(e.lines[i].clone()) }
+        for p in parts { fresh.push(p.clone()) }
+        for i in b.row + 1..e.lines.len() { fresh.push(e.lines[i].clone()) }
+        e.lines = move fresh
     }
-    fin
+    finish_at
 }
 
-priv fn fin_de(a: Pos, t: str) -> Pos {
-    let filas = t.count("\n")
-    if filas == 0 { return Pos { fila: a.fila, col: a.col + t.len() } }
-    let corte = t.rfind("\n") ?? 0
-    Pos { fila: a.fila + filas, col: t.len() - corte - 1 }
+priv fn end_of(a: Pos, t: str) -> Pos {
+    let rows = t.count("\n")
+    if rows == 0 { return Pos { row: a.row, col: a.col + t.len() } }
+    let cut = t.rfind("\n") ?? 0
+    Pos { row: a.row + rows, col: t.len() - cut - 1 }
 }
 
-priv fn Editor.reemplazar(mut e: Editor, a: Pos, b: Pos, t: str) {
-    let quitado = e.entre(a, b)
-    if quitado.len() == 0 && t.len() == 0 { return }
-    let fin = e.poner(a, b, t)
-    // Las letras seguidas se deshacen juntas, hasta un espacio.
-    let n = e.hechos.len()
-    let junta = false
-    if n > 0 && quitado.len() == 0 && e.cursor == a && !t.contains("\n") && t.trim().len() > 0 {
-        let u = e.hechos[n - 1]
-        junta = u.puesto.len() > 0 && !u.puesto.ends_with(" ") && !u.puesto.contains("\n") && fin_de(u.desde, u.puesto) == a
+priv fn Editor.replace_range(mut e: Editor, a: Pos, b: Pos, t: str) {
+    let removed = e.between(a, b)
+    if removed.len() == 0 && t.len() == 0 { return }
+    let finish_at = e.put(a, b, t)
+    // Consecutive letters are undone together, up to a space.
+    let n = e.done.len()
+    let joined = false
+    if n > 0 && removed.len() == 0 && e.cursor == a && !t.contains("\n") && t.trim().len() > 0 {
+        let u = e.done[n - 1]
+        joined = u.added_text.len() > 0 && !u.added_text.ends_with(" ") && !u.added_text.contains("\n") && end_of(u.start, u.added_text) == a
     }
-    if junta { e.hechos[n - 1].puesto.push(t) } else {
-        if n >= MAX_HECHOS { let _ = try e.hechos.remove(0) }
-        e.hechos.push(Cambio { desde: a, quitado: move quitado, puesto: t.clone(), cursor: e.cursor, ancla: e.ancla })
+    if joined { e.done[n - 1].added_text.push(t) } else {
+        if n >= MAX_UNDO { let _ = try e.done.remove(0) }
+        e.done.push(Change { start: a, removed: move removed, added_text: t.clone(), cursor: e.cursor, anchor: e.anchor })
     }
-    e.deshechos = []
-    e.cursor = fin
-    e.ancla = fin
-    e.celda = .None
+    e.undone = []
+    e.cursor = finish_at
+    e.anchor = finish_at
+    e.cell = .None
 }
 
-/// Escribe o pega encima de la selección.
-pub fn Editor.escribir(mut e: Editor, t: str) {
-    let (a, b) = e.rango()
-    e.reemplazar(a, b, t.replace("\r\n", "\n").replace("\r", "\n"))
+/// Types or pastes over the selection.
+pub fn Editor.write_text(mut e: Editor, t: str) {
+    let (a, b) = e.range()
+    e.replace_range(a, b, t.replace("\r\n", "\n").replace("\r", "\n"))
 }
 
-/// Enter: repite la sangría de la línea.
+/// Enter: repeats the line's indentation.
 pub fn Editor.enter(mut e: Editor) {
-    let (a, b) = e.rango()
-    let l = e.lineas[a.fila].clone()
+    let (a, b) = e.range()
+    let l = e.lines[a.row].clone()
     let i: u64 = 0
     while i < a.col && (l.byte(i) == ' ' || l.byte(i) == '\t') { i += 1 }
-    e.reemplazar(a, b, "\n${l[0..i]}")
+    e.replace_range(a, b, "\n${l[0..i]}")
 }
 
-priv fn letra(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
 
-priv fn Editor.antes(e: Editor, p: Pos, palabra: bool) -> Pos {
-    if p.col == 0 { return if p.fila == 0 { p } else { Pos { fila: p.fila - 1, col: e.lineas[p.fila - 1].len() } } }
-    let l = e.lineas[p.fila]
-    let i = previa(l, p.col)
-    if palabra {
-        while i > 0 && l.byte(i) == ' ' { i = previa(l, i) }
-        let clase = letra(l.byte(i))
-        while i > 0 { let k = previa(l, i); if l.byte(k) == ' ' || letra(l.byte(k)) != clase { break }; i = k }
+priv fn Editor.before(e: Editor, p: Pos, word: bool) -> Pos {
+    if p.col == 0 { return if p.row == 0 { p } else { Pos { row: p.row - 1, col: e.lines[p.row - 1].len() } } }
+    let l = e.lines[p.row]
+    let i = preview(l, p.col)
+    if word {
+        while i > 0 && l.byte(i) == ' ' { i = preview(l, i) }
+        let kind = letter(l.byte(i))
+        while i > 0 { let k = preview(l, i); if l.byte(k) == ' ' || letter(l.byte(k)) != kind { break }; i = k }
     }
-    Pos { fila: p.fila, col: i }
+    Pos { row: p.row, col: i }
 }
 
-priv fn Editor.despues(e: Editor, p: Pos, palabra: bool) -> Pos {
-    let l = e.lineas[p.fila]
-    if p.col >= l.len() { return if p.fila + 1 >= e.lineas.len() { p } else { Pos { fila: p.fila + 1, col: 0 } } }
-    let i = siguiente(l, p.col)
-    if palabra {
-        let clase = letra(l.byte(p.col))
-        while i < l.len() && l.byte(i) != ' ' && letra(l.byte(i)) == clase { i = siguiente(l, i) }
+priv fn Editor.after_pos(e: Editor, p: Pos, word: bool) -> Pos {
+    let l = e.lines[p.row]
+    if p.col >= l.len() { return if p.row + 1 >= e.lines.len() { p } else { Pos { row: p.row + 1, col: 0 } } }
+    let i = next_char(l, p.col)
+    if word {
+        let kind = letter(l.byte(p.col))
+        while i < l.len() && l.byte(i) != ' ' && letter(l.byte(i)) == kind { i = next_char(l, i) }
         while i < l.len() && l.byte(i) == ' ' { i += 1 }
     }
-    Pos { fila: p.fila, col: i }
+    Pos { row: p.row, col: i }
 }
 
-pub fn Editor.borrar(mut e: Editor, atras: bool, palabra: bool) {
-    let (a, b) = e.rango()
-    if a == b { if atras { a = e.antes(a, palabra) } else { b = e.despues(b, palabra) } }
-    e.reemplazar(a, b, "")
+pub fn Editor.delete(mut e: Editor, backward: bool, word: bool) {
+    let (a, b) = e.range()
+    if a == b { if backward { a = e.before(a, word) } else { b = e.after_pos(b, word) } }
+    e.replace_range(a, b, "")
 }
 
-/// Tab: con varias líneas elegidas agrega sangría; si no, escribe cuatro espacios. `quitar` la saca.
-pub fn Editor.tab(mut e: Editor, quitar: bool) {
-    let (a, b) = e.rango()
-    if !quitar && a.fila == b.fila { e.escribir("    "); return }
-    let hasta = if b.col == 0 && b.fila > a.fila { b.fila - 1 } else { b.fila }
+/// Tab: with several lines selected it indents; otherwise it types four spaces. `remove` takes it out.
+pub fn Editor.tab(mut e: Editor, remove_script: bool) {
+    let (a, b) = e.range()
+    if !remove_script && a.row == b.row { e.write_text("    "); return }
+    let end = if b.col == 0 && b.row > a.row { b.row - 1 } else { b.row }
     let t: Vec<str> = []
-    for i in a.fila..=hasta {
-        let l = e.lineas[i].clone()
-        if !quitar { t.push(if l.len() == 0 { "" } else { "    $l" }); continue }
+    for i in a.row..=end {
+        let l = e.lines[i].clone()
+        if !remove_script { t.push(if l.len() == 0 { "" } else { "    $l" }); continue }
         let n: u64 = 0
         if l.starts_with("\t") { n = 1 } else { while n < TAB && n < l.len() && l.byte(n) == ' ' { n += 1 } }
         t.push(l[n..l.len()].clone())
     }
-    let nuevo = std.text.join(t, "\n")
-    let desde = Pos { fila: a.fila, col: 0 }
-    let fin = Pos { fila: hasta, col: e.lineas[hasta].len() }
-    if e.entre(desde, fin) == nuevo { return }
-    e.reemplazar(desde, fin, nuevo)
-    if a != b { e.ancla = desde }
+    let new_script = std.text.join(t, "\n")
+    let start = Pos { row: a.row, col: 0 }
+    let finish_at = Pos { row: end, col: e.lines[end].len() }
+    if e.between(start, finish_at) == new_script { return }
+    e.replace_range(start, finish_at, new_script)
+    if a != b { e.anchor = start }
 }
 
-pub fn Editor.deshacer(mut e: Editor) -> bool {
-    let n = e.hechos.len()
+pub fn Editor.undo(mut e: Editor) -> bool {
+    let n = e.done.len()
     if n == 0 { return false }
-    let c = e.hechos[n - 1].clone()
-    let _ = try e.hechos.remove(n - 1)
-    let _ = e.poner(c.desde, fin_de(c.desde, c.puesto), c.quitado)
+    let c = e.done[n - 1].clone()
+    let _ = try e.done.remove(n - 1)
+    let _ = e.put(c.start, end_of(c.start, c.added_text), c.removed)
     e.cursor = c.cursor
-    e.ancla = c.ancla
-    e.celda = .None
-    e.deshechos.push(move c)
+    e.anchor = c.anchor
+    e.cell = .None
+    e.undone.push(move c)
     true
 }
 
-pub fn Editor.rehacer(mut e: Editor) -> bool {
-    let n = e.deshechos.len()
+pub fn Editor.redo(mut e: Editor) -> bool {
+    let n = e.undone.len()
     if n == 0 { return false }
-    let c = e.deshechos[n - 1].clone()
-    let _ = try e.deshechos.remove(n - 1)
-    e.cursor = e.poner(c.desde, fin_de(c.desde, c.quitado), c.puesto)
-    e.ancla = e.cursor
-    e.celda = .None
-    e.hechos.push(move c)
+    let c = e.undone[n - 1].clone()
+    let _ = try e.undone.remove(n - 1)
+    e.cursor = e.put(c.start, end_of(c.start, c.removed), c.added_text)
+    e.anchor = e.cursor
+    e.cell = .None
+    e.done.push(move c)
     true
 }
 
-priv fn Editor.acotar(e: Editor, p: Pos) -> Pos {
-    let f = std.num.min(p.fila, e.lineas.len() - 1)
-    Pos { fila: f, col: e.lineas[f].floor_char_boundary(std.num.min(p.col, e.lineas[f].len())) }
+priv fn Editor.clamp_pos(e: Editor, p: Pos) -> Pos {
+    let f = std.num.min(p.row, e.lines.len() - 1)
+    Pos { row: f, col: e.lines[f].floor_char_boundary(std.num.min(p.col, e.lines[f].len())) }
 }
 
-/// Lleva el cursor a una posición; `extender` conserva la selección.
-pub fn Editor.ir(mut e: Editor, p: Pos, extender: bool) {
-    e.cursor = e.acotar(p)
-    if !extender { e.ancla = e.cursor }
-    e.celda = .None
+/// Moves the cursor to a position; `extend` keeps the selection.
+pub fn Editor.go_to(mut e: Editor, p: Pos, extend: bool) {
+    e.cursor = e.clamp_pos(p)
+    if !extend { e.anchor = e.cursor }
+    e.cell = .None
 }
 
-pub fn Editor.todo(mut e: Editor) {
-    e.ancla = Pos {}
-    e.cursor = Pos { fila: e.lineas.len() - 1, col: e.lineas[e.lineas.len() - 1].len() }
+pub fn Editor.select_all(mut e: Editor) {
+    e.anchor = Pos {}
+    e.cursor = Pos { row: e.lines.len() - 1, col: e.lines[e.lines.len() - 1].len() }
 }
 
-/// Clic: uno ubica el cursor, dos eligen la palabra y tres la línea.
-pub fn Editor.clic(mut e: Editor, fila: u64, celda: u64, clics: u32, extender: bool) {
-    let f = std.num.min(fila, e.lineas.len() - 1)
-    let p = Pos { fila: f, col: columna(e.lineas[f], celda) }
-    e.ir(p, extender)
-    if clics == 2 {
-        let l = e.lineas[f].clone()
+/// Click: one places the cursor, two select the word and three the line.
+pub fn Editor.click(mut e: Editor, row: u64, cell: u64, clicks: u32, extend: bool) {
+    let f = std.num.min(row, e.lines.len() - 1)
+    let p = Pos { row: f, col: column(e.lines[f], cell) }
+    e.go_to(p, extend)
+    if clicks == 2 {
+        let l = e.lines[f].clone()
         let i = p.col
         let j = p.col
-        while i > 0 && letra(l.byte(previa(l, i))) { i = previa(l, i) }
-        while j < l.len() && letra(l.byte(j)) { j = siguiente(l, j) }
-        e.ancla = Pos { fila: f, col: i }
-        e.cursor = Pos { fila: f, col: j }
+        while i > 0 && letter(l.byte(preview(l, i))) { i = preview(l, i) }
+        while j < l.len() && letter(l.byte(j)) { j = next_char(l, j) }
+        e.anchor = Pos { row: f, col: i }
+        e.cursor = Pos { row: f, col: j }
     }
-    if clics >= 3 {
-        e.ancla = Pos { fila: f, col: 0 }
-        e.cursor = if f + 1 < e.lineas.len() { Pos { fila: f + 1, col: 0 } } else { Pos { fila: f, col: e.lineas[f].len() } }
+    if clicks >= 3 {
+        e.anchor = Pos { row: f, col: 0 }
+        e.cursor = if f + 1 < e.lines.len() { Pos { row: f + 1, col: 0 } } else { Pos { row: f, col: e.lines[f].len() } }
     }
 }
 
-priv fn Editor.vertical(mut e: Editor, fila: u64, extender: bool) {
-    let c = e.celda ?? celdas(e.lineas[e.cursor.fila], e.cursor.col)
-    let f = std.num.min(fila, e.lineas.len() - 1)
-    e.ir(Pos { fila: f, col: columna(e.lineas[f], c) }, extender)
-    e.celda = .Some(c)
+priv fn Editor.vertical(mut e: Editor, row: u64, extend: bool) {
+    let c = e.cell ?? cells(e.lines[e.cursor.row], e.cursor.col)
+    let f = std.num.min(row, e.lines.len() - 1)
+    e.go_to(Pos { row: f, col: column(e.lines[f], c) }, extend)
+    e.cell = .Some(c)
 }
 
-/// Teclas de movimiento. `pagina` son las líneas visibles. Devuelve falso si la tecla no mueve.
-pub fn Editor.mover(mut e: Editor, k: ui.KeyIn, extender: bool, ctrl: bool, pagina: u64) -> bool {
+/// Movement keys. `page` is the number of visible lines. Returns false if the key doesn't move.
+pub fn Editor.move_cursor(mut e: Editor, k: ui.KeyIn, extend: bool, ctrl: bool, page: u64) -> bool {
     let c = e.cursor
-    let (a, b) = e.rango()
-    let suelta = e.hay_seleccion() && !extender && !ctrl
+    let (a, b) = e.range()
+    let collapse = e.has_selection() && !extend && !ctrl
     match k {
-        .Left => e.ir(if suelta { a } else { e.antes(c, ctrl) }, extender)
-        .Right => e.ir(if suelta { b } else { e.despues(c, ctrl) }, extender)
-        .Up => e.vertical(if c.fila == 0 { 0 } else { c.fila - 1 }, extender)
-        .Down => e.vertical(c.fila + 1, extender)
-        .PageUp => e.vertical(if c.fila < pagina { 0 } else { c.fila - pagina }, extender)
-        .PageDown => e.vertical(c.fila + pagina, extender)
+        .Left => e.go_to(if collapse { a } else { e.before(c, ctrl) }, extend)
+        .Right => e.go_to(if collapse { b } else { e.after_pos(c, ctrl) }, extend)
+        .Up => e.vertical(if c.row == 0 { 0 } else { c.row - 1 }, extend)
+        .Down => e.vertical(c.row + 1, extend)
+        .PageUp => e.vertical(if c.row < page { 0 } else { c.row - page }, extend)
+        .PageDown => e.vertical(c.row + page, extend)
         .Home => {
-            let l = e.lineas[c.fila].clone()
+            let l = e.lines[c.row].clone()
             let i: u64 = 0
             while i < l.len() && (l.byte(i) == ' ' || l.byte(i) == '\t') { i += 1 }
-            e.ir(if ctrl { Pos {} } else { Pos { fila: c.fila, col: if c.col == i { 0 } else { i } } }, extender)
+            e.go_to(if ctrl { Pos {} } else { Pos { row: c.row, col: if c.col == i { 0 } else { i } } }, extend)
         }
-        .End => e.ir(if ctrl { Pos { fila: e.lineas.len(), col: 999999999 } } else { Pos { fila: c.fila, col: 999999999 } }, extender)
+        .End => e.go_to(if ctrl { Pos { row: e.lines.len(), col: 999999999 } } else { Pos { row: c.row, col: 999999999 } }, extend)
         _ => return false
     }
     true

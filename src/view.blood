@@ -1,0 +1,480 @@
+/// Drawing of the main window.
+namespace bmsql.window
+
+const BAR_H: f32 = 46.0
+const FOOT_H: f32 = 28.0
+const STRIP: f32 = 40.0
+const ROW: f32 = 28.0
+const MARGIN: f32 = 8.0
+const GAP: f32 = 6.0
+
+priv fn bar(s: State, t: Theme, mut v: ui.View<Msg>) {
+    let free = !s.running
+    let ready = s.can_execute()
+    let narrow = v.width() < 1180.0
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("bar", ui.Box { h: fixed(BAR_H), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.col("project", ui.Box { w: fixed(button_width(mut v, t.lang.tr("Project", "Proyecto"))), h: fixed(30.0) }) { mut v =>
+            button(mut v, t, "b", t.lang.tr("Project", "Proyecto"), "folder", .Plain, true, .Menu(if s.menu == .Project { .NoneOpen } else { .Project }))
+            if s.menu == .Project {
+                popup(mut v, t, "menu", 280.0) { mut v =>
+                    menu_entry(mut v, t, "new_script", t.lang.tr("New", "Nuevo"), "", free, .ProjectNew)
+                    menu_entry(mut v, t, "open", t.lang.tr("Open…", "Abrir…"), "Ctrl+O", free, .ProjectOpen)
+                    menu_entry(mut v, t, "save", t.lang.tr("Save", "Guardar"), "Ctrl+S", free, .ProjectSave(false))
+                    menu_entry(mut v, t, "save_as", t.lang.tr("Save as…", "Guardar como…"), "", free, .ProjectSave(true))
+                    menu_entry(mut v, t, "viewed", t.lang.tr("View file contents", "Ver contenido del archivo"), "", true, .ViewContents)
+                    menu_entry(mut v, t, "donde", t.lang.tr("Where data is stored", "Dónde se guardan los datos"), "", true, .ViewWhere)
+                }
+            }
+        }
+        button(mut v, t, "validate", t.lang.tr("Validate", "Validar"), "checkmark", if ready { .Plain } else { .Primary }, s.can_validate(), .Validate)
+        button(mut v, t, "preview", t.lang.tr("Preview", "Vista previa"), "eye", .Plain, s.can_start(), .OpenPreview)
+        button(mut v, t, "execute", t.lang.tr("Run", "Ejecutar"), "play.fill", if ready { .Primary } else { .Plain }, ready, .Execute)
+        button(mut v, t, "stop", t.lang.tr("Stop", "Detener"), "stop.fill", .Plain, s.running, .Stop)
+        v.spacer("s1", fixed(4.0), fixed(1.0))
+        text(mut v, "yes", t.lang.tr("On error:", "Si hay error:"), t.ink)
+        dropdown(mut v, s, t, "mode", t.lang.tr("On error", "Si hay error"), .Mode, if narrow { 200.0 } else { 236.0 }, free, [t.lang.tr("Roll back every database", "Volver atrás en todas las bases"), t.lang.tr("Roll back only that database", "Volver atrás solo en esa base")], if s.cfg.all { 0 } else { 1 }) { i => Msg.Mode(i == 0) }
+        text(mut v, "one_of", t.lang.tr("In parallel:", "En paralelo:"), t.ink)
+        let p: Vec<str> = []
+        let current: u64 = 0
+        for i in 0..bmsql.config.PARALLELS.len() { p.push("${bmsql.config.PARALLELS[i]}"); if bmsql.config.PARALLELS[i] == s.cfg.parallel { current = i } }
+        dropdown(mut v, s, t, "parallel", t.lang.tr("In parallel", "En paralelo"), .Parallel, 62.0, free, p, current) { i => Msg.Parallel(bmsql.config.PARALLELS[i]) }
+        v.space()
+        if narrow { icon_button(mut v, t, "history", t.lang.tr("History", "Historial"), "clock", .Flat, true, .History) } else { button(mut v, t, "history", t.lang.tr("History", "Historial"), "clock", .Flat, true, .History) }
+    }
+}
+
+/// Menu row, with its shortcut on the right.
+priv fn menu_entry(mut v: ui.View<Msg>, t: Theme, key: str, label: str, shortcut: str, enabled: bool, move msg: Msg) {
+    v.stack(key, ui.Box { h: fixed(30.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(t.pane), hover_bg: .Some(if enabled { t.hov } else { t.pane }), color: .Some(if enabled { t.ink } else { t.dim.with_alpha(0.6) }), radius: 3.0, font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: 10.0, right: 0.0, top: center_pad(30.0), bottom: center_pad(30.0) } })
+        if enabled { v.button_box("b", label, .Fill, .Fill, st, move msg) } else { disabled_control(mut v, label, st) }
+        let right = v.style(ui.Style { pad: ui.Insets { right: 10.0, left: 0.0, top: 0.0, bottom: 0.0 } })
+        v.row("a", ui.Box { h: .Fill, align: .Center, style: right }) { mut v => v.decorative(); v.space(); text(mut v, "t", shortcut, t.dim) }
+    }
+}
+
+priv fn scripts(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
+    let free = !s.running
+    let exists = s.scripts.len() > 0
+    panel(mut v, t, "scripts", w, height) { mut v =>
+        strip(mut v, t, "t", STRIP) { mut v =>
+            bold(mut v, "t", "Scripts", t.ink)
+            v.space()
+            icon_button(mut v, t, "up", t.lang.tr("Move up", "Subir"), "arrow.up", .Flat, free && s.sel > 0, .MoveScript(false))
+            icon_button(mut v, t, "down", t.lang.tr("Move down", "Bajar"), "arrow.down", .Flat, free && s.sel + 1 < s.scripts.len(), .MoveScript(true))
+        }
+        rule(mut v, t, "r1")
+        strip(mut v, t, "n", STRIP) { mut v =>
+            button(mut v, t, "new_script", t.lang.tr("New", "Nuevo"), "plus", .Plain, free, .New)
+            button(mut v, t, "open", t.lang.tr("Open…", "Abrir…"), "folder", .Plain, free, .Add)
+        }
+        rule(mut v, t, "r2")
+        let remaining = height - STRIP * 3.0 - 5.0
+        if !exists { v.col("missing", ui.Box { h: fixed(remaining) }) { mut v => empty_state(mut v, t, t.lang.tr("Add the .sql scripts you want to run. They run in this order.", "Agregá los scripts .sql que querés correr. Se ejecutan en este orden."), w) } } else {
+            scroller(mut v, t, "list", s, R_SCRIPTS, s.scripts.len(), remaining, ROW) { mut v, i =>
+                let a = s.cfg.files[i].clone()
+                let name = bmsql.file.name(a.path)
+                let st = v.style(ui.Style { bg: .Some(if i == s.sel { t.sel } else { t.pane }), hover_bg: .Some(if i == s.sel { t.sel } else { t.hov }), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(ROW), align: .Center, gap: 8.0, style: st }) { mut v =>
+                    v.on_click(.Select(i))
+                    v.describe_label("Script ${i + 1}: $name")
+                    checkbox(mut v, t, "c", t.lang.tr("Include $name", "Incluir $name"), mark(a.include), free, .Include(i))
+                    text(mut v, "i", "${i + 1}", t.dim)
+                    let bad = s.scripts[i].blockers.len() > 0 || s.scripts[i].error.len() > 0
+                    let caution = !bad && s.scripts[i].warnings.len() > 0
+                    cell(mut v, "n", "$name${if a.edited { "*" } else { "" }}", std.num.max(w - (if i > 8 { 72.0 } else { 64.0 }) - (if bad || caution { 22.0 } else { 0.0 }) - 6.0, 30.0), t.ink, ui.FACE_REGULAR, false)
+                    if bad { bold(mut v, "m", "!", t.err); v.describe_label(t.lang.tr("Can't validate", "No se puede validar")) }
+                    if caution { text_of(mut v, "m", "▲", t.warn, 11.0, ui.FACE_REGULAR); v.describe_label(t.lang.tr("Review", "Revisar")) }
+                }
+            }
+        }
+        rule(mut v, t, "r3")
+        strip(mut v, t, "footer", STRIP) { mut v =>
+            button(mut v, t, "remove_script", t.lang.tr("Remove", "Quitar"), "xmark", .Flat, free && exists, .Remove(false))
+            button(mut v, t, "everything", t.lang.tr("Remove all", "Quitar todos"), "", .Flat, free && exists, .Remove(true))
+        }
+    }
+}
+
+/// Notice strip above the editor, with as many lines as needed.
+priv fn notice_height(notice_text: str, w: f32) -> f32 { wrap_text(notice_text, std.num.max((w - 24.0) / 6.6, 12.0).to_u64()).len().to_f32() * 20.0 + 10.0 }
+
+priv fn notice(mut v: ui.View<Msg>, t: Theme, key: str, notice_text: str, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.warnb), pad: ui.Insets.xy(12.0, 5.0) })
+    v.col(key, ui.Box { h: fixed(notice_height(notice_text, w)), style: st }) { mut v => paragraph(mut v, t.warn, "p", notice_text, w - 24.0) }
+}
+
+priv fn permissions_text(code: str, lang: bmsql.lang.Lang) -> str {
+    match code {
+        "read" => lang.tr("read only", "solo lectura")
+        "schema" => lang.tr("read and schema", "lectura y estructura")
+        "write" => lang.tr("read and write", "lectura y escritura")
+        _ => lang.tr("not reported", "no informados")
+    }
+}
+
+priv fn notes(v: Vec<bmsql.sql.Note>, lang: bmsql.lang.Lang) -> str {
+    let p: Vec<str> = []
+    for i in 0..std.num.min(v.len(), 3) { let x = v[i].text; p.push(lang.tr("line ${v[i].line}: ${if x.ends_with(".") { x[0..x.len() - 1] } else { x[0..] }}", "línea ${v[i].line}: ${if x.ends_with(".") { x[0..x.len() - 1] } else { x[0..] }}")) }
+    if v.len() > 3 { p.push(lang.tr("and ${v.len() - 3} more", "y ${v.len() - 3} más")) }
+    std.text.join(p, "; ")
+}
+
+priv fn sql(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
+    let free = !s.running
+    panel(mut v, t, "sql", w, height) { mut v =>
+        if s.sel >= s.scripts.len() {
+            strip(mut v, t, "t", STRIP) { mut v => bold(mut v, "t", t.lang.tr("No script", "Sin script"), t.ink) }
+            rule(mut v, t, "r")
+            empty_state(mut v, t, t.lang.tr("Create a script with New, or open .sql files from the panel on the left.", "Creá un script con Nuevo o abrí archivos .sql desde el panel de la izquierda."), w)
+            return
+        }
+        let a = s.cfg.files[s.sel].clone()
+        let g = s.scripts[s.sel]
+        let ms = s.engines()
+        let mixed = ms.len() > 1
+        let compact = w < 500.0
+        strip(mut v, t, "t", STRIP) { mut v =>
+            cell(mut v, "n", "${bmsql.file.name(a.path)}${if a.edited { "*" } else { "" }}", std.num.max(w - 236.0 - (if !mixed { 0.0 } else if compact { 135.0 } else { 252.0 }), 60.0), t.ink, ui.FACE_SEMIBOLD, false)
+            v.space()
+            if mixed {
+                if !compact { text(mut v, "a", t.lang.tr("Apply to:", "Aplicar a:"), t.ink) }
+                let names: Vec<str> = [t.lang.tr("All databases", "Todas las bases")]
+                let codes: Vec<u64> = [0]
+                for i in 0..bmsql.sql.ENGINES.len() {
+                    let present = a.only == i + 1
+                    for m in ms { if m == bmsql.sql.ENGINES[i] { present = true } }
+                    if present { names.push(t.lang.tr("${bmsql.sql.ENGINES[i].name()} only", "Solo ${bmsql.sql.ENGINES[i].name()}")); codes.push(i + 1) }
+                }
+                let current: u64 = 0
+                for i in 0..codes.len() { if codes[i] == a.only { current = i } }
+                dropdown(mut v, s, t, "d", t.lang.tr("Apply to", "Aplicar a"), .Target, if compact { 130.0 } else { 170.0 }, free, names, current) { i => Msg.Target(codes[i]) }
+            }
+            button(mut v, t, "probe", t.lang.tr("Test selection", "Probar selección"), "", .Plain, free, .TestSelection)
+            button(mut v, t, "save", t.lang.tr("Save", "Guardar"), "", .Plain, free && (a.edited || a.copied), .SaveScript)
+        }
+        rule(mut v, t, "r")
+        let remaining = height - STRIP - 3.0
+        if g.error.len() > 0 { let x = "${g.error}."; notice(mut v, t, "a0", x, w); remaining -= notice_height(x, w) }
+        if a.copied && !a.edited {
+            let st = v.style(ui.Style { bg: .Some(t.sel), pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("copy", ui.Box { h: fixed(STRIP), align: .Center, gap: 8.0, style: st }) { mut v =>
+                cell(mut v, "t", t.lang.tr("This is the copy saved in the project: the file changed or is missing.", "Es la copia guardada en el proyecto: el archivo cambió o no está."), w - 160.0, t.ink, ui.FACE_REGULAR, false)
+                v.space()
+                button(mut v, t, "use", t.lang.tr("Use the file", "Usar el archivo"), "", .Plain, free, .UseFile)
+            }
+            remaining -= STRIP
+        }
+        if g.blockers.len() > 0 { let x = t.lang.tr("This script can't be validated: ${notes(g.blockers, t.lang)}. Fix it before validating.", "Este script no se puede validar: ${notes(g.blockers, t.lang)}. Hay que corregirlo para poder validar."); notice(mut v, t, "a1", x, w); remaining -= notice_height(x, w) }
+        if g.warnings.len() > 0 { let x = t.lang.tr("Review: ${notes(g.warnings, t.lang)}. You can still validate.", "Revisar: ${notes(g.warnings, t.lang)}. No impide validar."); notice(mut v, t, "a2", x, w); remaining -= notice_height(x, w) }
+        if g.already > 0 {
+            let st = v.style(ui.Style { bg: .Some(t.warnb), pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("already", ui.Box { h: fixed(30.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+                text(mut v, "t", t.lang.tr("Already run on ${if g.already == 1 { "1 of the selected databases" } else { "${g.already} of the selected databases" }}.", "Ya se ejecutó en ${if g.already == 1 { "1 de las bases elegidas" } else { "${g.already} de las bases elegidas" }}."), t.warn)
+                option(mut v, t, "o", t.lang.tr("Run it there again", "Ejecutarlo ahí de nuevo"), mark(a.repeat_run), free, .Repeat)
+            }
+            remaining -= 30.0
+        }
+        editor(s, t, mut v, w - 2.0, std.num.max(remaining, 60.0))
+    }
+}
+
+const GUTTER: f32 = 50.0
+
+priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f32) {
+    let g = s.scripts[s.sel]
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+    let cw = v.measure_text("00000000000000000000", mono) / 20.0
+    let height = total_height - 12.0
+    let n = g.editor.lines.len()
+    // Leaves room below the last line to type comfortably.
+    let total = n.to_f32() * LINE_H + 40.0
+    let limit = std.num.max(total - height, 0.0)
+    let y = std.num.min(s.scroll[R_SQL], limit)
+    let start = (y / LINE_H).to_u64()
+    let end = std.num.min(start + (height / LINE_H).to_u64() + 1, n)
+    let width = w - GUTTER - 22.0
+    let skip = (s.side[R_SQL] / cw).to_u64()
+    let fit = (width / cw).to_u64() + 1
+    let frame = Frame { height: height - 8.0, width, cw }
+    let (a, b) = g.editor.range()
+    let exists = g.editor.has_selection()
+    let focus = s.focus
+    let longest: u64 = 0
+    let box_st = v.style(ui.Style { clip_children: true, bg: .Some(t.pane) })
+    v.row("editor", ui.Box { h: fixed(height), style: box_st }) { mut v =>
+        let num = v.style(ui.Style { bg: .Some(t.sub), clip_children: true, pad: ui.Insets { top: 4.0, left: 0.0, right: 0.0, bottom: 0.0 } })
+        v.col("gutter", ui.Box { w: fixed(GUTTER), h: .Fill, style: num }) { mut v =>
+            v.decorative()
+            let st = v.style(ui.Style { font: mono, color: .Some(t.dim), text_align: .Some(.Right), pad: ui.Insets { right: 9.0, left: 0.0, top: 0.0, bottom: 0.0 } })
+            for i in start..end { v.text_box("n$i", "${i + 1}", fixed(GUTTER), fixed(LINE_H), st) }
+        }
+        let sheet = v.style(ui.Style { clip_children: true, pad: ui.Insets { top: 4.0, left: 10.0, right: 0.0, bottom: 0.0 } })
+        v.col("text", ui.Box { w: fixed(w - GUTTER - 12.0), h: .Fill, style: sheet }) { mut v =>
+            for i in start..end {
+                let l = g.editor.lines[i]
+                longest = std.num.max(longest, l.len())
+                v.stack_at("l", i, ui.Box { h: fixed(LINE_H) }) { mut v =>
+                    if exists && i >= a.row && i <= b.row {
+                        let x0 = if i == a.row { bmsql.editor.cells(l, a.col) } else { 0 }
+                        let x1 = if i == b.row { bmsql.editor.cells(l, b.col) } else { bmsql.editor.cells(l, l.len()) + 1 }
+                        x0 = std.num.max(x0, skip) - skip
+                        x1 = std.num.min(std.num.max(x1, skip) - skip, fit)
+                        if x1 > x0 {
+                            v.row("s", ui.Box { h: .Fill }) { mut v =>
+                                v.spacer("a", fixed(x0.to_f32() * cw), fixed(1.0))
+                                let st = v.style(ui.Style { bg: .Some(t.mark) })
+                                v.rect("m", ui.Box { w: fixed((x1 - x0).to_f32() * cw), h: fixed(LINE_H), style: st })
+                            }
+                        }
+                    }
+                    v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                        if same(g.lines, i, l) { spans(mut v, t, g.lines[i], cw, skip, fit, LINE_H) }
+                        else { spans(mut v, t, [bmsql.sql.Span { kind: .Normal, text: l.replace("\t", "    ") }], cw, skip, fit, LINE_H) }
+                    }
+                    if focus && i == g.editor.cursor.row {
+                        let x = bmsql.editor.cells(l, g.editor.cursor.col)
+                        if x >= skip {
+                            v.row("c", ui.Box { h: .Fill }) { mut v =>
+                                v.spacer("a", fixed((x - skip).to_f32() * cw), fixed(1.0))
+                                let st = v.style(ui.Style { bg: .Some(t.ink) })
+                                v.rect("m", ui.Box { w: fixed(1.5), h: fixed(LINE_H), style: st })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if limit > 0.0 { vbar(mut v, t, s, R_SQL, total, height, y) }
+    }
+    v.describe_label(t.lang.tr("SQL editor", "Editor SQL"))
+    v.on_input { move e => {
+        let row = (std.num.max(e.y - 4.0 + y, 0.0) / LINE_H).to_u64()
+        let cell_x = (std.num.max(e.x - GUTTER - 10.0, 0.0) / cw + 0.5).to_u64() + skip
+        match e.kind {
+            .Wheel { dx, dy, .. } => if e.mods.shift { .Send(.Scroll { what: R_SQL, dx: dx + dy, dy: 0.0 }) } else { .Send(.Scroll { what: R_SQL, dx, dy: y + dy - s.scroll[R_SQL] }) }
+            .Down { button, clicks } => if button == .Left && e.x < w - 12.0 { .Send(.Click { row, cell: cell_x, clicks: clicks, extend: e.mods.shift }) } else { .Pass }
+            .Move => if s.pressed { .Send(.Drag { row, cell: cell_x, frame }) } else { .Pass }
+            .Up { .. } => .Send(.Release)
+            .Cancel => .Send(.Release)
+            .Focus => .Send(.EditorFocus(true))
+            .Blur => .Send(.EditorFocus(false))
+            .Text { text } => .Send(.Type { text: text.clone(), frame })
+            // Ctrl+Alt is AltGr: it types a letter.
+            .Key { key, .. } => if editor_key(key, e.mods.cmd && !e.mods.opt) { .Send(.KeyPress { key, shift: e.mods.shift, ctrl: e.mods.cmd, frame }) } else { .Pass }
+            _ => .Pass
+        }
+    } }
+    let length = (longest + 4).to_f32() * cw
+    v.row("editor_end", ui.Box { h: fixed(12.0) }) { mut v => if length > width || s.side[R_SQL] > 0.0 { hbar(mut v, t, s, R_SQL, std.num.max(length, s.side[R_SQL] + width), w - 12.0) } }
+}
+
+/// Keys the editor uses; the rest go on to the window shortcuts.
+fn editor_key(k: ui.KeyIn, ctrl: bool) -> bool {
+    match k {
+        .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Backspace | .Delete | .Enter | .Tab | .Space => true
+        .Char { ch } => ctrl && (ch == 'a' || ch == 'c' || ch == 'v' || ch == 'x' || ch == 'y' || ch == 'z')
+        _ => false
+    }
+}
+
+/// The stored colors match the current text of the line.
+fn same(lines: Vec<Vec<bmsql.sql.Span>>, i: u64, l: str) -> bool {
+    if i >= lines.len() { return false }
+    let joined = std.text.Builder.new()
+    for x in lines[i] { joined.push_str(x.text) }
+    let t = joined.finish()
+    if l.contains("\t") { t == l.replace("\t", "    ") } else { t == l }
+}
+
+priv fn dbs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
+    let free = !s.running
+    let l = s.cfg.lists[s.cfg.list]
+    let m = l.dbs.len()
+    let n = s.selected_dbs()
+    panel(mut v, t, "dbs", w, height) { mut v =>
+        strip(mut v, t, "t", STRIP) { mut v =>
+            bold(mut v, "t", t.lang.tr("Distribution list", "Lista de distribución"), t.ink)
+            v.space()
+            button(mut v, t, "check", t.lang.tr("Check", "Comprobar"), "checkmark", .Flat, free && n > 0, .Check)
+            pill(mut v, t, "p", l.environment)
+        }
+        rule(mut v, t, "r1")
+        strip(mut v, t, "l", STRIP) { mut v =>
+            let names: Vec<str> = []
+            for x in s.cfg.lists { names.push(x.name.clone()) }
+            dropdown(mut v, s, t, "list", t.lang.tr("List", "Lista"), .List, w - 53.0, free, names, s.cfg.list) { i => Msg.ListSelect(i) }
+            button_of(mut v, t, "cfg", "", t.lang.tr("Set up lists and servers", "Configurar listas y servidores"), "gear", .Plain, free, 30.0, .Lists)
+        }
+        strip(mut v, t, "b", 34.0) { mut v => field(mut v, s, t, C_SEARCH, t.lang.tr("Search databases", "Buscar base"), t.lang.tr("Search databases", "Buscar base"), .Fill) }
+        strip(mut v, t, "s", 28.0) { mut v => option(mut v, t, "o", t.lang.tr("$n of $m selected", "$n de $m seleccionadas"), if n == 0 { .No } else if n == m { .Yes } else { .Partial }, free && m > 0, .DbsAll) }
+        rule(mut v, t, "r2")
+        // Width of each column: the checkbox, database, server, size and status.
+        let ct: f32 = 62.0
+        let ce: f32 = 92.0
+        let cb = std.num.max((w - 16.0 - 12.0 - 16.0 - 32.0 - ct - ce) * 0.58, 60.0)
+        let cs = std.num.max((w - 16.0 - 12.0 - 16.0 - 32.0 - ct - ce) * 0.42, 40.0)
+        strip(mut v, t, "h", 27.0) { mut v =>
+            v.spacer("c", fixed(19.0), fixed(1.0))
+            sort_column(mut v, s, t, 1, t.lang.tr("Database", "Base"), cb + 3.0, false)
+            sort_column(mut v, s, t, 2, t.lang.tr("Server", "Servidor"), cs + 3.0, false)
+            sort_column(mut v, s, t, 3, t.lang.tr("Size", "Tamaño"), ct + 3.0, true)
+            sort_column(mut v, s, t, 4, t.lang.tr("Status", "Estado"), ce, false)
+        }
+        rule(mut v, t, "r3")
+        let shown = s.visible_dbs()
+        let exists = m > 0
+        let with_facts = exists && height >= 320.0
+        let facts: f32 = if with_facts { 114.0 } else { 0.0 }
+        let remaining = std.num.max(height - STRIP * 2.0 - 34.0 - 28.0 - 27.0 - 6.0 - facts, ROW)
+        if shown.len() == 0 { v.col("missing", ui.Box { h: fixed(remaining) }) { mut v => empty_state(mut v, t, if exists { t.lang.tr("No database matches the search.", "Ninguna base coincide con la búsqueda.") } else { t.lang.tr("The list is empty. Use the settings button to add servers and choose their databases.", "La lista está vacía. Con el botón de configuración agregás servidores y elegís sus bases.") }, w) } } else {
+            scroller(mut v, t, "db_list", s, R_DBS, shown.len(), remaining, ROW) { mut v, k =>
+                let i = shown[k]
+                let b = l.dbs[i]
+                let server = s.server_name(b.server)
+                let st = v.style(ui.Style { bg: .Some(if i == s.db { t.sel } else { t.pane }), hover_bg: .Some(if i == s.db { t.sel } else { t.hov }), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(ROW), align: .Center, gap: 8.0, style: st }) { mut v =>
+                    v.on_click(.DbSelect(i))
+                    v.describe_label(t.lang.tr("Database $server.${b.name}", "Base $server.${b.name}"))
+                    checkbox(mut v, t, "c", t.lang.tr("Include $server.${b.name}", "Incluir $server.${b.name}"), mark(b.include), free, .DbInclude(i))
+                    v.row("b", ui.Box { w: fixed(cb), gap: 6.0, align: .Center }) { mut v =>
+                        if s.db_engine(i) is .Some(mo) { cylinder(mut v, "m", mo) }
+                        cell(mut v, "n", b.name, cb - 27.0, t.ink, ui.FACE_REGULAR, false)
+                    }
+                    cell(mut v, "s", server, cs, t.dim, ui.FACE_REGULAR, false)
+                    let mb: u64 = 0
+                    if s.facts(i) is .Some(f) { mb = f.mb }
+                    cell(mut v, "z", if mb > 0 { size_text(mb, t.lang) } else { "–" }, ct, if mb > 0 { t.ink } else { t.dim }, ui.FACE_REGULAR, true)
+                    match s.db_status(i) { .Some(e) => cell(mut v, "e", e.0, ce, t.tone(e.1), ui.FACE_REGULAR, false), .None => cell(mut v, "e", "–", ce, t.dim, ui.FACE_REGULAR, false) }
+                }
+            }
+        }
+        if with_facts {
+            rule(mut v, t, "r4")
+            let st = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(10.0, 7.0) })
+            v.col("facts", ui.Box { h: fixed(facts), gap: 3.0, style: st }) { mut v =>
+                v.row("n", ui.Box { gap: 6.0, align: .Center, h: fixed(22.0) }) { mut v =>
+                    if s.db_engine(s.db) is .Some(mo) { cylinder(mut v, "m", mo) }
+                    cell(mut v, "t", s.full_db_name(s.db), w - 50.0, t.ink, ui.FACE_SEMIBOLD, false)
+                }
+                let f = s.facts(s.db) ?? bmsql.ledger.Facts {}
+                let missing = f.version.len() == 0
+                let half = (w - 22.0) / 2.0
+                v.row("a", ui.Box { h: fixed(20.0) }) { mut v =>
+                    fact(mut v, t, "v", t.lang.tr("Version", "Versión"), if missing { t.lang.tr("not checked", "sin comprobar") } else { f.version }, 80.0, half, t.ink)
+                    fact(mut v, t, "z", t.lang.tr("Size", "Tamaño"), if missing { "–" } else { size_text(f.mb, t.lang) }, 88.0, half, t.ink)
+                }
+                v.row("b", ui.Box { h: fixed(20.0) }) { mut v =>
+                    fact(mut v, t, "p", t.lang.tr("Permissions", "Permisos"), if missing { "–" } else { permissions_text(f.permissions, t.lang) }, 80.0, half, if f.permissions == "schema" { t.ok } else if f.permissions == "read" { t.warn } else { t.ink })
+                    fact(mut v, t, "b", t.lang.tr("Last backup", "Último backup"), if missing { "–" } else { f.backup }, 88.0, half, t.ink)
+                }
+                v.row("c", ui.Box { h: fixed(20.0) }) { mut v => fact(mut v, t, "u", t.lang.tr("Last run", "Última ejecución"), if f.last.len() > 0 { f.last } else { t.lang.tr("none from this application", "ninguna desde esta aplicación") }, 104.0, w - 22.0, t.ink) }
+            }
+        }
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, t: Theme, key: str, name: str, value: str, a: f32, w: f32, c: ui.Color) {
+    v.row(key, ui.Box { w: fixed(w), h: fixed(20.0) }) { mut v =>
+        cell(mut v, "n", name, a, t.dim, ui.FACE_REGULAR, false)
+        cell(mut v, "v", value, w - a - 6.0, c, ui.FACE_REGULAR, false)
+    }
+}
+
+priv fn sort_column(mut v: ui.View<Msg>, s: State, t: Theme, k: u64, name: str, w: f32, align_right: bool) {
+    let arrow = if s.order != k { "" } else if s.descending { " ↓" } else { " ↑" }
+    let st = v.style(ui.Style { bg: .Some(t.sub), hover_bg: .Some(t.sub), pressed_bg: .Some(t.sub), color: .Some(t.ink), hover_color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_align: .Some(if align_right { .Right } else { .Left }), pad: ui.Insets { top: center_pad(22.0), left: 0.0, right: 0.0, bottom: center_pad(22.0) } })
+    v.button_box("o$k", "$name$arrow", fixed(w), fixed(22.0), st, .Sort(k))
+    v.describe_label(t.lang.tr("Sort by ${std.text.lower(name)}", "Ordenar por ${std.text.lower(name)}"))
+}
+
+/// Draggable separator: 0 and 1 vertical, 2 horizontal.
+priv fn splitter(mut v: ui.View<Msg>, s: State, t: Theme, what: u64, length: f32) {
+    let measure = if what == 0 { s.cfg.left_w } else if what == 1 { s.cfg.right } else { s.cfg.bottom_h }
+    let st = v.style(ui.Style { hover_bg: .Some(t.accent.with_alpha(0.5)), bg: .Some(ui.Color.clear()), radius: 2.0 })
+    v.row_at("splitter", what, ui.Box { w: if what == 2 { .Fill } else { fixed(GAP) }, h: fixed(if what == 2 { GAP } else { length }), style: st }) { mut v => v.decorative() }
+    v.on_drag { d => match d.kind { .Start => .Some(.Grab(measure)), .Cancel => .None, _ => .Some(.Measure { what, d: if what == 2 { d.dy } else { d.dx } }) } }
+}
+
+priv fn status_bar(s: State, t: Theme, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("footer", ui.Box { h: fixed(FOOT_H), align: .Center, gap: 16.0, style: st }) { mut v =>
+        let severe = false
+        if s.viewed < s.runs.len() {
+            let c = s.runs[s.viewed]
+            let n = c.dbs.len()
+            let q = c.settled_count()
+            if !c.finished {
+                let back_color = v.style(ui.Style { bg: .Some(t.line), radius: 2.5, clip_children: true })
+                v.row("progress", ui.Box { w: fixed(130.0), h: fixed(5.0), style: back_color }) { mut v =>
+                    let st = v.style(ui.Style { bg: .Some(t.accent), radius: 2.5 })
+                    v.rect("r", ui.Box { w: fixed(130.0 * q.to_f32() / std.num.max(n, 1).to_f32()), h: fixed(5.0), style: st })
+                }
+            }
+            severe = c.finished && c.severe && s.notice == c.text
+        }
+        text(mut v, "notice", s.notice, if severe { t.err } else { t.ink })
+        v.describe_live_polite()
+        if s.viewed < s.runs.len() {
+            let c = s.runs[s.viewed]
+            text(mut v, "n", t.lang.tr("${c.settled_count()} of ${count_of(c.dbs.len(), "database", "databases")}", "${c.settled_count()} de ${count_of(c.dbs.len(), "base", "bases")}"), t.dim)
+            text(mut v, "s", seconds(if c.finished { c.ms } else { (std.perf.now_ns() - s.t0) / 1_000_000 }, t.lang), t.dim)
+            if c.kind != .Check { text(mut v, "f", count_of(c.rows, t.lang.tr("row", "fila"), t.lang.tr("rows", "filas")), t.dim) }
+        }
+        if s.can_execute() { text(mut v, "ok", t.lang.tr("Ready to run", "Se puede ejecutar"), t.ok) }
+        v.space()
+        if !s.running {
+            let missing = s.offline().len()
+            let pending = s.pending_dbs()
+            let same_selection = s.selected_dbs() == pending.len()
+            for i in pending { if !s.cfg.lists[s.cfg.list].dbs[i].include { same_selection = false } }
+            if missing > 0 { button_of(mut v, t, "drop", t.lang.tr("Remove ${if missing == 1 { "the offline database" } else { "the $missing offline databases" }}", "Quitar ${if missing == 1 { "la base" } else { "las $missing bases" }} sin conexión"), "", "", .Plain, true, 23.0, .DropOffline) }
+            else if pending.len() > 0 && !same_selection { button_of(mut v, t, "pending_dbs", t.lang.tr("Select only ${if pending.len() == 1 { "the pending one" } else { "the ${pending.len()} pending ones" }}", "Seleccionar solo ${if pending.len() == 1 { "la pendiente" } else { "las ${pending.len()} pendientes" }}"), "", "", .Plain, true, 23.0, .OnlyPending) }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = theme(s.dark, s.lang)
+    let w = v.width()
+    let h = v.height()
+    let usable = w - MARGIN * 2.0
+    let bottom_height = clamp(s.cfg.bottom_h, 120.0, std.num.max(h - 330.0, 120.0))
+    let height = std.num.max(h - BAR_H - bottom_height - GAP - FOOT_H, 160.0)
+    let left_w = clamp(s.cfg.left_w, 180.0, w * 0.4)
+    let right = clamp(s.cfg.right, 300.0, std.num.max(usable - left_w - GAP * 2.0 - 430.0, 300.0))
+    let root = v.style(ui.Style { bg: .Some(t.mica) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        if s.menu != .NoneOpen && s.dialog == .NoneOpen {
+            // A click outside closes the menu.
+            let veil = v.style(ui.Style { overlay: true, blocks_input: true })
+            v.col("menu_veil", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+                v.on_click(.Menu(.NoneOpen))
+                v.key(.Escape, ui.Mods {}, .Menu(.NoneOpen))
+            }
+        }
+        v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            bar(s, t, mut v)
+            let sides = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 0.0) })
+            v.row("middle", ui.Box { h: fixed(height), style: sides }) { mut v =>
+                scripts(s, t, mut v, left_w, height)
+                splitter(mut v, s, t, 0, height)
+                sql(s, t, mut v, std.num.max(usable - left_w - right - GAP * 2.0, 200.0), height)
+                splitter(mut v, s, t, 1, height)
+                dbs(s, t, mut v, right, height)
+            }
+            splitter(mut v, s, t, 2, 0.0)
+            let sides2 = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 0.0) })
+            v.row("bottom_h", ui.Box { h: fixed(bottom_height), style: sides2 }) { mut v => output(s, t, mut v, usable, bottom_height) }
+            status_bar(s, t, mut v)
+        }
+        if s.dialog == .NoneOpen {
+            v.key(.F { n: 5 }, ui.Mods { cmd: true }, .Validate)
+            v.key(.F { n: 5 }, ui.Mods {}, .Execute)
+            v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .ProjectOpen)
+            v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .ProjectSave(false))
+        }
+        dialogs(s, t, mut v, w, h)
+    }
+}

@@ -1,0 +1,203 @@
+/// A validation, run or check: what ran, where and what happened. Kept in memory until the program closes.
+namespace bmsql.run
+
+@derive(Copy, Eq) pub enum Kind { Validation, Execution, Check }
+
+/// How a status is painted.
+@derive(Copy, Eq) pub enum Tone { Good, Bad, Attention, Active, Gray }
+
+pub const NONE: u64 = bmsql.runner.NONE
+
+/// `key` identifies it in the ledger.
+pub struct Db { pub name: str, pub server: str, pub engine: bmsql.sql.Engine, pub key: str }
+
+/// `file` is its position in the scripts panel at the start; `NONE` if a selection was tested.
+pub struct Script { pub name: str, pub sql: str, pub fingerprint: str, pub file: u64 }
+
+@derive(Copy) pub struct Cell { pub step: Option<bmsql.runner.Step> = .None, pub affected: i64 = 0, pub preview: i64 = -1 }
+
+pub struct Message { pub time_of_day: str, pub db: u64, pub script: u64, pub line: u64, pub kind: bmsql.runner.MessageKind, pub text: str }
+
+/// `order`: which one it is, if the script returned several tables.
+pub struct Table { pub db: u64, pub script: u64, pub order: u64, pub data: bmsql.odbc.Table }
+
+pub struct Run {
+    pub lang: bmsql.lang.Lang = .En
+    pub kind: Kind
+    pub date: str = ""
+    pub time_of_day: str = ""
+    pub project: str = ""
+    pub list: str = ""
+    pub environment: str = ""
+    pub all: bool = true
+    /// Only the text selected in the editor was tested.
+    pub selection: bool = false
+    pub dbs: Vec<Db> = []
+    pub scripts: Vec<Script> = []
+    pub phases: Vec<bmsql.runner.Phase> = []
+    pub details: Vec<str> = []
+    /// By database and by script.
+    pub cells: Vec<Vec<Cell>> = []
+    pub messages: Vec<Message> = []
+    pub tables: Vec<Table> = []
+    pub visible: Vec<bool> = []
+    pub rows: u64 = 0
+    pub lists: u64 = 0
+    pub finished: bool = false
+    pub text: str = ""
+    pub severe: bool = false
+    pub ms: u64 = 0
+    pub offline: u64 = 0
+}
+
+pub fn Kind.name(c: Kind, lang: bmsql.lang.Lang) -> str { match c { .Validation => lang.tr("Validation", "Validación"), .Execution => lang.tr("Run", "Ejecución"), .Check => lang.tr("Check", "Comprobación") } }
+
+pub fn Db.full_name(b: Db) -> str { "${b.server}.${b.name}" }
+
+pub fn of_phase(f: bmsql.runner.Phase, lang: bmsql.lang.Lang) -> (str, Tone) {
+    match f {
+        .Offline => (lang.tr("offline", "sin conexión"), .Bad)
+        .Connected => (lang.tr("connected", "conectada"), .Good)
+        .NotRun => (lang.tr("not run", "no ejecutado"), .Gray)
+        .AlreadyDone => (lang.tr("already run", "ya ejecutado"), .Gray)
+        .Waiting => (lang.tr("pending", "pendiente"), .Gray)
+        .Connecting => (lang.tr("connecting", "conectando"), .Active)
+        .Running => (lang.tr("running", "ejecutando"), .Active)
+        .Ready => (lang.tr("uncommitted", "sin confirmar"), .Active)
+        .Valid => (lang.tr("passed", "correcto"), .Good)
+        .Committed => (lang.tr("committed", "confirmado"), .Good)
+        .RolledBack => (lang.tr("rolled back", "revertido"), .Attention)
+        .Error => ("error", .Bad)
+        .Canceled => (lang.tr("stopped", "detenido"), .Attention)
+        .Unsure => (lang.tr("check manually", "revisar a mano"), .Bad)
+    }
+}
+
+/// The database won't change status anymore.
+pub fn settled(f: bmsql.runner.Phase) -> bool { match f { .Waiting | .Connecting | .Running | .Connected => false, _ => true } }
+
+/// Status of a script on a database: depends on how the database ended.
+pub fn Run.cell(c: Run, b: u64, g: u64) -> (str, Tone) {
+    let f = c.phases[b]
+    match c.cells[b][g].step {
+        .None => if c.finished || settled(f) { (c.lang.tr("not run", "no ejecutado"), .Gray) } else { (c.lang.tr("pending", "pendiente"), .Gray) }
+        .Some(p) => match p {
+            .NotApplicable => (c.lang.tr("not applicable", "no aplica"), .Gray)
+            .Done => (c.lang.tr("already run", "ya ejecutado"), .Gray)
+            .Bad => ("error", .Bad)
+            .Running => if settled(f) { (c.lang.tr("stopped", "detenido"), .Attention) } else { (c.lang.tr("running", "ejecutando"), .Active) }
+            .Good => if f == .Unsure { (c.lang.tr("check manually", "revisar a mano"), .Bad) } else if c.kind == .Validation { (c.lang.tr("passed", "correcto"), .Good) } else {
+                match f { .Committed => (c.lang.tr("committed", "confirmado"), .Good), .RolledBack | .Error => (c.lang.tr("rolled back", "revertido"), .Attention), _ => (c.lang.tr("uncommitted", "sin confirmar"), .Active) }
+            }
+        }
+    }
+}
+
+/// Summary of a script across all databases: the most serious wins.
+pub fn Run.script(c: Run, g: u64) -> Tone {
+    let best: Tone = .Gray
+    for b in 0..c.dbs.len() {
+        let (_, t) = c.cell(b, g)
+        if t == .Bad { return .Bad }
+        if t == .Attention { best = .Attention }
+        if t == .Active && best != .Attention { best = .Active }
+        if t == .Good && best == .Gray { best = .Good }
+    }
+    best
+}
+
+pub fn Run.settled_count(c: Run) -> u64 {
+    let n: u64 = 0
+    for f in c.phases { if c.finished || settled(f) { n += 1 } }
+    n
+}
+
+pub fn Run.all_visible(c: Run) -> bool { for v in c.visible { if !v { return false } }; true }
+
+@derive(Copy) pub struct Diff { pub db: u64, pub script: u64, pub before: i64, pub now: i64 }
+
+/// Rows affected when validating and when running; those that don't match go first.
+pub fn Run.comparison(c: Run) -> Vec<Diff> {
+    let equal: Vec<Diff> = []
+    let out: Vec<Diff> = []
+    if c.kind != .Execution { return out }
+    for b in 0..c.dbs.len() {
+        for g in 0..c.scripts.len() {
+            let x = c.cells[b][g]
+            if x.step != .Some(.Good) || x.preview < 0 || (x.preview == 0 && x.affected == 0) { continue }
+            let d = Diff { db: b, script: g, before: x.preview, now: x.affected }
+            if d.before != d.now { out.push(d) } else { equal.push(d) }
+        }
+    }
+    for d in equal { out.push(d) }
+    out
+}
+
+pub fn different(v: Vec<Diff>) -> u64 { let n: u64 = 0; for d in v { if d.before != d.now { n += 1 } }; n }
+
+/// Tables from different databases with the same columns, shown together. `widths` in letters.
+pub struct Group { pub script: u64, pub order: u64, pub columns: Vec<str>, pub tables: Vec<u64>, pub widths: Vec<u64>, pub rows: u64, pub truncated: bool }
+
+pub fn letters(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+
+pub fn Run.groups(c: Run, filter: Option<u64>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for i in 0..c.tables.len() {
+        let t = c.tables[i]
+        if !c.visible[t.db] || (!(filter is .None) && filter != .Some(t.script)) { continue }
+        let which = out.len()
+        for k in 0..out.len() { if out[k].script == t.script && out[k].order == t.order && out[k].columns == t.data.columns { which = k } }
+        if which == out.len() {
+            let a: Vec<u64> = []
+            for x in t.data.columns { a.push(if x.len() == 0 { 12 } else { letters(x) }) }
+            out.push(Group { script: t.script, order: t.order, columns: t.data.columns.clone(), tables: [], widths: move a, rows: 0, truncated: false })
+        }
+        out[which].tables.push(i)
+        out[which].rows += t.data.rows.len()
+        if t.data.truncated { out[which].truncated = true }
+        for f in t.data.rows { for k in 0..f.len() { out[which].widths[k] = std.num.max(out[which].widths[k], letters(f[k])) } }
+    }
+    for k in 0..out.len() { let v = out[k].tables.clone(); v.sort_by_key { i => c.tables[i].db }; out[k].tables = move v }
+    out.sort_by_key { g => g.script * 1000 + g.order }
+    out
+}
+
+priv fn csv_field(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") { "\"${s.replace("\"", "\"\"")}\"" } else { s.clone() }
+}
+
+fn pad_to(s: str, n: u64) -> str {
+    let k = letters(s)
+    if k >= n { s.clone() } else { "$s${" ".repeat(n - k)}" }
+}
+
+fn db_width(c: Run) -> u64 { let n: u64 = 4; for b in c.dbs { n = std.num.max(n, letters(b.full_name())) }; n }
+
+/// A cell on a single line.
+pub fn flat(s: str) -> str { s.replace("\r", "").replace("\n", " ").replace("\t", " ") }
+
+fn export_line(db: str, v: Vec<str>, widths: Vec<u64>, db_w: u64, with_db: bool, csv: bool) -> str {
+    let r: Vec<str> = []
+    if with_db { r.push(if csv { csv_field(db) } else { pad_to(db, db_w) }) }
+    for i in 0..v.len() { r.push(if csv { csv_field(v[i]) } else { pad_to(flat(v[i]), widths[i]) }) }
+    std.text.join(r, if csv { "," } else { "  " })
+}
+
+/// Results to save, as CSV or as aligned text.
+pub fn Run.export_rows(c: Run, filter: Option<u64>, with_db: bool, csv: bool) -> str {
+    let out = std.text.Builder.new()
+    let db_w = db_width(c)
+    let g = c.groups(filter)
+    for k in 0..g.len() {
+        if k > 0 { out.push_str("\r\n") }
+        if !csv { out.push_str("${c.scripts[g[k].script].name}\r\n") }
+        out.push_str("${export_line(c.lang.tr("Database", "Base"), g[k].columns, g[k].widths, db_w, with_db, csv)}\r\n")
+        if !csv {
+            let scripts: Vec<str> = []
+            for a in g[k].widths { scripts.push("-".repeat(a)) }
+            out.push_str("${export_line("-".repeat(db_w), scripts, g[k].widths, db_w, with_db, csv)}\r\n")
+        }
+        for t in g[k].tables { for f in c.tables[t].data.rows { out.push_str("${export_line(c.dbs[c.tables[t].db].full_name(), f, g[k].widths, db_w, with_db, csv)}\r\n") } }
+    }
+    out.finish()
+}

@@ -1,0 +1,89 @@
+/// Reads scripts honoring their encoding: SSMS saves in UTF-16 and many old files are in ANSI.
+namespace bmsql.file
+
+pub enum Error { Failed { reason: str } }
+
+pub const HIGH_CODES: [u32; 32] = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178]
+
+pub fn decode_bytes(b: Vec<u8>) -> str {
+    let n = b.len()
+    if n >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF)) {
+        let little = b[0] == 0xFF
+        let u: Vec<u16> = Vec.with_capacity(n / 2)
+        let i: u64 = 2
+        while i + 1 < n {
+            let low = (if little { b[i] } else { b[i + 1] }).to_u16()
+            let high = (if little { b[i + 1] } else { b[i] }).to_u16()
+            u.push(high * 256 + low)
+            i += 2
+        }
+        return std.utf16.utf16_to_utf8_lossy(u)
+    }
+    let start: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    let direct = try std.text.from_utf8_slice(b.view_of()[start..n])
+    if move direct is .Ok(s) { return s }
+    // Windows-1252
+    let u: Vec<u16> = Vec.with_capacity(n)
+    for x in b { u.push(if x >= 0x80 && x < 0xA0 { HIGH_CODES[(x - 0x80).to_u64()].to_u16() } else { x.to_u16() }) }
+    std.utf16.utf16_to_utf8_lossy(u)
+}
+
+pub fn read(path: str, lang: bmsql.lang.Lang) -> str needs { std.sys.Fs } fails { Error } {
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } }
+    decode_bytes(b)
+}
+
+/// Saves with the encoding the file already had. A new one goes in UTF-8, with a mark if it has accents: SSMS needs it.
+pub fn save(path: str, sql: str, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let old: Vec<u8> = if exists { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } } } else { [] }
+    std.sys.Fs.write_atomic(path, encode_like(sql, old)) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't save $path", "No se pudo guardar $path") } }
+}
+
+fn is_utf8(b: Vec<u8>) -> bool { try { let _ = std.text.from_utf8_slice(b)?; true } catch { std.Malformed { .. } => false } }
+
+fn encode_like(s: str, old: Vec<u8>) -> Vec<u8> {
+    let n = old.len()
+    let b: Vec<u8> = []
+    let little = n >= 2 && old[0] == 0xFF && old[1] == 0xFE
+    if little || (n >= 2 && old[0] == 0xFE && old[1] == 0xFF) {
+        let u: Vec<u16> = [0xFEFF]
+        for x in std.utf16.utf8_to_utf16(s) { u.push(x) }
+        for x in u {
+            let (low, high) = ((x % 256).to_u8(), (x / 256).to_u8())
+            b.push(if little { low } else { high })
+            b.push(if little { high } else { low })
+        }
+        return b
+    }
+    let mark = n >= 3 && old[0] == 0xEF && old[1] == 0xBB && old[2] == 0xBF
+    let ascii = true
+    for x in old { if x >= 128 { ascii = false } }
+    let utf8 = is_utf8(old)
+    if !utf8 {
+        // Windows-1252, if all the text fits.
+        let v: Vec<u8> = []
+        let fitted = true
+        for x in std.utf16.utf8_to_utf16(s) {
+            let c = x.to_u32()
+            if c < 128 || (c >= 0xA0 && c < 256) { v.push(c.to_u8()); continue }
+            let k: u64 = 32
+            for i in 0..32u64 { if HIGH_CODES[i] == c { k = i } }
+            if k == 32 { fitted = false; break }
+            v.push((128 + k).to_u8())
+        }
+        if fitted { for x in v { b.push(x) }; return b }
+    }
+    let accents = false
+    for i in 0..s.len() { if s.byte(i) >= 128 { accents = true; break } }
+    if mark || (accents && (ascii || !utf8)) { b.push(0xEF); b.push(0xBB); b.push(0xBF) }
+    for i in 0..s.len() { b.push(s.byte(i)) }
+    b
+}
+
+/// Last part of a Windows path.
+pub fn name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' || path.byte(i) == '/' { start = i + 1 } }
+    path[start..path.len()].clone()
+}

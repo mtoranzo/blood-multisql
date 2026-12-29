@@ -1,0 +1,11 @@
+/// Language of the application: Spanish or English, following Windows.
+namespace bmsql.lang
+
+@derive(Copy, std.Eq) pub enum Lang { En, Es }
+
+pub fn Lang.tr(l: Lang, en: str, es: str) -> str { match l { .En => en.clone(), .Es => es.clone() } }
+
+pub fn Lang.code(l: Lang) -> str { l.tr("en", "es") }
+
+/// Messages that are born below the layers that know the language.
+pub fn Lang.odbc(l: Lang, msg: str) -> str { msg.replace(bmsql.odbc.NO_REASON, l.tr(bmsql.odbc.NO_REASON, "El driver ODBC no informó el motivo.")) }

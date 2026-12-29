@@ -1,0 +1,30 @@
+namespace bmsql.file
+
+test "recognizes UTF-8, UTF-16 and ANSI" {
+    assert decode_bytes([0xEF, 0xBB, 0xBF, 0xC3, 0xB1]) == "ñ"
+    assert decode_bytes([0xFF, 0xFE, 0xF1, 0x00, 0x41, 0x00]) == "ñA"
+    assert decode_bytes([0xFE, 0xFF, 0x00, 0xF1]) == "ñ"
+    assert decode_bytes([0x61, 0xF1, 0x80]) == "añ€"
+    assert decode_bytes([]) == ""
+}
+
+test "file name" {
+    assert name("C:\\a b\\ñ.sql") == "ñ.sql"
+    assert name("x.sql") == "x.sql"
+}
+
+test "saving keeps the file encoding" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<Vec<u8>> = [[0xFF, 0xFE, 0x41, 0], [0xFE, 0xFF, 0, 0x41], [0xEF, 0xBB, 0xBF, 0x41], [0xF1], [0x41], []]
+        let origin: Vec<u8> = [0xFF, 0xFE, 0xEF, 0xF1, 0xEF, 0xEF]
+        for i in 0..cases.len() {
+            let r = encode_like("ñ 日", cases[i])
+            assert decode_bytes(r) == "ñ 日"
+            let q = encode_like("ñ€", cases[i])
+            assert decode_bytes(q) == "ñ€"
+            assert q[0] == origin[i]
+        }
+        let ok = try { save("a.sql", "Ñandú", .En)?; read("a.sql", .En)? == "Ñandú" } catch { Error.Failed { .. } => false }
+        assert ok
+    }
+}

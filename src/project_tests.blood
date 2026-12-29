@@ -1,0 +1,61 @@
+namespace bmsql.project
+
+priv fn sample() -> bmsql.config.Config {
+    let c = bmsql.config.blank(.En)
+    c.next_id = 3
+    c.servers.push(bmsql.config.Server { id: 1, name: "Ñandú", host: "10.0.0.1", user: "sa", trust: true })
+    c.servers.push(bmsql.config.Server { id: 2, name: "pg", engine: .Postgres, host: "h", user: "ana" })
+    c.lists[0].dbs = [bmsql.config.Db { server: 1, name: "a", include: true }, bmsql.config.Db { server: 2, name: "b", include: false }]
+    c.files.push(bmsql.config.File { path: "C:\\s\\1.sql", include: false, only: 2 })
+    c.all = false
+    c.parallel = 7
+    c
+}
+
+priv fn text() -> str { std.json.encode(build(sample(), ["SELECT 'ñ';\r\nGO"])) }
+
+priv fn failure(t: str) -> bool { try { let _ = read(t, .En)?; false } catch { Error.Invalid { .. } => true } }
+
+test "saving and opening on the same machine duplicates nothing" {
+    let c = sample()
+    let added: Vec<u64> = try { apply(mut c, read(text(), .En)?, .En) } catch { Error.Invalid { .. } => [99] }
+    assert added.len() == 0
+    assert c.servers == sample().servers
+    assert c.lists == sample().lists
+    assert c.files == [bmsql.config.File { path: "C:\\s\\1.sql", include: false, only: 2, copied: true, copy: "SELECT 'ñ';\r\nGO" }]
+    assert !c.all && c.parallel == 12
+}
+
+test "on another machine it adds the servers without trusting the certificate" {
+    let c = bmsql.config.blank(.En)
+    c.servers.push(bmsql.config.Server { id: 1, name: "Ñandú", host: "10.9.9.9", user: "sa" })
+    c.next_id = 2
+    c.lists[0].dbs.push(bmsql.config.Db { server: 1, name: "a", include: true })
+    let added: Vec<u64> = try { apply(mut c, read(text(), .En)?, .En) } catch { Error.Invalid { .. } => [] }
+    // Same name but another address: it's another server.
+    assert added == [2, 3]
+    assert !c.servers[1].trust
+    // Doesn't overwrite the user's own list with the same name.
+    assert c.lists.len() == 2 && c.list == 1 && c.lists[1].name == "Main list (project)"
+    let other: Vec<u64> = try { apply(mut c, read(text(), .En)?, .En) } catch { Error.Invalid { .. } => [99] }
+    assert other.len() == 0 && c.lists.len() == 2
+}
+
+test "rejects foreign or damaged files" {
+    assert failure("hola")
+    assert failure("{}")
+    assert failure("{\"format\":\"blood-multisql\",\"version\":3}")
+    assert failure("{\"format\":\"blood-multisql\",\"version\":1,\"dbs\":[{\"server\":0,\"db\":\"x\"}]}")
+    assert failure(text().replace("10.0.0.1", "h;PWD=x"))
+    assert !failure(text())
+}
+
+test "carries no passwords" { assert !std.text.lower(text()).contains("password") && !std.text.lower(text()).contains("pwd") }
+
+test "opens projects of version 1, with names in Spanish" {
+    let old = "{\"formato\":\"blood-multisql\",\"version\":1,\"lista\":\"L\",\"ambiente\":\"produccion\",\"servidores\":[{\"nombre\":\"n\",\"motor\":\"postgres\",\"host\":\"h\",\"puerto\":\"5433\",\"windows\":false,\"usuario\":\"u\"}],\"bases\":[{\"servidor\":0,\"base\":\"b\",\"incluida\":false}],\"si_hay_error\":\"base\",\"paralelo\":12,\"scripts\":[{\"nombre\":\"a.sql\",\"ruta\":\"C:\\\\a.sql\",\"incluido\":false,\"aplicar_a\":\"todas\",\"repetir\":true,\"sql\":\"SELECT '\\\"base\\\":1'\"}]}"
+    let p = read(old, .En) catch { Error.Invalid { .. } => Project {} }
+    assert p.environment == "production" && p.on_error == "database" && p.parallel == 12 && p.list == "L"
+    assert p.servers[0].port == "5433" && p.servers[0].user == "u" && p.dbs[0].db == "b" && !p.dbs[0].included
+    assert p.scripts[0].sql == "SELECT '\"base\":1'" && p.scripts[0].repeat_run && p.scripts[0].path == "C:\\a.sql"
+}

@@ -1,0 +1,243 @@
+/// Tests the runner against the servers in `tests/docker-compose.yml`. Not part of the application.
+namespace bmsql.integration
+
+priv struct Tally { failed: u64 }
+
+priv fn check(mut c: Tally, what: str, ok: bool) needs { std.sys.Stdio } {
+    if !ok { c.failed += 1 }
+    std.sys.Stdio.eprintln("  ${if ok { "ok " } else { "BAD " }}  $what")
+}
+
+priv fn script(name: str, sql: str) -> bmsql.runner.Script {
+    bmsql.runner.Script { name: name.clone(), sql: sql.clone(), only: .None }
+}
+
+priv fn for_engine(m: bmsql.sql.Engine, name: str, sql: str) -> bmsql.runner.Script {
+    bmsql.runner.Script { name: name.clone(), sql: sql.clone(), only: .Some(m) }
+}
+
+priv fn one_value(conn_str: str, sql: str) -> str needs { bmsql.odbc.Api } {
+    let active = std.sync.Mutex.new<Vec<u64>>([])
+    let r: str = try {
+        let c = bmsql.odbc.Conn.open(conn_str)?
+        defer c.close()
+        c.scalar(sql, active)?
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => "ERROR $msg" }
+    let _ = std.sync.Mutex.into_inner(move active)
+    r
+}
+
+priv struct Result { events: Vec<bmsql.runner.Event>, ms: u64 }
+
+priv fn run(targets: Vec<bmsql.runner.Target>, mode: bmsql.runner.Mode, scripts: Vec<bmsql.runner.Script>, stop_ms: u64) -> Result needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let channel = bmsql.runner.Channel.new(.En)
+    let t0 = std.perf.now_ns()
+    let p = bmsql.runner.Request { mode, targets: targets.clone(), scripts: scripts.clone(), parallel: 4 }
+    scope {
+        let t = fork { bmsql.runner.run(channel, p) }
+        if stop_ms > 0 {
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_timeout(stop_ms * 1_000_000)
+            std.sync.WaitFlag.close(move f)
+            channel.stop()
+        }
+        std.tasks.Task.join_ok(move t)
+    }
+    let ev = channel.drain()
+    bmsql.runner.Channel.close(move channel)
+    for e in ev {
+        if e is .Message { db, kind, text } { if kind == .Error { std.sys.Stdio.eprintln("        [$db] $text") } }
+    }
+    Result { events: move ev, ms: (std.perf.now_ns() - t0) / 1_000_000 }
+}
+
+priv fn phases(c: Result, f: bmsql.runner.Phase) -> u64 {
+    let n: u64 = 0
+    for e in c.events { if e is .State { phase, .. } { if phase == f { n += 1 } } }
+    n
+}
+
+priv fn steps(c: Result, p: bmsql.runner.Step) -> u64 {
+    let n: u64 = 0
+    for e in c.events { if e is .Step { step, .. } { if step == p { n += 1 } } }
+    n
+}
+
+/// Runs in All mode and answers the question about different row counts.
+priv fn reply(ds: Vec<bmsql.runner.Target>, g: bmsql.runner.Script, confirm: bool) -> (bool, bool) needs { bmsql.odbc.Api, std.tasks.Tasks } {
+    let channel = bmsql.runner.Channel.new(.En)
+    let p = bmsql.runner.Request { mode: .All, targets: ds.clone(), scripts: [g.clone()], parallel: 4 }
+    let asked = false
+    let refused = false
+    scope {
+        let t = fork { bmsql.runner.run(channel, p) }
+        let f = std.sync.WaitFlag.new()
+        let finish_at = false
+        while !finish_at {
+            for e in channel.drain() {
+                if e is .Question { asked = true; channel.answer(confirm) }
+                if e is .Finished { refused: r, .. } { finish_at = true; refused = r }
+            }
+            let _ = f.wait_timeout(20_000_000)
+        }
+        std.sync.WaitFlag.close(move f)
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.runner.Channel.close(move channel)
+    (asked, refused)
+}
+
+priv fn says(c: Result, t: str) -> bool {
+    for e in c.events { if e is .Message { text, .. } { if text.contains(t) { return true } } }
+    false
+}
+
+priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let ds: Vec<bmsql.runner.Target> = []
+    for i in 1..=3u64 {
+        let _ = one_value("$sa;Database=master", "IF DB_ID('bm_$i') IS NOT NULL BEGIN ALTER DATABASE bm_$i SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE bm_$i END")
+        let _ = one_value("$sa;Database=master", "CREATE DATABASE bm_$i")
+        let cs = "$sa;Database=bm_$i"
+        let _ = one_value(cs, "CREATE TABLE customers (id int primary key, name nvarchar(50))")
+        let _ = one_value(cs, "INSERT customers VALUES (1, N'Muñoz'), (2, N'日本 Ω')")
+        ds.push(bmsql.runner.Target { db: i - 1, engine: .SqlServer, conn_str: move cs })
+    }
+    for i in 1..=2u64 {
+        let _ = one_value("$pg;Database=postgres", "DROP DATABASE IF EXISTS bm_$i WITH (FORCE)")
+        let _ = one_value("$pg;Database=postgres", "CREATE DATABASE bm_$i")
+        let cs = "$pg;Database=bm_$i"
+        let _ = one_value(cs, "CREATE TABLE customers (id int primary key, name varchar(50))")
+        let _ = one_value(cs, "INSERT INTO customers VALUES (1, 'Muñoz'), (2, '日本 Ω')")
+        ds.push(bmsql.runner.Target { db: i + 2, engine: .Postgres, conn_str: move cs })
+    }
+    let rows = "SELECT count(*) FROM customers"
+    let create_script = script("insert.sql", "INSERT INTO customers VALUES (3, 'Peña');\nUPDATE customers SET name = 'x' WHERE id = 99;\nINSERT INTO customers VALUES (4, 'Núñez');")
+    let read_script = script("read.sql", "SELECT id, name FROM customers ORDER BY id")
+
+    std.sys.Stdio.eprintln("Validate on 5 databases of two engines")
+    let r = run(ds, .Validate, [create_script.clone(), for_engine(.SqlServer, "batches.sql", "PRINT 'hello ñ'\nGO\nCREATE PROCEDURE dbo.p AS SELECT 1\nGO\nEXEC dbo.p"), read_script.clone()], 0)
+    check(mut c, "5 valid", phases(r, .Valid) == 5)
+    check(mut c, "the PRINT with ñ arrives", says(r, "hello ñ"))
+    let cell = false
+    for e in r.events { if e is .Table { table, .. } { if table.rows.len() == 4 { if table.rows[1][1] == "日本 Ω" && table.rows[0][1] == "Muñoz" { cell = true } else { std.sys.Stdio.eprintln("        ${table.rows[0][1]} ${table.rows[1][1]}") } } } }
+    check(mut c, "data with accents and other alphabets", cell)
+    let left_over = true
+    for d in ds { if one_value(d.conn_str, rows) != "2" { left_over = false } }
+    check(mut c, "nothing was left applied", left_over)
+    check(mut c, "the procedure doesn't exist", one_value(ds[0].conn_str, "SELECT COUNT(*) FROM sys.procedures") == "0")
+
+    std.sys.Stdio.eprintln("Roll back all: database 3 fails")
+    let _ = one_value(ds[2].conn_str, "INSERT customers VALUES (4, N'clash')")
+    r = run(ds, .All, [create_script.clone()], 0)
+    check(mut c, "none committed", phases(r, .Committed) == 0)
+    let missing = true
+    for i in 0..5u64 { if one_value(ds[i].conn_str, rows) != (if i == 2 { "3" } else { "2" }) { missing = false } }
+    check(mut c, "all as they were", missing)
+
+    std.sys.Stdio.eprintln("Roll back only the failing one")
+    r = run(ds, .PerDb, [create_script.clone()], 0)
+    check(mut c, "4 committed and 1 failed", phases(r, .Committed) == 4 && phases(r, .Error) == 1)
+    let mixed = true
+    for i in 0..5u64 { if one_value(ds[i].conn_str, rows) != (if i == 2 { "3" } else { "4" }) { mixed = false } }
+    check(mut c, "changes only on the 4", mixed)
+
+    std.sys.Stdio.eprintln("Apply on all")
+    r = run(ds, .All, [script("delete.sql", "DELETE FROM customers WHERE id = 1")], 0)
+    check(mut c, "5 committed", phases(r, .Committed) == 5)
+    check(mut c, "the deletion stayed", one_value(ds[4].conn_str, "SELECT count(*) FROM customers WHERE id = 1") == "0")
+
+    std.sys.Stdio.eprintln("Hidden errors")
+    r = run(ds, .Validate, [script("e.sql", "UPDATE customers SET name = 'x' WHERE id = 99;\nSELECT 1 AS a;\nSELECT * FROM missing_table;")], 0)
+    check(mut c, "error after an UPDATE without rows", phases(r, .Error) == 5)
+    let sql: Vec<bmsql.runner.Target> = [ds[0].clone()]
+    r = run(sql, .Validate, [script("line.sql", "SELECT 1\nGO\n\nSELECT 2\nSELECT 1/0")], 0)
+    check(mut c, "line number in the file", says(r, "line.sql, line 5"))
+    r = run(sql, .Validate, [script("c.sql", "EXEC('COM' + 'MIT')")], 0)
+    check(mut c, "detects a hidden COMMIT", says(r, "closed the transaction"))
+    check(mut c, "doesn't promise it was left unchanged", phases(r, .Unsure) == 1)
+    r = run(sql, .Validate, [script("c.sql", "EXEC('COM' + 'MIT')\nSELECT * FROM missing_table")], 0)
+    check(mut c, "hidden COMMIT followed by another error", phases(r, .Unsure) == 1)
+    r = run(sql, .Validate, [script("x.sql", "SET XACT_ABORT ON\nDELETE FROM customers\nSELECT 1/0")], 0)
+    check(mut c, "an ordinary error with XACT_ABORT raises no alarm", phases(r, .Error) == 1 && phases(r, .Unsure) == 0)
+    r = run(sql, .Validate, [script("y.sql", "EXEC('COMMIT; SELECT 1/0')")], 0)
+    check(mut c, "error inside the same EXEC that committed", phases(r, .Unsure) == 1)
+    r = run(sql, .Validate, [script("z.sql", "EXEC('ROLL' + 'BACK')")], 0)
+    check(mut c, "hidden ROLLBACK: error without alarm", phases(r, .Error) == 1 && phases(r, .Unsure) == 0)
+    let pgs: Vec<bmsql.runner.Target> = [ds[3].clone()]
+    r = run(pgs, .Validate, [script("f.sql", "CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN RAISE NOTICE 'notice; with ;'; RETURN 1; END; $$$$ LANGUAGE plpgsql;\nSELECT f();")], 0)
+    check(mut c, "Postgres function with ; inside", phases(r, .Valid) == 1)
+    check(mut c, "the NOTICE arrives", says(r, "notice; with ;"))
+
+    std.sys.Stdio.eprintln("One database offline")
+    let broken = ds.clone()
+    broken.push(bmsql.runner.Target { db: 5, engine: .SqlServer, conn_str: "$sa;Database=missing_table" })
+    r = run(broken, .All, [script("delete.sql", "DELETE FROM customers")], 0)
+    check(mut c, "not applied on any", phases(r, .Committed) == 0 && one_value(ds[0].conn_str, rows) != "0")
+
+    check(mut c, "it didn't even start", phases(r, .Running) == 0 && phases(r, .Offline) == 1)
+
+    std.sys.Stdio.eprintln("Check")
+    r = run(ds, .Check, [], 0)
+    check(mut c, "5 connected", phases(r, .Connected) == 5)
+    let facts: u64 = 0
+    for e in r.events { if e is .Facts { version, mb, permissions, backup, .. } { if mb > 0 && permissions == "schema" { facts += 1 }; std.sys.Stdio.eprintln("        $version, $mb MB, $permissions, backup $backup") } }
+    check(mut c, "facts of the 5", facts == 5)
+
+    std.sys.Stdio.eprintln("Row counts differ from the validation")
+    let _ = one_value(ds[0].conn_str, "INSERT customers VALUES (50, N'extra')")
+    let two: Vec<bmsql.runner.Target> = [ds[0].clone(), ds[3].clone()]
+    two[0].previous = [0]
+    two[1].previous = [1]
+    let descending = script("d.sql", "DELETE FROM customers WHERE id IN (2, 50)")
+    let before = one_value(ds[0].conn_str, rows)
+    let (asked, refused) = reply(two, descending, false)
+    check(mut c, "asks and rolls back", asked && refused && one_value(ds[0].conn_str, rows) == before)
+    let (asked2, refused2) = reply(two, descending, true)
+    check(mut c, "asks and commits anyway", asked2 && !refused2 && one_value(ds[0].conn_str, "SELECT count(*) FROM customers WHERE id IN (2, 50)") == "0")
+    two[0].previous = [0]
+    two[1].previous = [-1]
+    let (asked3, _) = reply(two, descending, false)
+    check(mut c, "doesn't ask if they match", !asked3)
+
+    std.sys.Stdio.eprintln("Skip what was already run")
+    two[0].done = [true]
+    two[1].done = [false]
+    two[0].previous = []
+    two[1].previous = []
+    r = run(two, .PerDb, [script("h.sql", "INSERT INTO customers VALUES (77, 'h')")], 0)
+    check(mut c, "one skipped and one committed", phases(r, .AlreadyDone) == 1 && phases(r, .Committed) == 1 && steps(r, .Done) == 1 && one_value(ds[0].conn_str, "SELECT count(*) FROM customers WHERE id = 77") == "0")
+
+    std.sys.Stdio.eprintln("Stop")
+    let slow: Vec<bmsql.runner.Script> = [script("b.sql", "DELETE FROM customers"), for_engine(.SqlServer, "w.sql", "WAITFOR DELAY '00:00:25'"), for_engine(.Postgres, "w.sql", "SELECT pg_sleep(25)")]
+    r = run(ds, .PerDb, slow, 1500)
+    check(mut c, "cuts in ${r.ms} ms", r.ms < 6000)
+    check(mut c, "canceled and unchanged", phases(r, .Committed) == 0 && one_value(ds[0].conn_str, rows) != "0" && one_value(ds[3].conn_str, rows) != "0")
+    r = run(sql, .PerDb, [script("c.sql", "EXEC('COM' + 'MIT')\nWAITFOR DELAY '00:00:25'")], 1000)
+    check(mut c, "stopping after a hidden COMMIT warns", phases(r, .Unsure) == 1 && phases(r, .Canceled) == 0)
+
+    std.sys.Stdio.eprintln("Only one fails: the others don't count as errors (40 times)")
+    let _ = one_value(ds[1].conn_str, "INSERT customers VALUES (900, N'clash')")
+    let three: Vec<bmsql.runner.Target> = [ds[0].clone(), ds[1].clone(), ds[2].clone()]
+    let extra: u64 = 0
+    let committed: u64 = 0
+    for _ in 0..40u64 {
+        r = run(three, .All, [script("one.sql", "INSERT INTO customers VALUES (900, N'x')")], 0)
+        if phases(r, .Error) != 1 { extra += 1 }
+        committed += phases(r, .Committed)
+    }
+    check(mut c, "a single error per run ($extra bad)", extra == 0)
+    check(mut c, "none committed", committed == 0)
+}
+
+priv fn run_tests() -> u8 needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let sa = std.sys.Env.var("BMSQL_A") ?? ""
+    let pg = std.sys.Env.var("BMSQL_B") ?? ""
+    let c = Tally { failed: 0 }
+    test_all(mut c, sa, pg)
+    std.sys.Stdio.eprintln(if c.failed == 0 { "ALL GOOD" } else { "FAILED ${c.failed}" })
+    if c.failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bmsql.odbc.Api, std.tasks.Tasks = std.tasks.PoolTasks } { run_tests() }
+}

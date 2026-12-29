@@ -1,0 +1,273 @@
+/// Analyzes scripts without running them: splits the `GO` batches, detects statements that would break the
+/// transaction and warns about risky ones. Ignores comments, texts and quoted identifiers.
+namespace bmsql.sql
+
+@derive(Copy, Eq, std.Json) pub enum Engine { SqlServer, Postgres, MySql }
+
+pub const ENGINES: [Engine; 3] = [.SqlServer, .Postgres, .MySql]
+
+pub fn Engine.name(m: Engine) -> str { match m { .SqlServer => "SQL Server", .Postgres => "PostgreSQL", .MySql => "MySQL" } }
+
+pub struct Batch { pub sql: str, pub line: u64, pub times: u64 }
+pub struct Note { pub line: u64, pub text: str }
+pub struct Analysis { pub batches: Vec<Batch>, pub warnings: Vec<Note>, pub blockers: Vec<Note> }
+
+priv struct Word { t: str, line: u64 }
+
+/// Span of a SQL text, for coloring.
+@derive(Copy, Eq) pub enum Kind { Normal, Comment, Quoted, Keyword, Number }
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '@' || b == '#' || b == '$' || b >= 128
+}
+
+/// From `i` (after the opening) to past the closing `close`, which is escaped by doubling it.
+priv fn skip(s: str, i: u64, finish_at: u8, bar: bool) -> u64 {
+    let p = i
+    while p < s.len() {
+        let b = s.byte(p)
+        if bar && b == '\\' { p += 2; continue }
+        if b == finish_at {
+            if p + 1 < s.len() && s.byte(p + 1) == finish_at { p += 2; continue }
+            return p + 1
+        }
+        p += 1
+    }
+    s.len()
+}
+
+priv fn skip_block(s: str, i: u64) -> u64 {
+    let p = i
+    let level: u64 = 1
+    while p + 1 < s.len() {
+        if s.byte(p) == '*' && s.byte(p + 1) == '/' {
+            level -= 1
+            p += 2
+            if level == 0 { return p }
+        } else if s.byte(p) == '/' && s.byte(p + 1) == '*' { level += 1; p += 2 } else { p += 1 }
+    }
+    s.len()
+}
+
+/// Length of a `$tag$` mark at `i`, or 0.
+priv fn dollar_tag(s: str, i: u64) -> u64 {
+    let p = i + 1
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '$' { return p + 1 - i }
+        if !is_word_byte(b) || b == '@' || b == '#' || (p == i + 1 && b >= '0' && b <= '9') { return 0 }
+        p += 1
+    }
+    0
+}
+
+/// If a comment or a text starts at `i`, returns where it ends; otherwise returns `i`.
+priv fn opaque(s: str, i: u64, engine: Engine) -> u64 {
+    let b = s.byte(i)
+    let next_byte: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    if b == '-' && next_byte == '-' { return s.find_from("\n", i) ?? s.len() }
+    if b == '#' && engine == .MySql { return s.find_from("\n", i) ?? s.len() }
+    if b == '/' && next_byte == '*' { return skip_block(s, i + 2) }
+    if b == '`' && engine == .MySql { return skip(s, i + 1, '`', false) }
+    if b == '"' && engine == .MySql { return std.num.min(skip(s, i + 1, '"', true), s.len()) }
+    if b == '\'' {
+        let with_backslash = engine == .MySql || engine == .Postgres && i > 0 && (s.byte(i - 1) == 'E' || s.byte(i - 1) == 'e') && (i < 2 || !is_word_byte(s.byte(i - 2)))
+        return std.num.min(skip(s, i + 1, '\'', with_backslash), s.len())
+    }
+    if b == '"' { return skip(s, i + 1, '"', false) }
+    if b == '[' && engine == .SqlServer { return skip(s, i + 1, ']', false) }
+    if b == '$' && engine == .Postgres && (i == 0 || !is_word_byte(s.byte(i - 1))) {
+        let n = dollar_tag(s, i)
+        if n > 0 {
+            let closing_at = s.find_from(s[i..i + n], i + n) ?? s.len()
+            return std.num.min(closing_at + n, s.len())
+        }
+    }
+    i
+}
+
+priv fn count_lines(s: str, start: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    for i in start..end { if s.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Recognizes a `GO` or `GO n` line. Returns the count, or 0 if it isn't a separator.
+priv fn go_line(line: str) -> u64 {
+    let cut = line.find("--") ?? line.len()
+    let t = std.text.ascii_upper_str(line[0..cut].trim())
+    if t == "GO" || t == "GO;" { return 1 }
+    if !t.starts_with("GO ") && !t.starts_with("GO\t") { return 0 }
+    std.num.parse_u64(t[3..t.len()].trim()) ?? 0
+}
+
+priv fn is_blank(s: str) -> bool { s.trim().len() == 0 }
+
+pub fn batches(s: str, engine: Engine) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    let origin: u64 = 0
+    let start_line: u64 = 1
+    let line: u64 = 1
+    let i: u64 = 0
+    let at_start = true
+    while i < s.len() {
+        if at_start && engine == .SqlServer {
+            let finish_at = s.find_from("\n", i) ?? s.len()
+            let times = go_line(s[i..finish_at])
+            if times > 0 {
+                let t = s[origin..i].clone()
+                if !is_blank(t) { out.push(Batch { sql: move t, line: start_line, times }) }
+                i = std.num.min(finish_at + 1, s.len())
+                line += 1
+                origin = i
+                start_line = line
+                continue
+            }
+        }
+        at_start = false
+        let finish_at = opaque(s, i, engine)
+        if finish_at > i {
+            line += count_lines(s, i, finish_at)
+            i = finish_at
+            continue
+        }
+        if s.byte(i) == '\n' { line += 1; at_start = true }
+        i += 1
+    }
+    let rest = s[origin..s.len()].clone()
+    if !is_blank(rest) { out.push(Batch { sql: move rest, line: start_line, times: 1 }) }
+    out
+}
+
+priv fn words(s: str, line0: u64, engine: Engine) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let line = line0
+    let i: u64 = 0
+    while i < s.len() {
+        let finish_at = opaque(s, i, engine)
+        if finish_at > i {
+            let b = s.byte(i)
+            if b == '"' || b == '[' || b == '`' { out.push(Word { t: "?", line }) }
+            line += count_lines(s, i, finish_at)
+            i = finish_at
+            continue
+        }
+        let b = s.byte(i)
+        if is_word_byte(b) {
+            let j = i
+            while j < s.len() && is_word_byte(s.byte(j)) { j += 1 }
+            out.push(Word { t: std.text.ascii_upper_str(s[i..j].clone()), line })
+            i = j
+            continue
+        }
+        if b == '\n' { line += 1 }
+        if b == ';' { out.push(Word { t: ";", line }) }
+        if b == '(' { out.push(Word { t: "(", line }) }
+        if b == ')' { out.push(Word { t: ")", line }) }
+        i += 1
+    }
+    out
+}
+
+priv fn one_of(t: str, list: [str]) -> bool {
+    for x in list { if x == t { return true } }
+    false
+}
+
+const STARTERS: [str; 20] = ["INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "IF", "WHILE", "DECLARE", "PRINT", "BEGIN", "END", "RETURN", "GRANT", "REVOKE", "ELSE"]
+
+priv fn word(ps: Vec<Word>, i: u64) -> str { if i < ps.len() { ps[i].t.clone() } else { "" } }
+
+/// A `CREATE PROCEDURE` stores its body, it doesn't run it: its COMMIT and DELETE don't run now.
+priv fn defines_routine(ps: Vec<Word>) -> bool {
+    let a = word(ps, 0)
+    if a != "CREATE" && a != "ALTER" { return false }
+    let i: u64 = if word(ps, 1) == "OR" { 3 } else { 1 }
+    one_of(word(ps, i), ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"])
+}
+
+priv fn lacks_where(ps: Vec<Word>, start: u64) -> bool {
+    let level: i64 = 0
+    for i in start + 1..ps.len() {
+        let t = ps[i].t.clone()
+        if t == "(" { level += 1 } else if t == ")" { level -= 1 } else if level <= 0 {
+            if t == "WHERE" { return false }
+            if t == ";" || one_of(t, STARTERS) { return true }
+        }
+    }
+    true
+}
+
+/// In MySQL almost anything that isn't data commits the transaction immediately: only what can be rolled back is accepted.
+priv fn mysql_rolls_back(ps: Vec<Word>, i: u64) -> bool {
+    let t = ps[i].t.clone()
+    if t == "SET" {
+        let j = i + 1
+        while j < ps.len() && ps[j].t != ";" { if one_of(ps[j].t, ["AUTOCOMMIT", "@@AUTOCOMMIT", "PASSWORD", "ROLE", "TRANSACTION"]) { return false }; j += 1 }
+        return true
+    }
+    if t == "CREATE" || t == "DROP" { return word(ps, i + 1) == "TEMPORARY" }
+    one_of(t, [";", "(", "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "CALL", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "DO", "SAVEPOINT", "VALUES", "TABLE"])
+}
+
+priv fn any_of(s: str, engine: Engine, list: [str]) -> bool {
+    for p in words(s, 1, engine) { if one_of(p.t, list) { return true } }
+    false
+}
+
+/// The script may change something: it isn't just queries.
+pub fn changes(s: str, engine: Engine) -> bool {
+    any_of(s, engine, ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "ALTER", "CREATE", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "CALL", "DO", "GRANT", "REVOKE", "INTO", "DENY", "COMMENT"])
+}
+
+pub fn changes_rows(s: str, engine: Engine) -> bool { any_of(s, engine, ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]) }
+
+pub fn calls_routines(s: str, engine: Engine) -> bool { any_of(s, engine, ["CALL"]) }
+
+pub fn analyze(s: str, engine: Engine, lang: bmsql.lang.Lang) -> Analysis {
+    let r = Analysis { batches: batches(s, engine), warnings: [], blockers: [] }
+    for l in r.batches {
+        let ps = words(l.sql, l.line, engine)
+        if engine == .SqlServer && defines_routine(ps) { continue }
+        if engine == .MySql && l.sql.contains("/*!") { r.blockers.push(Note { line: l.line, text: lang.tr("MySQL /*! */ comments are executed and can't be reviewed.", "Los comentarios /*! */ de MySQL se ejecutan y no se pueden revisar.") }) }
+        let atomic = false
+        for p in ps { if p.t == "ATOMIC" { atomic = true } }
+        for i in 0..ps.len() {
+            let t = ps[i].t.clone()
+            let line = ps[i].line
+            let before = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+            let next_byte = word(ps, i + 1)
+            if engine == .MySql {
+                if before == ";" && !mysql_rolls_back(ps, i) {
+                    r.blockers.push(Note { line, text: lang.tr("MySQL can't roll back $t: it commits it immediately, along with everything before it.", "MySQL no puede revertir $t: lo confirma al instante, junto con todo lo anterior.") })
+                    continue
+                }
+            }
+            let db = one_of(t, ["CREATE", "ALTER", "DROP"]) && next_byte == "DATABASE" && word(ps, i + 2) != "SCOPED" && (before == ";" || engine == .SqlServer)
+            let outside = db || (engine == .Postgres && (t == "CONCURRENTLY" || (t == "VACUUM" && before == ";"))) || (engine == .SqlServer && one_of(t, ["BACKUP", "RESTORE", "RECONFIGURE"]) && (before == ";" || i == 0))
+            if outside {
+                r.blockers.push(Note { line, text: lang.tr("$t${if db { " DATABASE" } else { "" }} can't run inside a transaction.", "$t${if db { " DATABASE" } else { "" }} no se puede correr dentro de una transacción.") })
+                continue
+            }
+            let closes = (t == "COMMIT" && before != "ON")
+                || (t == "ROLLBACK" && next_byte != "TO" && !(engine == .Postgres && word(ps, i + 2) == "TO"))
+                || (engine == .Postgres && !atomic && before == ";" && (t == "END" || t == "ABORT"))
+                || (engine == .Postgres && t == "PREPARE" && next_byte == "TRANSACTION")
+                || (engine == .SqlServer && t == "IMPLICIT_TRANSACTIONS")
+            if closes {
+                r.blockers.push(Note { line, text: lang.tr("$t controls the transaction from the script. Remove it: the application commits or rolls back for you.", "$t maneja la transacción desde el script. Quitalo: la aplicación confirma o revierte por vos.") })
+                continue
+            }
+            let action = !one_of(before, ["ON", "FOR", "AFTER", "OF", "THEN", "DO", "OR", "BEFORE", "INSTEAD", "(", "GRANT", "REVOKE", "KEY"])
+            if t == "DELETE" && action && lacks_where(ps, i) { r.warnings.push(Note { line, text: lang.tr("DELETE without WHERE: deletes every row.", "DELETE sin WHERE: borra todas las filas.") }) }
+            if t == "UPDATE" && action && next_byte != "STATISTICS" && lacks_where(ps, i) { r.warnings.push(Note { line, text: lang.tr("UPDATE without WHERE: modifies every row.", "UPDATE sin WHERE: modifica todas las filas.") }) }
+            if t == "TRUNCATE" && action { r.warnings.push(Note { line, text: lang.tr("TRUNCATE empties the table.", "TRUNCATE vacía la tabla.") }) }
+            if t == "DROP" && one_of(next_byte, ["TABLE", "DATABASE", "SCHEMA", "COLUMN", "VIEW", "PROCEDURE", "PROC", "FUNCTION", "INDEX", "TYPE", "TRIGGER"]) {
+                r.warnings.push(Note { line, text: lang.tr("DROP $next_byte removes the object.", "DROP $next_byte elimina el objeto.") })
+            }
+            if t == "USE" && engine == .SqlServer && (before == ";" || i == 0) { r.warnings.push(Note { line, text: lang.tr("USE switches databases: what follows doesn't run on the selected database.", "USE cambia de base: lo que sigue no corre en la base elegida.") }) }
+            if t == "XP_CMDSHELL" { r.warnings.push(Note { line, text: lang.tr("xp_cmdshell acts outside the database and can't be rolled back.", "xp_cmdshell actúa fuera de la base y no se puede revertir.") }) }
+        }
+    }
+    r
+}

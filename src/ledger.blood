@@ -1,0 +1,64 @@
+/// What the program remembers about each database: its details and which scripts were already committed there.
+/// It is in %APPDATA%\BloodMultiSQL\ledger.json. A database is recognized by address, port and name.
+namespace bmsql.ledger
+
+@derive(std.Eq, std.Json) pub struct Facts {
+    pub db: str = ""
+    pub version: str = ""
+    pub mb: u64 = 0
+    pub backup: str = ""
+    pub permissions: str = ""
+    pub last: str = ""
+}
+
+/// `fingerprint` identifies the SQL: if the script changes, it counts as another one.
+@derive(std.Eq, std.Json) pub struct Done { pub db: str = "", pub fingerprint: str = "", pub date: str = "" }
+
+@derive(std.Eq, std.Json) pub struct Ledger { pub facts: Vec<Facts> = [], pub done: Vec<Done> = [] }
+
+pub enum Error { Failed { reason: str } }
+
+pub fn fingerprint(sql: str) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str(sql.replace("\r", "").trim()).view_of())
+    let v: Vec<u8> = []
+    for b in h { v.push(b) }
+    std.text.to_hex(v)
+}
+
+pub fn Ledger.facts(r: Ledger, db: str) -> Option<u64> {
+    for i in 0..r.facts.len() { if r.facts[i].db == db { return .Some(i) } }
+    .None
+}
+
+/// Position of the facts, created if missing.
+pub fn Ledger.ensure(mut r: Ledger, db: str) -> u64 {
+    if r.facts(db) is .Some(i) { return i }
+    r.facts.push(Facts { db: db.clone() })
+    r.facts.len() - 1
+}
+
+/// Date when the script was committed on the database; empty if never.
+pub fn Ledger.done(r: Ledger, db: str, h: str) -> str {
+    for x in r.done { if x.fingerprint == h && x.db == db { return x.date.clone() } }
+    ""
+}
+
+pub fn Ledger.note_down(mut r: Ledger, db: str, h: str, date: str) {
+    for i in 0..r.done.len() { if r.done[i].fingerprint == h && r.done[i].db == db { r.done[i].date = date.clone(); return } }
+    r.done.push(Done { db: db.clone(), fingerprint: h.clone(), date: date.clone() })
+}
+
+pub fn load(dir: str, lang: bmsql.lang.Lang) -> Ledger needs { std.sys.Fs } fails { Error } {
+    let path = "$dir\\ledger.json"
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return Ledger {} }
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } }
+    std.json.decode<Ledger>(bmsql.file.decode_bytes(b)) catch { std.json.Bad { .. } => fail Error.Failed { reason: lang.tr("The run ledger is damaged: $path", "El registro de ejecuciones está dañado: $path") } }
+}
+
+pub fn save(dir: str, r: Ledger, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\ledger.json", std.bytes.of_str(std.json.encode(r)))?
+    } catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't save the ledger in $dir", "No se pudo guardar el registro en $dir") } }
+}

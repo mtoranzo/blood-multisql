@@ -1,0 +1,185 @@
+/// .bmsql files: scripts with their SQL, selected databases and options. They never carry passwords.
+namespace bmsql.project
+
+const FORMAT: str = "blood-multisql"
+
+@derive(std.Eq, std.Json) pub struct Script {
+    pub name: str = ""
+    pub path: str = ""
+    pub included: bool = true
+    /// "all", "sqlserver", "postgres" or "mysql".
+    pub apply_to: str = "all"
+    pub repeat_run: bool = false
+    pub sql: str = ""
+}
+
+@derive(std.Eq, std.Json) pub struct Server {
+    pub name: str = ""
+    pub engine: str = ""
+    pub host: str = ""
+    pub port: str = ""
+    pub windows: bool = false
+    pub user: str = ""
+}
+
+/// `server` is the position in `servers`.
+@derive(std.Eq, std.Json) pub struct Db { pub server: u64, pub db: str, pub included: bool = true }
+
+@derive(std.Eq, std.Json) pub struct Project {
+    pub format: str = ""
+    pub version: u64 = 0
+    pub list: str = ""
+    /// "production", "test" or "development".
+    pub environment: str = "test"
+    pub servers: Vec<Server> = []
+    pub dbs: Vec<Db> = []
+    /// "all" or "database".
+    pub on_error: str = "all"
+    pub parallel: u64 = 6
+    pub scripts: Vec<Script> = []
+}
+
+/// Version 1 of the format had its names in Spanish.
+const OLD_NAMES: [(str, str); 18] = [
+    ("formato", "format"), ("lista", "list"), ("ambiente", "environment"), ("servidores", "servers"), ("nombre", "name"), ("motor", "engine"), ("puerto", "port"), ("usuario", "user"),
+    ("bases", "dbs"), ("servidor", "server"), ("base", "db"), ("incluida", "included"), ("incluido", "included"), ("si_hay_error", "on_error"), ("paralelo", "parallel"),
+    ("ruta", "path"), ("aplicar_a", "apply_to"), ("repetir", "repeat_run"),
+]
+
+priv fn modern(text: str) -> str {
+    if !text.contains("\"formato\":") { return text.clone() }
+    let t = bmsql.config.rename_keys(text, OLD_NAMES)
+    for n in [("environment", "produccion", "production"), ("environment", "prueba", "test"), ("environment", "desarrollo", "development"), ("on_error", "todas", "all"), ("on_error", "base", "database"), ("apply_to", "todas", "all")] {
+        t = t.replace("\"${n.0}\":\"${n.1}\"", "\"${n.0}\":\"${n.2}\"")
+    }
+    t
+}
+
+pub enum Error { Invalid { reason: str } }
+
+priv fn engine(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "sqlserver", .Postgres => "postgres", .MySql => "mysql" } }
+
+priv fn environment(a: bmsql.config.Environment) -> str { match a { .Production => "production", .Test => "test", .Development => "development" } }
+
+/// `sqls` follows the same order as `c.files`.
+pub fn build(c: bmsql.config.Config, sqls: Vec<str>) -> Project {
+    let l = c.lists[c.list].clone()
+    let p = Project { format: FORMAT.clone(), version: 2, list: l.name.clone(), environment: environment(l.environment), on_error: if c.all { "all" } else { "database" }, parallel: c.parallel }
+    let ids: Vec<u64> = []
+    for b in l.dbs {
+        let .Some(s) = c.server(b.server) else { continue }
+        let pos = ids.len()
+        for i in 0..ids.len() { if ids[i] == s.id { pos = i } }
+        if pos == ids.len() {
+            ids.push(s.id)
+            p.servers.push(Server { name: s.name.clone(), engine: engine(s.engine), host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone() })
+        }
+        p.dbs.push(Db { server: pos, db: b.name.clone(), included: b.include })
+    }
+    for i in 0..c.files.len() {
+        let a = c.files[i].clone()
+        p.scripts.push(Script { name: bmsql.file.name(a.path), path: a.path.clone(), included: a.include, apply_to: if a.engine() is .Some(m) { engine(m) } else { "all" }, repeat_run: a.repeat_run, sql: sqls[i].clone() })
+    }
+    p
+}
+
+priv fn to_config(s: Server) -> bmsql.config.Server {
+    // Trust in the certificate isn't taken from someone else's file: each person decides.
+    bmsql.config.Server { name: s.name.clone(), engine: if s.engine == "postgres" { .Postgres } else if s.engine == "mysql" { .MySql } else { .SqlServer }, host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone() }
+}
+
+pub fn read(text: str, lang: bmsql.lang.Lang) -> Project fails { Error } {
+    let p = std.json.decode<Project>(modern(text)) catch { std.json.Bad { .. } => fail Error.Invalid { reason: lang.tr("That file isn't a Blood MultiSQL project, or it's damaged.", "Ese archivo no es un proyecto de Blood MultiSQL, o está dañado.") } }
+    if p.format != FORMAT { fail Error.Invalid { reason: lang.tr("That file isn't a Blood MultiSQL project.", "Ese archivo no es un proyecto de Blood MultiSQL.") } }
+    if p.version != 1 && p.version != 2 { fail Error.Invalid { reason: lang.tr("The project was made with a newer version of the application.", "El proyecto se hizo con una versión más nueva del programa.") } }
+    if p.on_error != "all" && p.on_error != "database" { fail Error.Invalid { reason: lang.tr("The project has an unknown error option.", "El proyecto tiene una opción desconocida para los errores.") } }
+    if p.environment != "production" && p.environment != "test" && p.environment != "development" { fail Error.Invalid { reason: lang.tr("The project has an unknown environment.", "El proyecto tiene un ambiente desconocido.") } }
+    for s in p.servers {
+        if s.engine != "sqlserver" && s.engine != "postgres" && s.engine != "mysql" { fail Error.Invalid { reason: lang.tr("The project uses an unknown engine: ${s.engine}.", "El proyecto usa un motor desconocido: ${s.engine}.") } }
+        let bad = to_config(s).problem(lang)
+        if bad.len() > 0 { fail Error.Invalid { reason: lang.tr("Server ${s.name} in the project has invalid details. $bad", "El servidor ${s.name} del proyecto tiene datos inválidos. $bad") } }
+    }
+    for b in p.dbs { if b.server >= p.servers.len() { fail Error.Invalid { reason: lang.tr("The project is damaged: the server for ${b.db} is missing.", "El proyecto está dañado: falta el servidor de ${b.db}.") } } }
+    for s in p.scripts {
+        if s.apply_to != "all" && s.apply_to != "sqlserver" && s.apply_to != "postgres" && s.apply_to != "mysql" { fail Error.Invalid { reason: lang.tr("Script ${s.name} has an unknown target.", "El script ${s.name} tiene un destino desconocido.") } }
+    }
+    p
+}
+
+priv fn port(m: bmsql.sql.Engine, p: str) -> str { if p.len() > 0 { p.clone() } else { match m { .SqlServer => "1433", .Postgres => "5432", .MySql => "3306" } } }
+
+/// Looks up the server by address, not by name: two people may give the same name to different servers.
+priv fn find_server(c: bmsql.config.Config, s: bmsql.config.Server) -> Option<u64> {
+    let similar: Option<u64> = .None
+    for x in c.servers {
+        if x.engine != s.engine || !std.text.eq_ignore_ascii_case(x.host, s.host) { continue }
+        // A named instance without a port isn't the one on the usual port.
+        if x.port != s.port && (s.host.contains("\\") || port(x.engine, x.port) != port(s.engine, s.port)) { continue }
+        if x.windows == s.windows && x.user == s.user { return .Some(x.id) }
+        if similar is .None { similar = .Some(x.id) }
+    }
+    similar
+}
+
+priv fn same_dbs(a: Vec<bmsql.config.Db>, b: Vec<bmsql.config.Db>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let present = false
+        for y in b { if x.server == y.server && x.name == y.name { present = true } }
+        if !present { return false }
+    }
+    true
+}
+
+/// The name given to a list that came in a project, in either language.
+priv fn is_copy(name: str, original: str) -> bool { name == "$original (project)" || name == "$original (proyecto)" }
+
+/// Puts the project into the settings and returns the servers that had to be added.
+/// Scripts stay as copies; the window links them back to their file if it hasn't changed.
+pub fn apply(mut c: bmsql.config.Config, p: Project, lang: bmsql.lang.Lang) -> Vec<u64> {
+    let added: Vec<u64> = []
+    let ids: Vec<u64> = []
+    for s in p.servers {
+        let x = to_config(s)
+        let id = match find_server(c, x) {
+            .Some(i) => i
+            .None => {
+                x.id = c.next_id
+                c.next_id += 1
+                c.servers.push(x.clone())
+                added.push(x.id)
+                x.id
+            }
+        }
+        ids.push(id)
+    }
+    let dbs: Vec<bmsql.config.Db> = []
+    for b in p.dbs {
+        let already = false
+        for y in dbs { if y.server == ids[b.server] && y.name == b.db { already = true } }
+        if !already { dbs.push(bmsql.config.Db { server: ids[b.server], name: b.db.clone(), include: b.included }) }
+    }
+    let name = if p.list.trim().len() > 0 { p.list.clone() } else { lang.tr("Project list", "Lista del proyecto") }
+    let env: bmsql.config.Environment = if p.environment == "production" { .Production } else if p.environment == "development" { .Development } else { .Test }
+    let which: Option<u64> = .None
+    let repeated = false
+    for i in 0..c.lists.len() {
+        let l = c.lists[i].clone()
+        if l.name == name { repeated = true }
+        if which is .None && (l.name == name || is_copy(l.name, name)) && same_dbs(l.dbs, dbs) { which = .Some(i) }
+    }
+    match which {
+        .Some(i) => { c.lists[i].dbs = move dbs; c.lists[i].environment = env; c.list = i }
+        .None => {
+            c.lists.push(bmsql.config.List { name: if repeated { lang.tr("$name (project)", "$name (proyecto)") } else { name }, dbs: move dbs, environment: env })
+            c.list = c.lists.len() - 1
+        }
+    }
+    c.files = []
+    for s in p.scripts {
+        c.files.push(bmsql.config.File { path: if s.path.len() > 0 { s.path.clone() } else { s.name.clone() }, include: s.included, only: if s.apply_to == "sqlserver" { 1 } else if s.apply_to == "postgres" { 2 } else if s.apply_to == "mysql" { 3 } else { 0 }, repeat_run: s.repeat_run, copied: true, copy: s.sql.clone() })
+    }
+    c.all = p.on_error == "all"
+    c.parallel = bmsql.config.valid_parallel(p.parallel)
+    added
+}

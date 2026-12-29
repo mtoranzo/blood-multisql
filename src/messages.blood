@@ -1,0 +1,111 @@
+/// Everything that can be done in the window.
+namespace bmsql.window
+
+/// Measures of the text area, to keep the cursor in view.
+@derive(Copy) pub struct Frame { pub height: f32, pub width: f32, pub cw: f32 }
+
+pub enum Msg {
+    Tick
+    Window { pub focused_now: bool, pub width: f32, pub height: f32 }
+    AskClose
+    CloseAnyway
+    /// Closes the open menu or dialog.
+    Close
+    Menu(Menu)
+    Field { pub which: u64, pub change: ui.FieldChange }
+    Scroll { pub what: u64, pub dx: f32, pub dy: f32 }
+    ScrollTo { pub what: u64, pub y: f32 }
+    /// When a drag starts, the starting measure.
+    Grab(f32)
+    SideTo { pub what: u64, pub x: f32 }
+    /// Separators: 0 Scripts, 1 database list, 2 results.
+    Measure { pub what: u64, pub d: f32 }
+
+    ProjectNew
+    ProjectOpen
+    ProjectRecent(u64)
+    ProjectChoose
+    ProjectSave(bool)
+    ProjectContinue(bool)
+    ViewContents
+    ViewWhere
+
+    Validate
+    OpenPreview
+    PreviewDb(u64)
+    PreviewMoment(bool)
+    SheetCopy
+    Execute
+    Accept
+    Confirmed
+    Stop
+    Answer(bool)
+    Mode(bool)
+    Parallel(u64)
+    History
+    HistoryView(u64)
+    HistoryFolder
+
+    New
+    Add
+    MoveScript(bool)
+    Select(u64)
+    Include(u64)
+    Remove(bool)
+    RemoveYes
+    Target(u64)
+    TestSelection
+    SaveScript
+    OverwriteYes
+    UseFile
+    Repeat
+
+    EditorFocus(bool)
+    KeyPress { pub key: ui.KeyIn, pub shift: bool, pub ctrl: bool, pub frame: Frame }
+    Type { pub text: str, pub frame: Frame }
+    Click { pub row: u64, pub cell: u64, pub clicks: u32, pub extend: bool }
+    Drag { pub row: u64, pub cell: u64, pub frame: Frame }
+    Release
+    Idle(u64)
+
+    Check
+    ListSelect(u64)
+    DbsAll
+    DbInclude(u64)
+    DbSelect(u64)
+    Sort(u64)
+    DropOffline
+    OnlyPending
+
+    RunView(u64)
+    RunFilter(u64)
+    RunDelete
+    RanOnAll
+    RanOnInclude(u64)
+    RanOnOnly(u64)
+    Tab(u64)
+    Format(bool)
+    WithDb
+    Export
+    Report
+    ReportSave
+    GoToError(u64)
+
+    Lists
+    ListView(u64)
+    ListNew
+    ListDelete
+    ListEnvironment(u64)
+    ListUse
+    TreeServer(u64)
+    TreeDb { pub server: u64, pub db: str }
+    ServerNew
+    ServerEdit(u64)
+    ServerDelete(u64)
+    ServerPassword(u64)
+    ServerEngine(u64)
+    ServerAccess(bool)
+    ServerTrust
+    ServerTest
+    ServerSave
+}

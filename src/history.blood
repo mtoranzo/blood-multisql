@@ -1,0 +1,98 @@
+/// Saved runs. Each one is two files: a small summary for the list and the details with the SQL.
+namespace bmsql.history
+
+@derive(std.Eq, std.Json) pub struct Summary {
+    pub id: str = ""
+    pub date: str = ""
+    pub list: str = ""
+    pub project: str = ""
+    pub all: bool = true
+    pub scripts: u64 = 0
+    pub dbs: u64 = 0
+    /// Empty while running: if it stays that way, the program was cut off before the end.
+    pub outcome: str = ""
+    pub severe: bool = false
+    pub ms: u64 = 0
+}
+
+@derive(std.Eq, std.Json) pub struct Script { pub name: str = "", pub target: str = "", pub sql: str = "" }
+@derive(std.Eq, std.Json) pub struct Db { pub db: str = "", pub state: str = "", pub details: str = "" }
+@derive(std.Eq, std.Json) pub struct Message { pub db: str = "", pub error: bool = false, pub text: str = "" }
+
+@derive(std.Eq, std.Json) pub struct Details {
+    pub dbs: Vec<Db> = []
+    pub messages: Vec<Message> = []
+    pub scripts: Vec<Script> = []
+}
+
+/// Whether a status needs attention, in either language.
+pub fn needs_attention(state: str) -> bool { state == "error" || state == "check manually" || state == "revisar a mano" }
+
+pub enum Error { Failed { reason: str } }
+
+const LIMIT: u64 = 500
+
+/// Local date to show and a file name that sorts by date.
+pub fn now() -> (str, str) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let d = std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }
+    let ms = (d.time.nano / 1_000_000).to_u64()
+    let tail = if ms < 10 { "00$ms" } else if ms < 100 { "0$ms" } else { "$ms" }
+    let f = std.time.format_civil(d, "%Y-%m-%d %H:%M:%S")
+    (f, "${f.replace("-", "").replace(":", "").replace(" ", "-")}-$tail")
+}
+
+pub fn save(dir: str, r: Summary, d: Details, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\${r.id}.details.json", std.bytes.of_str(std.json.encode(d)))?
+        std.sys.Fs.write_atomic("$dir\\${r.id}.json", std.bytes.of_str(std.json.encode(r)))?
+    } catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't save the history in $dir", "No se pudo guardar el historial en $dir") } }
+}
+
+/// The latest runs, newest first. A damaged file is skipped.
+pub fn list(dir: str) -> Vec<Summary> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let exists = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in exists { if e.name.ends_with(".json") && !e.name.ends_with(".details.json") { ids.push(e.name[0..e.name.len() - 5].clone()) } }
+    ids.sort()
+    let out: Vec<Summary> = []
+    let i = ids.len()
+    while i > 0 && out.len() < LIMIT {
+        i -= 1
+        let b = std.sys.Fs.read("$dir\\${ids[i]}.json") catch { std.sys.IoError { .. } => continue }
+        let r = std.json.decode<Summary>(bmsql.file.decode_bytes(b)) catch { std.json.Bad { .. } => continue }
+        r.id = ids[i].clone()
+        out.push(r)
+    }
+    out
+}
+
+pub fn read(dir: str, id: str, lang: bmsql.lang.Lang) -> Details needs { std.sys.Fs } fails { Error } {
+    let b = std.sys.Fs.read("$dir\\$id.details.json") catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("The details of that run weren't found.", "No se encontró el detalle de esa ejecución.") } }
+    std.json.decode<Details>(bmsql.file.decode_bytes(b)) catch { std.json.Bad { .. } => fail Error.Failed { reason: lang.tr("The details of that run are damaged.", "El detalle de esa ejecución está dañado.") } }
+}
+
+priv fn add_count(mut out: str, n: u64, one: str, many: str) {
+    if n == 0 { return }
+    if out.len() > 0 { out.push(", ") }
+    out.push("$n ${if n == 1 { one } else { many }}")
+}
+
+/// Counts how the databases ended. The second value says whether there is something to look at.
+pub fn outcome(phases: Vec<bmsql.runner.Phase>, canceled: bool, lang: bmsql.lang.Lang) -> (str, bool) {
+    let committed: u64 = 0
+    let errors: u64 = 0
+    let unsure: u64 = 0
+    let rest: u64 = 0
+    for f in phases {
+        match f { .Committed => committed += 1, .Error => errors += 1, .Unsure => unsure += 1, _ => rest += 1 }
+    }
+    let t = ""
+    add_count(mut t, committed, lang.tr("committed", "aplicada"), lang.tr("committed", "aplicadas"))
+    add_count(mut t, errors, lang.tr("failed", "con error"), lang.tr("failed", "con error"))
+    add_count(mut t, unsure, lang.tr("to check", "para revisar"), lang.tr("to check", "para revisar"))
+    add_count(mut t, rest, lang.tr("unchanged", "sin cambios"), lang.tr("unchanged", "sin cambios"))
+    if canceled { t.push(lang.tr(" (stopped)", " (detenida)")) }
+    (t, errors + unsure > 0 || canceled)
+}
