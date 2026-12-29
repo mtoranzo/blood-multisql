@@ -56,3 +56,7 @@ Las pruebas de integración usan Docker, con bases descartables que solo escucha
 | `src` | Código en BLOOD, y en `src/nativo` lo que necesita C: cuadros de Windows, portapapeles y credenciales |
 | `docs` | [Guía de uso](docs/guia.md) y [prototipo](docs/prototipo/index.html) de la interfaz |
 | `tests` | Contenedores y script de las pruebas de integración |
+
+## Licencia
+
+[MIT](LICENSE)
