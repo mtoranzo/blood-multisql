@@ -3,4 +3,5 @@ bin/
 *.pdb
 *.tmp
 .env
-.claude/
+.claude/settings.local.json
+.claude/worktrees/

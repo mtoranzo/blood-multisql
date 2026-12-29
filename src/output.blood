@@ -1,9 +1,6 @@
 /// Bottom area: runs, where they ran, messages, results, status and comparison.
 namespace bmsql.window
 
-const RUNS_W: f32 = 210.0
-const RAN_ON_W: f32 = 230.0
-
 priv fn output(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
     let st = v.style(ui.Style { bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), radius: 6.0, clip_children: true })
     v.row("output", ui.Box { w: fixed(w), h: fixed(height), style: st }) { mut v =>
@@ -11,7 +8,7 @@ priv fn output(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
         edge(mut v, t, "b1", height)
         ran_on(s, t, mut v, height)
         edge(mut v, t, "b2", height)
-        details(s, t, mut v, w - RUNS_W - RAN_ON_W - 4.0, height)
+        details(s, t, mut v, w - runs_width(s) - ran_on_width(s) - 4.0, height)
     }
 }
 
@@ -23,14 +20,15 @@ priv fn edge(mut v: ui.View<Msg>, t: Theme, key: str, height: f32) {
 priv fn icon(mut v: ui.View<Msg>, t: Theme, key: str, x: bmsql.run.Tone) { v.system_symbol(key, tone_icon(x), 16.0, 12.0, 0u8, .Color { color: t.tone(x) }) }
 
 priv fn runs(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
-    v.col("runs", ui.Box { w: fixed(RUNS_W), h: fixed(height) }) { mut v =>
+    let own_w = runs_width(s)
+    v.col("runs", ui.Box { w: fixed(own_w), h: fixed(height) }) { mut v =>
         strip(mut v, t, "t", STRIP) { mut v =>
             bold(mut v, "t", t.lang.tr("Runs", "Corridas"), t.ink)
             v.space()
             icon_button(mut v, t, "delete", t.lang.tr("Delete run", "Borrar corrida"), "xmark", .Flat, !s.running && s.runs.len() > 0, .RunDelete)
         }
         rule(mut v, t, "r")
-        if s.runs.len() == 0 { empty_state(mut v, t, t.lang.tr("No runs yet.", "Sin corridas todavía."), RUNS_W); return }
+        if s.runs.len() == 0 { empty_state(mut v, t, t.lang.tr("No runs yet.", "Sin corridas todavía."), own_w); return }
         // The scripts of the selected run are shown below it.
         let children = s.runs[s.viewed].scripts.len()
         scroller(mut v, t, "list", s, R_RUNS, s.runs.len() + children, height - STRIP - 3.0, ROW) { mut v, k =>
@@ -42,7 +40,7 @@ priv fn runs(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
                     v.on_click(.RunFilter(g))
                     v.describe_label(t.lang.tr("Show only ${s.runs[s.viewed].scripts[g].name}", "Ver solo ${s.runs[s.viewed].scripts[g].name}"))
                     icon(mut v, t, "i", s.runs[s.viewed].script(g))
-                    cell(mut v, "n", s.runs[s.viewed].scripts[g].name, RUNS_W - 66.0, t.ink, ui.FACE_REGULAR, false)
+                    cell(mut v, "n", s.runs[s.viewed].scripts[g].name, own_w - 66.0, t.ink, ui.FACE_REGULAR, false)
                 }
                 return
             }
@@ -54,14 +52,15 @@ priv fn runs(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
                 v.on_click(.RunView(i))
                 v.describe_label("${c.kind.name(t.lang)} ${c.time_of_day}: ${c.text}")
                 icon(mut v, t, "i", if !c.finished { .Active } else if c.severe { .Bad } else { .Good })
-                cell(mut v, "n", "${c.kind.name(t.lang)} ${c.time_of_day}", RUNS_W - 50.0, t.ink, ui.FACE_SEMIBOLD, false)
+                cell(mut v, "n", "${c.kind.name(t.lang)} ${c.time_of_day}", own_w - 50.0, t.ink, ui.FACE_SEMIBOLD, false)
             }
         }
     }
 }
 
 priv fn ran_on(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
-    v.col("one_of", ui.Box { w: fixed(RAN_ON_W), h: fixed(height) }) { mut v =>
+    let own_w = ran_on_width(s)
+    v.col("one_of", ui.Box { w: fixed(own_w), h: fixed(height) }) { mut v =>
         let exists = s.viewed < s.runs.len()
         let n: u64 = 0
         if exists { for x in s.runs[s.viewed].visible { if x { n += 1 } } }
@@ -82,15 +81,15 @@ priv fn ran_on(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
                 checkbox(mut v, t, "c", t.lang.tr("Show ${c.dbs[i].full_name()}", "Mostrar ${c.dbs[i].full_name()}"), mark(c.visible[i]), true, .RanOnInclude(i))
                 icon(mut v, t, "i", tone)
                 cylinder(mut v, "m", c.dbs[i].engine)
-                cell(mut v, "n", c.dbs[i].name, RAN_ON_W - 98.0, if c.visible[i] { t.ink } else { t.dim }, ui.FACE_REGULAR, false)
+                cell(mut v, "n", c.dbs[i].name, own_w - 98.0, if !c.visible[i] { t.dim } else if i < s.odd_dbs.len() && s.odd_dbs[i] { t.warn } else { t.ink }, ui.FACE_REGULAR, false)
             }
         }
     }
 }
 
-priv fn tab_button(mut v: ui.View<Msg>, t: Theme, k: u64, label: str, selected: bool) {
+priv fn tab_button(mut v: ui.View<Msg>, t: Theme, k: u64, label: str, selected: bool, margin: f32) {
     let f = ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-    let w = v.measure_text(label, f) + 22.0
+    let w = v.measure_text(label, f) + margin
     v.stack("s$k", ui.Box { w: fixed(w), h: fixed(STRIP) }) { mut v =>
         let id = v.scope_id().child("b")
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, text_align: .Some(.Center), pad: ui.Insets { top: center_pad(STRIP), left: 0.0, right: 0.0, bottom: center_pad(STRIP) }, focus_for: id })
@@ -113,21 +112,26 @@ priv fn details(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
         for g in s.groups { rows += g.rows }
         let exists = s.viewed < s.runs.len()
         let compares = s.has_comparison()
+        // When space is tight, Results leaves the room to its own options.
+        let compact = w < (if s.contrasts.len() > 0 { 900.0 } else { 790.0 })
+        let margin: f32 = if compact { 14.0 } else { 22.0 }
         strip(mut v, t, "t", STRIP) { mut v =>
-            tab_button(mut v, t, 0, t.lang.tr("Messages", "Mensajes"), s.tab == 0)
-            tab_button(mut v, t, 1, if rows > 0 { t.lang.tr("Results ($rows)", "Resultados ($rows)") } else { t.lang.tr("Results", "Resultados") }, s.tab == 1)
-            tab_button(mut v, t, 2, t.lang.tr("Status", "Estado"), s.tab == 2)
+            tab_button(mut v, t, 0, t.lang.tr("Messages", "Mensajes"), s.tab == 0, margin)
+            tab_button(mut v, t, 1, if rows > 0 { t.lang.tr("Results ($rows)", "Resultados ($rows)") } else { t.lang.tr("Results", "Resultados") }, s.tab == 1, margin)
+            tab_button(mut v, t, 2, t.lang.tr("Status", "Estado"), s.tab == 2, margin)
             if compares {
                 let d = bmsql.run.different(s.runs[s.viewed].comparison())
-                tab_button(mut v, t, 3, if d > 0 { t.lang.tr("Comparison ($d)", "Comparación ($d)") } else { t.lang.tr("Comparison", "Comparación") }, s.tab == 3)
+                tab_button(mut v, t, 3, if d > 0 { t.lang.tr("Comparison ($d)", "Comparación ($d)") } else { t.lang.tr("Comparison", "Comparación") }, s.tab == 3, margin)
+            }
+            if s.contrasts.len() > 0 {
+                let d = s.odd_count()
+                tab_button(mut v, t, 4, if d > 0 { t.lang.tr("Differences ($d)", "Diferencias ($d)") } else { t.lang.tr("Differences", "Diferencias") }, s.tab == 4, margin)
             }
             v.space()
-            // When space is tight, Results leaves the room to its own options.
-            let compact = w < 790.0
             if exists && !(compact && s.tab == 1) { if s.runs[s.viewed].finished { button_of(mut v, t, "report", t.lang.tr("Report…", "Informe…"), "", "", .Plain, true, 28.0, .Report) } }
             if s.tab == 1 {
                 dropdown(mut v, s, t, "format", t.lang.tr("Format", "Formato"), .Format, 106.0, true, [t.lang.tr("Grid", "Cuadrícula"), t.lang.tr("Text", "Texto")], if s.as_text { 1 } else { 0 }) { i => Msg.Format(i == 1) }
-                if compact { checkbox(mut v, t, "db", t.lang.tr("Include database", "Incluir base"), mark(s.with_db), true, .WithDb) } else { option(mut v, t, "db", t.lang.tr("Include database", "Incluir base"), mark(s.with_db), true, .WithDb) }
+                if compact { option(mut v, t, "db", t.lang.tr("Database", "Base"), mark(s.with_db), true, .WithDb) } else { option(mut v, t, "db", t.lang.tr("Include database", "Incluir base"), mark(s.with_db), true, .WithDb) }
                 button_of(mut v, t, "export_rows", t.lang.tr("Export…", "Exportar…"), "", "", .Plain, rows > 0, 28.0, .Export)
             }
         }
@@ -138,6 +142,7 @@ priv fn details(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
             1 => results(s, t, mut v, w, remaining)
             2 => matrix(s, t, mut v, w, remaining)
             3 => comparison(s, t, mut v, w, remaining)
+            4 => contrasts(s, t, mut v, w, remaining)
             _ => messages(s, t, mut v, w, remaining)
         }
     }
@@ -194,7 +199,7 @@ priv fn results(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
             return
         }
         let header = d.kind == .Header
-        let st = v.style(ui.Style { bg: .Some(if header { t.sub } else { t.pane }), hover_bg: .Some(if header { t.sub } else { t.hov }) })
+        let st = v.style(ui.Style { bg: .Some(if header { t.sub } else if d.odd { t.warnb } else { t.pane }), hover_bg: .Some(if header { t.sub } else { t.hov }) })
         v.col_at("f", i, ui.Box { h: fixed(24.0), style: st }) { mut v =>
             v.row("c", ui.Box { h: fixed(23.0), align: .Center }) { mut v =>
                 let x: f32 = 0.0
@@ -308,4 +313,67 @@ fn differences(mut v: ui.View<Msg>, s: State, t: Theme, what: u64, d: Vec<bmsql.
             rule(mut v, t, "r")
         }
     }
+}
+
+/// What each database returned differently from most of them.
+priv fn contrasts(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
+    let c = s.runs[s.viewed]
+    let per_letter: f32 = 7.2
+    let mark_w: f32 = 76.0
+    let total: f32 = 0.0
+    for x in s.contrasts {
+        let a = mark_w
+        for n in x.widths { a += column_width(n, per_letter) }
+        if x.odd.len() > 0 { total = std.num.max(total, a + 24.0) }
+    }
+    let overflows = total > w
+    scroller(mut v, t, "contrasts", s, R_CONTRAST, s.mismatches.len(), height - (if overflows { 12.0 } else { 0.0 }), 24.0) { mut v, i =>
+        let m = s.mismatches[i]
+        let x = s.contrasts[m.contrast]
+        let line = v.style(ui.Style { pad: ui.Insets { left: if m.kind == .Title { 8.0 } else { 20.0 }, right: 8.0, top: 0.0, bottom: 0.0 } })
+        match m.kind {
+            .Title => {
+                let n = x.odd.len()
+                v.row_ix(i, ui.Box { h: fixed(24.0), align: .Center, gap: 8.0, style: line }) { mut v =>
+                    bold(mut v, "t", "${c.scripts[x.script].name}${if x.order > 0 { t.lang.tr(", result ${x.order + 1}", ", resultado ${x.order + 1}") } else { "" }}", t.ink)
+                    text(mut v, "n", if n == 0 { t.lang.tr("the same on ${count_of(x.equal, "database", "databases")}", "igual en ${count_of(x.equal, "base", "bases")}") } else if x.equal == 1 { t.lang.tr("different on every database; compared with ${c.dbs[x.reference].full_name()}", "distinto en todas las bases; se compara con ${c.dbs[x.reference].full_name()}") } else { t.lang.tr("the same on ${x.equal}, different on $n", "igual en ${x.equal}, distinto en $n") }, if n == 0 { t.ok } else { t.warn })
+                    if x.truncated { text(mut v, "c", t.lang.tr("only the first rows were compared", "solo se compararon las primeras filas"), t.warn) }
+                }
+            }
+            .Db => {
+                let o = x.odd[m.odd]
+                let what: Vec<str> = []
+                if o.no_table { what.push(t.lang.tr("didn't return this result", "no devolvió este resultado")) }
+                if o.other_columns { what.push(t.lang.tr("returned other columns", "devolvió otras columnas")) }
+                if o.missing.len() > 0 { what.push(count_of(o.missing.len(), t.lang.tr("row missing", "fila de menos"), t.lang.tr("rows missing", "filas de menos"))) }
+                if o.extra.len() > 0 { what.push(count_of(o.extra.len(), t.lang.tr("extra row", "fila de más"), t.lang.tr("extra rows", "filas de más"))) }
+                if what.len() == 0 { what.push(t.lang.tr("returned a result the others don't have", "devolvió un resultado que las demás no tienen")) }
+                v.row_ix(i, ui.Box { h: fixed(24.0), align: .Center, gap: 8.0, style: line }) { mut v =>
+                    cylinder(mut v, "m", c.dbs[o.db].engine)
+                    bold(mut v, "b", c.dbs[o.db].full_name(), t.ink)
+                    text(mut v, "q", std.text.join(what, ", "), t.ink)
+                }
+            }
+            .More => v.row_ix(i, ui.Box { h: fixed(24.0), align: .Center, style: line }) { mut v => text(mut v, "t", t.lang.tr("and ${m.more} more", "y ${m.more} más"), t.dim) }
+            _ => {
+                let header = m.kind == .Header
+                let missing = m.kind == .Missing
+                let st = v.style(ui.Style { bg: .Some(if header { t.sub } else if missing { t.errb } else { t.warnb }) })
+                v.row_ix(i, ui.Box { h: fixed(24.0), align: .Center, style: st }) { mut v =>
+                    grid_cell(mut v, t, "k", if header { "" } else if missing { t.lang.tr("missing", "falta") } else { t.lang.tr("extra", "de más") }, mark_w, ui.FACE_REGULAR, true, if missing { t.err } else { t.warn })
+                    let at = mark_w
+                    let to_skip = std.num.min(s.side[R_CONTRAST], std.num.max(total - w, 0.0))
+                    for k in 0..x.widths.len() {
+                        let a = column_width(x.widths[k], per_letter)
+                        if to_skip >= a && k + 1 < x.widths.len() { to_skip -= a; continue }
+                        to_skip = 0.0
+                        if at > w { break }
+                        grid_cell(mut v, t, "c$k", if !header { bmsql.run.flat(c.tables[m.at.table].data.rows[m.at.row][k]) } else if x.columns[k].len() == 0 { t.lang.tr("(no name)", "(sin nombre)") } else { x.columns[k].clone() }, a, if header { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, true, t.ink)
+                        at += a
+                    }
+                }
+            }
+        }
+    }
+    if overflows { hbar(mut v, t, s, R_CONTRAST, total, w) }
 }

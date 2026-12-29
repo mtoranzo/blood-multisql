@@ -1,0 +1,27 @@
+namespace bmsql.excel
+
+test "numbers go as numbers only if Excel won't change them" {
+    assert number("12") == "12" && number("-3.50") == "-3.50" && number(".5") == "0.5" && number("-.5") == "-0.5"
+    assert number("1.5E+10") == "1.5E+10" && number("2e-05") == "2e-05"
+    for x in ["", "-", ".", "1.", "NULL", "1.2.3", "1E", "1e+", "0x10", "1234567890123456", " 1"] { assert number(x) == "" }
+}
+
+test "column letters and sheet names" {
+    assert column_name(0) == "A" && column_name(25) == "Z" && column_name(26) == "AA" && column_name(702) == "AAA"
+    assert sheet_name("a/b:c.sql", []) == "a_b_c.sql"
+    assert sheet_name("A.sql", ["a.sql"]) == "A.sql (2)"
+    let long = sheet_name("ñ".repeat(40), [])
+    assert bmsql.run.letters(long) == 31 && bmsql.run.letters(sheet_name("ñ".repeat(40), [long])) == 31
+}
+
+test "one sheet per script or per database" {
+    let c = bmsql.run.sample()
+    let a = sheets(c, .None, true, false)
+    assert a.len() == 1 && a[0].name == "one.sql" && a[0].rows.len() == 3 && a[0].rows[1].cells[0] == "srv.a"
+    let b = sheets(c, .None, true, true)
+    assert b.len() == 2 && b[1].name == "srv.b" && b[1].rows.len() == 3 && b[1].rows[2].cells.len() == 2
+    c.tables[0].data.numeric = [true, false]
+    c.tables[0].data.rows[0][1] = "<a>\u{1}&"
+    let x = xml(sheets(c, .None, false, false)[0])
+    assert x.contains("<v>1</v>") && x.contains("&lt;a&gt;&amp;</t>")
+}

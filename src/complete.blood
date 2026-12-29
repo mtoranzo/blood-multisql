@@ -1,0 +1,173 @@
+/// Suggests tables, columns and keywords while typing. Works on the text and on the structure of a database; it doesn't connect.
+namespace bmsql.sql
+
+/// `insert` is what gets written, with quotes if the name needs them.
+pub struct Suggestion { pub text: str, pub insert: str, pub detail: str }
+
+/// `typed` is how many bytes before the cursor get replaced.
+pub struct Completion { pub typed: u64, pub list: Vec<Suggestion> }
+
+/// Piece of the script. `quoted` if it was a name between quotes or brackets; `t` has them removed.
+priv struct Token { t: str, start: u64, quoted: bool }
+
+/// Table mentioned in the script, with its alias.
+priv struct Source { schema: str, table: str, alias: str, start: u64 }
+
+const MAX_SUGGESTIONS: u64 = 60
+/// Words that come after a table and aren't its alias.
+const NOT_ALIAS: [str; 14] = ["USING", "LIMIT", "OFFSET", "OUTPUT", "OPTION", "PIVOT", "UNPIVOT", "APPLY", "RETURNING", "FOR", "NATURAL", "EXCEPT", "INTERSECT", "FETCH"]
+
+/// Pieces up to `end`, or none if `end` falls inside a comment or a text.
+priv fn tokens(s: str, engine: Engine) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let finish_at = opaque(s, i, engine)
+        if finish_at > i {
+            if b == '[' || b == '`' || (b == '"' && engine != .MySql) { out.push(Token { t: if finish_at > i + 1 { s[i + 1..finish_at - 1].clone() } else { "" }, start: i, quoted: true }) }
+            i = finish_at
+            continue
+        }
+        let j = i + 1
+        if is_word_byte(b) { while j < s.len() && is_word_byte(s.byte(j)) { j += 1 } }
+        if b > ' ' { out.push(Token { t: s[i..j].clone(), start: i, quoted: false }) }
+        i = j
+    }
+    out
+}
+
+/// The position is inside a comment, a text or a quoted name.
+fn inside_opaque(s: str, at: u64, engine: Engine) -> bool {
+    let i: u64 = 0
+    while i < at {
+        let finish_at = opaque(s, i, engine)
+        if finish_at > at { return true }
+        // A line comment ends at the line break, which is where the cursor is.
+        if finish_at == at { return s.byte(i) == '-' || (s.byte(i) == '#' && engine == .MySql) || at == s.len() && finish_at > i && !closed(s, i, finish_at) }
+        i = std.num.max(finish_at, i + 1)
+    }
+    false
+}
+
+/// A text or comment that ends exactly at the end of the script may be unfinished.
+priv fn closed(s: str, i: u64, end: u64) -> bool {
+    if end < i + 2 { return false }
+    let b = s.byte(i)
+    let z = s.byte(end - 1)
+    if b == '/' { return end >= i + 4 && z == '/' && s.byte(end - 2) == '*' }
+    if b == '[' { return z == ']' }
+    z == b
+}
+
+priv fn is_name(x: Token) -> bool { x.quoted || (is_word_byte(x.t.byte(0)) && !(x.t.byte(0) >= '0' && x.t.byte(0) <= '9')) }
+priv fn upper(x: Token) -> str { if x.quoted { "" } else { std.text.ascii_upper_str(x.t.clone()) } }
+
+priv fn sources(ps: Vec<Token>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let i: u64 = 0
+    while i < ps.len() {
+        let k = upper(ps[i])
+        i += 1
+        if !one_of(k, ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "MERGE", "USING"]) { continue }
+        loop {
+            if i >= ps.len() { break }
+            if !is_name(ps[i]) || one_of(upper(ps[i]), KEYWORDS) { break }
+            let s = Source { schema: "", table: ps[i].t.clone(), alias: "", start: ps[i].start }
+            i += 1
+            while i + 1 < ps.len() && ps[i].t == "." && !ps[i].quoted && is_name(ps[i + 1]) { s.schema = s.table.clone(); s.table = ps[i + 1].t.clone(); i += 2 }
+            if i < ps.len() && upper(ps[i]) == "AS" { i += 1 }
+            if i < ps.len() { if is_name(ps[i]) && !one_of(upper(ps[i]), KEYWORDS) && !one_of(upper(ps[i]), NOT_ALIAS) { s.alias = ps[i].t.clone(); i += 1 } }
+            out.push(move s)
+            // `FROM a, b`
+            if k == "FROM" && i < ps.len() && ps[i].t == "," { i += 1 } else { break }
+        }
+    }
+    out
+}
+
+fn quote(name: str, engine: Engine) -> str {
+    let plain = name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9') && !one_of(std.text.ascii_upper_str(name.clone()), KEYWORDS)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_word_byte(b) || (engine == .Postgres && ((b >= 'A' && b <= 'Z') || b == '@' || b == '#')) { plain = false; break }
+    }
+    if plain { return name.clone() }
+    match engine { .SqlServer => "[${name.replace("]", "]]")}]", .Postgres => "\"${name.replace("\"", "\"\"")}\"", .MySql => "`${name.replace("`", "``")}`" }
+}
+
+/// With its schema, unless it is the usual one.
+priv fn reference(x: bmsql.schema.Item, engine: Engine, always: bool) -> str {
+    let n = if x.kind == .Function || x.kind == .Procedure { x.name[0..x.name.find("(") ?? x.name.len()].clone() } else { x.name.clone() }
+    if x.schema.len() == 0 || (!always && (x.schema == "dbo" || x.schema == "public")) { quote(n, engine) } else { "${quote(x.schema, engine)}.${quote(n, engine)}" }
+}
+
+/// Suggestions in two groups: those that start with what was typed go before those that contain it.
+priv struct Finder { typed: str, first: Vec<Suggestion>, others: Vec<Suggestion>, seen: Vec<str> }
+
+priv fn Finder.offer(mut f: Finder, text: str, insert: str, detail: str) {
+    if f.first.len() >= MAX_SUGGESTIONS { return }
+    let t = std.text.lower(text)
+    let starts = t.starts_with(f.typed)
+    if !starts && (f.typed.len() < 2 || f.others.len() >= MAX_SUGGESTIONS || !t.contains(f.typed)) { return }
+    for x in f.seen { if x == t { return } }
+    f.seen.push(t)
+    let s = Suggestion { text: text.clone(), insert: insert.clone(), detail: detail.clone() }
+    if starts { f.first.push(move s) } else { f.others.push(move s) }
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// What can go where the cursor is, at byte `at`. `asked` if it was requested with Ctrl+Space.
+pub fn complete(s: str, at: u64, engine: Engine, items: Vec<bmsql.schema.Item>, asked: bool, lang: bmsql.lang.Lang) -> Completion {
+    let start = at
+    while start > 0 && is_word_byte(s.byte(start - 1)) { start -= 1 }
+    let r = Completion { typed: at - start, list: [] }
+    let after_dot = start > 0 && s.byte(start - 1) == '.'
+    if inside_opaque(s, start, engine) { return r }
+    if at - start < 2 && !after_dot && !asked { return r }
+    if at > start { if s.byte(start) >= '0' && s.byte(start) <= '9' || s.byte(start) == '@' || s.byte(start) == '#' { return r } }
+    let f = Finder { typed: std.text.lower(s[start..at]), first: [], others: [], seen: [] }
+    let ps = tokens(s, engine)
+    let k: u64 = 0
+    while k < ps.len() && ps[k].start < start { k += 1 }
+    let all = sources(ps)
+    if after_dot {
+        if k < 2 { return r }
+        let owner = ps[k - 2].t.clone()
+        if !is_name(ps[k - 2]) { return r }
+        // The closest alias counts: a script may use the same one for several tables.
+        let best: Option<u64> = .None
+        let distance: u64 = 0
+        for i in 0..all.len() {
+            if !same_name(all[i].alias, owner) && !same_name(all[i].table, owner) { continue }
+            let d = if all[i].start > at { all[i].start - at } else { at - all[i].start }
+            if best is .None || d < distance { best = .Some(i); distance = d }
+        }
+        if best is .Some(i) { for x in items { if x.kind == .Column && same_name(x.parent, all[i].table) && (all[i].schema.len() == 0 || same_name(x.schema, all[i].schema)) { f.offer(x.name, quote(x.name, engine), x.detail) } } }
+        // `schema.`, also for a table named without mentioning it before.
+        for x in items { if x.kind != .Column && x.kind != .Trigger && same_name(x.schema, owner) { let bare = x.clone(); bare.schema = ""; f.offer(x.name, reference(bare, engine, false), x.kind.name(lang)) } }
+    } else {
+        let before = if k > 0 { upper(ps[k - 1]) } else { "" }
+        if one_of(before, ["EXEC", "EXECUTE", "CALL"]) {
+            for x in items { if x.kind == .Procedure { f.offer(x.name, reference(x, engine, false), x.kind.name(lang)) } }
+        } else {
+            let wants_table = one_of(before, ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "MERGE", "USING", "VIEW"])
+            if !wants_table {
+                for q in all { if q.alias.len() > 0 && !(q.start < at && q.start + q.table.len() >= start) { f.offer(q.alias, quote(q.alias, engine), q.table) } }
+                for q in all { for x in items { if x.kind == .Column && same_name(x.parent, q.table) { f.offer(x.name, quote(x.name, engine), "${x.parent} · ${x.detail}") } } }
+            }
+            for x in items { if x.kind == .Table || x.kind == .View { f.offer(x.name, reference(x, engine, false), if x.schema.len() == 0 { x.kind.name(lang) } else { "${x.kind.name(lang)} · ${x.schema}" }) } }
+            if !wants_table {
+                for x in items { if x.kind == .Function { f.offer(x.name, reference(x, engine, engine == .SqlServer), x.kind.name(lang)) } }
+                let small = at > start && s.byte(start) >= 'a' && s.byte(start) <= 'z'
+                if at - start >= 2 { for w in KEYWORDS { if std.text.lower(w).starts_with(f.typed) && !(w == "GO" && engine != .SqlServer) { let t = if small { std.text.lower(w) } else { w.clone() }; f.offer(t, t, "SQL") } } }
+            }
+        }
+    }
+    // With the whole word already typed there is nothing to complete, and Enter must make a new line.
+    if !asked { for x in f.first { if std.text.lower(x.text) == f.typed { return r } } }
+    for x in f.first { r.list.push(x.clone()) }
+    for x in f.others { if r.list.len() < MAX_SUGGESTIONS { r.list.push(x.clone()) } }
+    r
+}

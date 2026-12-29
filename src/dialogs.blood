@@ -50,12 +50,14 @@ priv fn ops(s: State, what: Menu) -> Ops {
             if s.form.engine == .SqlServer { o.names.push("Windows") }
             o.current = if s.form.windows { 1 } else { 0 }
         }
+        .Reference => { for x in s.structures { o.names.push(x.name.clone()) }; o.current = s.reference }
         _ => {}
     }
     move o
 }
 
 fn preview_text(lang: bmsql.lang.Lang) -> str { lang.tr("The files aren't merged. The application sends each step separately, in this order and over the same connection. After each batch it checks that the transaction is still open.", "Los archivos no se unen. La aplicación envía cada paso por separado, en este orden y por la misma conexión. Después de cada lote comprueba que la transacción siga abierta.") }
+const REFERENCE_LABEL_W: f32 = 110.0
 const DB_LABEL_W: f32 = 66.0
 const MOMENT_LABEL_W: f32 = 62.0
 
@@ -70,6 +72,7 @@ priv fn dialog_menu(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
         .PreviewDb => (26.0 + DB_LABEL_W, preview_y, db)
         .PreviewMoment => (42.0 + DB_LABEL_W + db + MOMENT_LABEL_W, preview_y, 150.0)
         .Environment => (w - 32.0 - button_width(mut v, t.lang.tr("Add server", "Agregar servidor")) - 118.0, 52.0 + 35.0, 118.0)
+        .Reference => (18.0 + REFERENCE_LABEL_W, 52.0 + 30.0, w - 36.0 - REFERENCE_LABEL_W)
         .Engine => (18.0, 52.0 + 54.0, middle)
         .Access => (18.0, 52.0 + 64.0 * 2.0 + 54.0, middle)
         _ => return
@@ -89,6 +92,7 @@ priv fn select_in_dialog(what: Menu, choices: Vec<u64>, i: u64) -> Msg {
         .PreviewDb => .PreviewDb(choices[i])
         .PreviewMoment => .PreviewMoment(i == 1)
         .Environment => .ListEnvironment(i)
+        .Reference => .CompareWith(i)
         .Engine => .ServerEngine(i)
         _ => .ServerAccess(i == 1)
     }
@@ -199,6 +203,19 @@ priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32
             v.space()
             button(mut v, t, "yes", t.lang.tr("Commit anyway", "Confirmar igual"), "", .Plain, true, .Answer(true))
             button(mut v, t, "no", t.lang.tr("Roll everything back", "Volver todo atrás"), "", .Primary, true, .Answer(false))
+        }
+        .Compare => dialog_box(mut v, s, t, "d_compare", t.lang.tr("Compare structures", "Comparar estructuras"), w, { mut v =>
+            v.row("op", ui.Box { h: fixed(30.0), align: .Center }) { mut v =>
+                cell(mut v, "b", t.lang.tr("Compare with:", "Comparar con:"), REFERENCE_LABEL_W, t.ink, ui.FACE_REGULAR, false)
+                picker(mut v, s, t, "ref", t.lang.tr("Compare with", "Comparar con"), .Reference, u - REFERENCE_LABEL_W, true)
+            }
+            paragraph(mut v, t.dim, "p", t.lang.tr("Tables, views, columns, procedures, functions and triggers. Nothing is changed on any database.", "Tablas, vistas, columnas, procedimientos, funciones y triggers. No se cambia nada en ninguna base."), u)
+            let n = s.unread()
+            if n > 0 { panel(mut v, t, "wait", u, length - 60.0) { mut v => empty_state(mut v, t, t.lang.tr("Reading the structure: ${s.structures.len() - n} of ${s.structures.len()} databases.", "Leyendo la estructura: ${s.structures.len() - n} de ${s.structures.len()} bases."), u) } } else { sheet(mut v, s, t, u, length - 60.0) }
+        }) { mut v =>
+            v.space()
+            button(mut v, t, "copy_text", if s.copied { t.lang.tr("Copied", "Copiado") } else { t.lang.tr("Copy all", "Copiar todo") }, "", .Plain, s.sheet.len() > 0, .SheetCopy)
+            button(mut v, t, "close", t.lang.tr("Close", "Cerrar"), "", .Plain, true, .Close)
         }
         .OpenProject => dialog_box(mut v, s, t, "d_open", t.lang.tr("Open project", "Abrir proyecto"), std.num.min(620.0, limit), { mut v =>
             let uu = std.num.min(620.0, limit) - 36.0
@@ -315,7 +332,7 @@ priv fn confirm(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
         paragraph(mut v, t.ink, "when", t.lang.tr("Validated at ${s.validated_time}. The validation took ${seconds(s.validated_ms, t.lang)}; the run should take about as long.", "Validado a las ${s.validated_time}. La validación tardó ${seconds(s.validated_ms, t.lang)}; la ejecución debería tardar algo parecido."), u)
         let rows: i64 = 0
         for b in s.previous { for x in b { if x > 0 { rows += x } } }
-        if rows > 0 { bold(mut v, "rows", t.lang.tr("According to the validation, $rows rows will be modified in total.", "Según la validación se van a modificar $rows filas en total."), t.ink) }
+        if rows > 0 { bold(mut v, "rows", t.lang.tr("According to the validation, ${count_of(rows.to_u64(), "row", "rows")} will be modified in total.", "Según la validación, en total se modifican ${count_of(rows.to_u64(), "fila", "filas")}."), t.ink) }
         let already: Vec<str> = []
         let caution: Vec<str> = []
         for i in 0..s.scripts.len() {

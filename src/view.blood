@@ -32,13 +32,19 @@ priv fn bar(s: State, t: Theme, mut v: ui.View<Msg>) {
         button(mut v, t, "execute", t.lang.tr("Run", "Ejecutar"), "play.fill", if ready { .Primary } else { .Plain }, ready, .Execute)
         button(mut v, t, "stop", t.lang.tr("Stop", "Detener"), "stop.fill", .Plain, s.running, .Stop)
         v.spacer("s1", fixed(4.0), fixed(1.0))
-        text(mut v, "yes", t.lang.tr("On error:", "Si hay error:"), t.ink)
-        dropdown(mut v, s, t, "mode", t.lang.tr("On error", "Si hay error"), .Mode, if narrow { 200.0 } else { 236.0 }, free, [t.lang.tr("Roll back every database", "Volver atrás en todas las bases"), t.lang.tr("Roll back only that database", "Volver atrás solo en esa base")], if s.cfg.all { 0 } else { 1 }) { i => Msg.Mode(i == 0) }
-        text(mut v, "one_of", t.lang.tr("In parallel:", "En paralelo:"), t.ink)
+        // With little room the options explain themselves, and the labels go.
+        if !narrow { text(mut v, "yes", t.lang.tr("On error:", "Si hay error:"), t.ink) }
+        dropdown(mut v, s, t, "mode", t.lang.tr("On error", "Si hay error"), .Mode, if narrow { 200.0 } else { 236.0 }, free, if narrow { [t.lang.tr("On error: roll back all", "Si hay error: volver todo"), t.lang.tr("On error: only that one", "Si hay error: solo esa")] } else { [t.lang.tr("Roll back every database", "Volver atrás en todas las bases"), t.lang.tr("Roll back only that database", "Volver atrás solo en esa base")] }, if s.cfg.all { 0 } else { 1 }) { i => Msg.Mode(i == 0) }
+        text(mut v, "one_of", if narrow { t.lang.tr("Parallel:", "Paralelo:") } else { t.lang.tr("In parallel:", "En paralelo:") }, t.ink)
         let p: Vec<str> = []
         let current: u64 = 0
         for i in 0..bmsql.config.PARALLELS.len() { p.push("${bmsql.config.PARALLELS[i]}"); if bmsql.config.PARALLELS[i] == s.cfg.parallel { current = i } }
         dropdown(mut v, s, t, "parallel", t.lang.tr("In parallel", "En paralelo"), .Parallel, 62.0, free, p, current) { i => Msg.Parallel(bmsql.config.PARALLELS[i]) }
+        text(mut v, "lim", if v.width() < 1400.0 { t.lang.tr("Limit:", "Límite:") } else { t.lang.tr("Limit per script:", "Límite por script:") }, t.ink)
+        let limits: Vec<str> = []
+        let limit: u64 = 0
+        for i in 0..bmsql.config.LIMITS.len() { let x = bmsql.config.LIMITS[i]; limits.push(if x == 0 { t.lang.tr("None", "No") } else { bmsql.runner.limit_text(x, t.lang) }); if x == s.cfg.limit_s { limit = i } }
+        dropdown(mut v, s, t, "limit", t.lang.tr("Time limit per script", "Tiempo máximo por script"), .Limit, 82.0, free, limits, limit) { i => Msg.Limit(bmsql.config.LIMITS[i]) }
         v.space()
         if narrow { icon_button(mut v, t, "history", t.lang.tr("History", "Historial"), "clock", .Flat, true, .History) } else { button(mut v, t, "history", t.lang.tr("History", "Historial"), "clock", .Flat, true, .History) }
     }
@@ -203,6 +209,7 @@ priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f3
     let focus = s.focus
     let longest: u64 = 0
     let box_st = v.style(ui.Style { clip_children: true, bg: .Some(t.pane) })
+    v.stack("editor_and_list", ui.Box { h: fixed(height) }) { mut v =>
     v.row("editor", ui.Box { h: fixed(height), style: box_st }) { mut v =>
         let num = v.style(ui.Style { bg: .Some(t.sub), clip_children: true, pad: ui.Insets { top: 4.0, left: 0.0, right: 0.0, bottom: 0.0 } })
         v.col("gutter", ui.Box { w: fixed(GUTTER), h: .Fill, style: num }) { mut v =>
@@ -262,12 +269,46 @@ priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f3
             .Blur => .Send(.EditorFocus(false))
             .Text { text } => .Send(.Type { text: text.clone(), frame })
             // Ctrl+Alt is AltGr: it types a letter.
-            .Key { key, .. } => if editor_key(key, e.mods.cmd && !e.mods.opt) { .Send(.KeyPress { key, shift: e.mods.shift, ctrl: e.mods.cmd, frame }) } else { .Pass }
+            .Key { key, .. } => if (s.suggested.len() > 0 && key == .Escape) || editor_key(key, e.mods.cmd && !e.mods.opt) { .Send(.KeyPress { key, shift: e.mods.shift, ctrl: e.mods.cmd, frame }) } else { .Pass }
             _ => .Pass
         }
     } }
+    if s.suggested.len() > 0 && s.sel < s.scripts.len() {
+        let c = g.editor.cursor
+        let x = GUTTER + 6.0 + (bmsql.editor.cells(g.editor.lines[c.row], c.col - std.num.min(s.suggested_typed, c.col)).to_f32() - skip.to_f32()) * cw
+        let line_y = 4.0 + (c.row.to_f32() - start.to_f32()) * LINE_H
+        let own_h = std.num.min(s.suggested.len(), SUGGEST_ROWS).to_f32() * SUGGEST_H + 10.0
+        // Below the line, or above it if it would leave the window.
+        let above = line_y + LINE_H + own_h > height + 150.0 && line_y > own_h
+        suggestions(mut v, s, t, clamp(x, 0.0, std.num.max(w - SUGGEST_W, 0.0)), if above { line_y - own_h } else { line_y + LINE_H }, own_h)
+    }
+    }
     let length = (longest + 4).to_f32() * cw
     v.row("editor_end", ui.Box { h: fixed(12.0) }) { mut v => if length > width || s.side[R_SQL] > 0.0 { hbar(mut v, t, s, R_SQL, std.num.max(length, s.side[R_SQL] + width), w - 12.0) } }
+}
+
+const SUGGEST_W: f32 = 430.0
+
+/// List with what can go where the cursor is.
+priv fn suggestions(mut v: ui.View<Msg>, s: State, t: Theme, x: f32, y: f32, height: f32) {
+    v.row("suggestions", ui.Box { h: fixed(std.num.max(y, 0.0)) }) { mut v =>
+        v.spacer("x", fixed(x), fixed(1.0))
+        v.col("c", ui.Box { w: fixed(SUGGEST_W), h: fixed(std.num.max(y, 0.0)) }) { mut v =>
+            v.spacer("y", fixed(1.0), fixed(std.num.max(y, 0.0)))
+            popup(mut v, t, "list", SUGGEST_W) { mut v =>
+                scroller(mut v, t, "rows", s, R_SUGGEST, s.suggested.len(), height - 10.0, SUGGEST_H) { mut v, i =>
+                    let chosen = i == s.suggested_sel
+                    let st = v.style(ui.Style { bg: .Some(if chosen { t.sel } else { t.pane }), hover_bg: .Some(if chosen { t.sel } else { t.hov }), radius: 3.0, pad: ui.Insets.xy(8.0, 0.0) })
+                    v.row_ix(i, ui.Box { h: fixed(SUGGEST_H), align: .Center, gap: 8.0, style: st }) { mut v =>
+                        v.on_click(.Suggested(i))
+                        v.describe_label(t.lang.tr("Suggestion ${s.suggested[i].text}", "Sugerencia ${s.suggested[i].text}"))
+                        cell(mut v, "t", s.suggested[i].text, 200.0, t.ink, ui.FACE_MONO, false)
+                        cell(mut v, "d", s.suggested[i].detail, 180.0, t.dim, ui.FACE_REGULAR, false)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Keys the editor uses; the rest go on to the window shortcuts.
@@ -308,7 +349,10 @@ priv fn dbs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
             button_of(mut v, t, "cfg", "", t.lang.tr("Set up lists and servers", "Configurar listas y servidores"), "gear", .Plain, free, 30.0, .Lists)
         }
         strip(mut v, t, "b", 34.0) { mut v => field(mut v, s, t, C_SEARCH, t.lang.tr("Search databases", "Buscar base"), t.lang.tr("Search databases", "Buscar base"), .Fill) }
-        strip(mut v, t, "s", 28.0) { mut v => option(mut v, t, "o", t.lang.tr("$n of $m selected", "$n de $m seleccionadas"), if n == 0 { .No } else if n == m { .Yes } else { .Partial }, free && m > 0, .DbsAll) }
+        strip(mut v, t, "s", 28.0) { mut v => option(mut v, t, "o", t.lang.tr("$n of $m selected", "$n de $m seleccionadas"), if n == 0 { .No } else if n == m { .Yes } else { .Partial }, free && m > 0, .DbsAll)
+            v.space()
+            button_of(mut v, t, "compare", if w < 380.0 { t.lang.tr("Compare", "Comparar") } else { t.lang.tr("Compare structures", "Comparar estructuras") }, if w < 380.0 { t.lang.tr("Compare structures", "Comparar estructuras") } else { "" }, "", .Flat, free && n > 1, 24.0, .Compare)
+        }
         rule(mut v, t, "r2")
         // Width of each column: the checkbox, database, server, size and status.
         let ct: f32 = 62.0
@@ -430,6 +474,7 @@ priv fn status_bar(s: State, t: Theme, mut v: ui.View<Msg>) {
             let same_selection = s.selected_dbs() == pending.len()
             for i in pending { if !s.cfg.lists[s.cfg.list].dbs[i].include { same_selection = false } }
             if missing > 0 { button_of(mut v, t, "drop", t.lang.tr("Remove ${if missing == 1 { "the offline database" } else { "the $missing offline databases" }}", "Quitar ${if missing == 1 { "la base" } else { "las $missing bases" }} sin conexión"), "", "", .Plain, true, 23.0, .DropOffline) }
+            else if s.can_retry() { button_of(mut v, t, "retry", t.lang.tr("Retry ${if pending.len() == 1 { "the database left unchanged" } else { "the ${pending.len()} databases left unchanged" }}", "Reintentar ${if pending.len() == 1 { "la base que quedó sin cambios" } else { "las ${pending.len()} bases que quedaron sin cambios" }}"), "", "", .Primary, s.selected_scripts() > 0 && !s.blocked(), 23.0, .Retry) }
             else if pending.len() > 0 && !same_selection { button_of(mut v, t, "pending_dbs", t.lang.tr("Select only ${if pending.len() == 1 { "the pending one" } else { "the ${pending.len()} pending ones" }}", "Seleccionar solo ${if pending.len() == 1 { "la pendiente" } else { "las ${pending.len()} pendientes" }}"), "", "", .Plain, true, 23.0, .OnlyPending) }
         }
     }

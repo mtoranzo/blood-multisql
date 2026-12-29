@@ -43,3 +43,27 @@ test "the PDF has a correct offset table" {
     assert k > 0 && p.contains("0000000009 00000 n") && p.contains("Validaci\\363n \\(1\\)")
     assert bmsql.report.html(sample()).contains("srv.b")
 }
+
+test "compares results between databases, whatever the order of the rows" {
+    let c = sample()
+    c.finished = true
+    assert c.contrasts(.None).len() == 1 && c.contrasts(.None)[0].odd.len() == 0
+    c.dbs.push(c.dbs[0].clone())
+    c.phases.push(.Committed)
+    c.visible.push(true)
+    c.cells.push(c.cells[0].clone())
+    let table = bmsql.odbc.Table { columns: ["id", "note"], rows: [["2", "b"], ["1", "a"], ["2", "b"]], truncated: false }
+    for i in 0..2u64 { c.tables[i].data = table.clone() }
+    c.tables.push(Table { db: 2, script: 0, order: 0, data: bmsql.odbc.Table { columns: ["id", "note"], rows: [["1", "a"], ["3", "c"], ["2", "b"]], truncated: false } })
+    let x = c.contrasts(.None)[0].clone()
+    assert x.reference == 0 && x.equal == 2 && x.odd.len() == 1 && x.odd[0].db == 2
+    assert x.odd[0].missing.len() == 1 && x.odd[0].extra == [RowAt { table: 2, row: 1 }]
+    c.tables[2].data.columns = ["id", "other"]
+    assert c.contrasts(.None)[0].odd[0].other_columns
+    let _ = try c.tables.remove(2)
+    assert c.contrasts(.None)[0].odd[0].no_table
+    c.visible[2] = false
+    assert c.contrasts(.None)[0].odd.len() == 0
+    c.cells[1][0].step = .Some(.Bad)
+    assert c.contrasts(.None).len() == 0
+}

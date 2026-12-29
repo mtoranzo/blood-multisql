@@ -8,6 +8,7 @@ pub extern service Api {
     fn paste(mut out: [u16]) -> i64 = "bmsql_paste"
     fn dark() -> i32 = "bmsql_dark"
     fn spanish() -> i32 = "bmsql_spanish"
+    fn notify(title: [u16], text: [u16]) -> i32 = "bmsql_notify"
 }
 
 pub enum Error { Failed }
@@ -40,15 +41,18 @@ pub fn open() -> Vec<str> needs { Api } fails { Error } {
 @derive(Copy, Eq) pub enum Purpose { OpenProject, SaveProject, SaveScript, Export, Report }
 
 /// A single path, with a suggested name. Empty if canceled.
-pub fn select(what: Purpose, suggested: str) -> str needs { Api } fails { Error } {
+pub fn select(what: Purpose, suggested: str) -> str needs { Api } fails { Error } { select_type(what, suggested)?.0 }
+
+/// The same, with the position of the chosen file type, starting at 1.
+pub fn select_type(what: Purpose, suggested: str) -> (str, i32) needs { Api } fails { Error } {
     let buf = Vec.filled<u16>(4096, 0)
     let w = std.utf16.utf8_to_utf16(suggested)
     if w.len() < 4000 { for i in 0..w.len() { buf[i] = w[i] } }
     let r = Api.open(match what { .OpenProject => 1, .SaveProject => 2, .SaveScript => 3, .Export => 4, .Report => 5 }, mut buf)
     if r < 0 { fail Error.Failed }
-    if r == 0 { return "" }
+    if r == 0 { return ("", 0) }
     let p = split_paths(buf)
-    if p.len() == 1 { p[0].clone() } else { "" }
+    (if p.len() == 1 { p[0].clone() } else { "" }, r)
 }
 
 /// Anything larger isn't pasted: it is surely a mistake and would freeze the window.
@@ -72,3 +76,6 @@ pub fn reveal(path: str) -> bool needs { Api } { Api.reveal(std.utf16.utf8_to_ut
 
 /// Spanish if Windows is in Spanish; English otherwise.
 pub fn language() -> bmsql.lang.Lang needs { Api } { if Api.spanish() != 0 { .Es } else { .En } }
+
+/// Windows notification, only if the user is in another window. A click on it brings the application back.
+pub fn notify(title: str, text: str) needs { Api } { let _ = Api.notify(std.utf16.utf8_to_utf16(title), std.utf16.utf8_to_utf16(text)) }

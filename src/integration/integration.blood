@@ -17,7 +17,7 @@ priv fn for_engine(m: bmsql.sql.Engine, name: str, sql: str) -> bmsql.runner.Scr
 }
 
 priv fn one_value(conn_str: str, sql: str) -> str needs { bmsql.odbc.Api } {
-    let active = std.sync.Mutex.new<Vec<u64>>([])
+    let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
     let r: str = try {
         let c = bmsql.odbc.Conn.open(conn_str)?
         defer c.close()
@@ -29,10 +29,12 @@ priv fn one_value(conn_str: str, sql: str) -> str needs { bmsql.odbc.Api } {
 
 priv struct Result { events: Vec<bmsql.runner.Event>, ms: u64 }
 
-priv fn run(targets: Vec<bmsql.runner.Target>, mode: bmsql.runner.Mode, scripts: Vec<bmsql.runner.Script>, stop_ms: u64) -> Result needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+priv fn run(targets: Vec<bmsql.runner.Target>, mode: bmsql.runner.Mode, scripts: Vec<bmsql.runner.Script>, stop_ms: u64) -> Result needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } { run_limited(targets, mode, scripts, stop_ms, 0) }
+
+priv fn run_limited(targets: Vec<bmsql.runner.Target>, mode: bmsql.runner.Mode, scripts: Vec<bmsql.runner.Script>, stop_ms: u64, limit_s: u64) -> Result needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
     let channel = bmsql.runner.Channel.new(.En)
     let t0 = std.perf.now_ns()
-    let p = bmsql.runner.Request { mode, targets: targets.clone(), scripts: scripts.clone(), parallel: 4 }
+    let p = bmsql.runner.Request { mode, targets: targets.clone(), scripts: scripts.clone(), parallel: 4, limit_s }
     scope {
         let t = fork { bmsql.runner.run(channel, p) }
         if stop_ms > 0 {
@@ -92,6 +94,21 @@ priv fn says(c: Result, t: str) -> bool {
     false
 }
 
+/// Structure of a database, as text: one line per item.
+priv fn structure(d: bmsql.runner.Target) -> Vec<bmsql.schema.Item> needs { bmsql.odbc.Api, std.sys.Stdio } {
+    let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+    let r: Vec<bmsql.schema.Item> = try { bmsql.schema.read(d.conn_str, d.engine, active)? } catch { bmsql.odbc.Error.Sql { msg, .. } => { std.sys.Stdio.eprintln("        $msg"); [] } }
+    let _ = std.sync.Mutex.into_inner(move active)
+    r
+}
+
+priv fn changes(a: Vec<bmsql.schema.Item>, b: Vec<bmsql.schema.Item>, m: bmsql.sql.Engine) -> str needs { std.sys.Stdio } {
+    let t: Vec<str> = []
+    for x in bmsql.schema.compare(a, b, m) { t.push("${match x.what { .Missing => "-", .Extra => "+", .Different => "~" }}${x.item.full_name()}") }
+    std.sys.Stdio.eprintln("        ${std.text.join(t, " ")}")
+    std.text.join(t, " ")
+}
+
 priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
     let ds: Vec<bmsql.runner.Target> = []
     for i in 1..=3u64 {
@@ -125,6 +142,27 @@ priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tas
     for d in ds { if one_value(d.conn_str, rows) != "2" { left_over = false } }
     check(mut c, "nothing was left applied", left_over)
     check(mut c, "the procedure doesn't exist", one_value(ds[0].conn_str, "SELECT COUNT(*) FROM sys.procedures") == "0")
+
+    std.sys.Stdio.eprintln("Compare structures")
+    let same = structure(ds[0])
+    check(mut c, "table and columns with their type", same.len() == 3 && same[0].kind == .Column && same[0].detail == "int not null" && same[1].detail == "nvarchar(50) null" && same[2].name == "customers")
+    check(mut c, "equal databases", changes(same, structure(ds[1]), .SqlServer) == "")
+    for q in ["ALTER TABLE customers ADD price decimal(10,2) NOT NULL DEFAULT 0", "ALTER TABLE customers ALTER COLUMN name varchar(max)", "CREATE TABLE extra (d datetime2(3), i int identity)", "CREATE VIEW v AS SELECT id FROM customers"] { let _ = one_value(ds[1].conn_str, q) }
+    for i in 0..2u64 { let _ = one_value(ds[i].conn_str, "CREATE PROCEDURE q AS SELECT $i") }
+    let _ = one_value(ds[1].conn_str, "CREATE TRIGGER tr ON customers AFTER DELETE AS RETURN")
+    let _ = one_value(ds[1].conn_str, "CREATE FUNCTION fn(@a int) RETURNS int AS BEGIN RETURN @a END")
+    let other = structure(ds[1])
+    check(mut c, "SQL Server differences", changes(structure(ds[0]), other, .SqlServer) == "~dbo.customers.name ~dbo.q +dbo.extra +dbo.v +dbo.customers.price +dbo.fn +dbo.customers.tr")
+    check(mut c, "the other way around", changes(other, structure(ds[0]), .SqlServer).starts_with("-dbo.extra -dbo.v"))
+    let types = ""
+    for x in other { if x.kind == .Column { types.push("${x.detail};") } }
+    check(mut c, "types: $types", types.contains("varchar(max) null") && types.contains("decimal(10,2) not null") && types.contains("datetime2(3) null") && types.contains("int identity not null"))
+    let _ = one_value(ds[4].conn_str, "CREATE TABLE \"Extra\" (a numeric(8,2), b text not null); CREATE VIEW v AS SELECT id FROM customers; CREATE FUNCTION f2(x int, y text) RETURNS int AS 'SELECT 1' LANGUAGE sql; CREATE PROCEDURE p2(z int) AS 'SELECT 1' LANGUAGE sql; ALTER TABLE customers DROP COLUMN name")
+    check(mut c, "PostgreSQL differences", changes(structure(ds[3]), structure(ds[4]), .Postgres) == "-public.customers.name +public.Extra +public.v +public.p2(IN z integer) +public.f2(x integer, y text)")
+    // Leaves them as they were, for the tests that follow.
+    for q in ["DROP TRIGGER tr", "DROP FUNCTION fn", "DROP VIEW v", "DROP TABLE extra", "ALTER TABLE customers ALTER COLUMN name nvarchar(50)", "DECLARE @s nvarchar(400) = (SELECT 'ALTER TABLE customers DROP CONSTRAINT ' + name FROM sys.default_constraints); EXEC(@s); ALTER TABLE customers DROP COLUMN price"] { let _ = one_value(ds[1].conn_str, q) }
+    for i in 0..2u64 { let _ = one_value(ds[i].conn_str, "DROP PROCEDURE q") }
+    let _ = one_value(ds[4].conn_str, "DROP VIEW v; DROP TABLE \"Extra\"; DROP FUNCTION f2; DROP PROCEDURE p2; ALTER TABLE customers ADD name varchar(50)")
 
     std.sys.Stdio.eprintln("Roll back all: database 3 fails")
     let _ = one_value(ds[2].conn_str, "INSERT customers VALUES (4, N'clash')")
@@ -214,6 +252,18 @@ priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tas
     check(mut c, "canceled and unchanged", phases(r, .Committed) == 0 && one_value(ds[0].conn_str, rows) != "0" && one_value(ds[3].conn_str, rows) != "0")
     r = run(sql, .PerDb, [script("c.sql", "EXEC('COM' + 'MIT')\nWAITFOR DELAY '00:00:25'")], 1000)
     check(mut c, "stopping after a hidden COMMIT warns", phases(r, .Unsure) == 1 && phases(r, .Canceled) == 0)
+
+    std.sys.Stdio.eprintln("Time limit per script")
+    r = run_limited(ds, .PerDb, slow, 0, 2)
+    check(mut c, "cuts in ${r.ms} ms", r.ms >= 2000 && r.ms < 7000)
+    check(mut c, "all rolled back as errors, with the reason", phases(r, .Error) == 5 && phases(r, .Committed) == 0 && says(r, "w.sql: it exceeded the time limit of 2 s"))
+    check(mut c, "nothing was deleted", one_value(ds[0].conn_str, rows) != "0" && one_value(ds[3].conn_str, rows) != "0")
+    r = run_limited(ds, .Validate, [create_script.clone(), read_script.clone()], 0, 1)
+    check(mut c, "a fast script isn't affected", !says(r, "time limit"))
+    r = run_limited(sql, .Validate, [script("many.sql", "WAITFOR DELAY '00:00:01'\nGO 5")], 0, 2)
+    check(mut c, "the limit counts all the batches of the script", phases(r, .Error) == 1 && r.ms < 5000)
+    r = run_limited(sql, .PerDb, [script("c.sql", "EXEC('COM' + 'MIT')\nWAITFOR DELAY '00:00:25'")], 0, 2)
+    check(mut c, "running out of time after a hidden COMMIT warns", phases(r, .Unsure) == 1)
 
     std.sys.Stdio.eprintln("Only one fails: the others don't count as errors (40 times)")
     let _ = one_value(ds[1].conn_str, "INSERT customers VALUES (900, N'clash')")

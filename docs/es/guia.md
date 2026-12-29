@@ -19,6 +19,34 @@
 
 Con Mayús + rueda te movés hacia los costados en el SQL y en los resultados.
 
+## Autocompletado
+
+Mientras escribís, el editor sugiere las tablas, vistas, columnas y procedimientos de la base elegida en la lista, y las palabras de SQL. Después del alias de una tabla y un punto muestra solo las columnas de esa tabla. Con las flechas elegís, con Tab o Enter aceptás y con Esc cerrás. Ctrl+Espacio pide las sugerencias en cualquier momento.
+
+La primera vez lee la estructura de esa base. Si no se puede conectar, sugiere solo palabras de SQL; Ctrl+Espacio vuelve a intentar y muestra el error.
+
+## Comparar resultados
+
+La pestaña **Diferencias** aparece cuando al menos dos bases devolvieron resultados. El resultado más repetido es la referencia, y de cada base que devolvió otra cosa se ven las filas que le faltan y las que tiene de más. El orden de las filas no importa. Esas mismas filas aparecen resaltadas en **Resultados**.
+
+## Comparar estructuras
+
+**Comparar estructuras**, arriba de la lista de bases, compara las bases seleccionadas con una de ellas, que elegís vos. Abarca tablas, vistas, columnas con su tipo, procedimientos, funciones y triggers. No abarca índices, claves, restricciones ni permisos. Solo se comparan bases del mismo motor, y no se cambia nada en ninguna.
+
+## Exportar
+
+**Exportar…** guarda los resultados. El tipo de archivo elige el formato: Excel con una hoja por script, Excel con una hoja por base, CSV o texto.
+
+## Tiempo máximo
+
+**Límite** fija cuánto puede tardar cada script en cada base. Si se cumple, el script se detiene y cuenta como error, así que sus cambios se revierten.
+
+Cuando una ejecución tarda más de 10 segundos y la ventana no está al frente, Windows te avisa al terminar.
+
+## Reintentar
+
+Si algunas bases quedaron sin cambios, abajo aparece **Reintentar**. Selecciona solo esas, valida de nuevo y, si todo está bien, pide confirmar la ejecución.
+
 ## Si la conexión falla por el certificado
 
 La conexión a SQL Server siempre va cifrada. Muchos servidores internos usan un certificado que Windows no puede verificar, y el error dice "La cadena de certificación fue emitida por una entidad en la que no se confía". Si el servidor es tuyo o de tu red, editalo y marcá **Confiar en el certificado aunque no se pueda verificar**. La conexión sigue cifrada, pero deja de comprobarse que el servidor sea quien dice ser. La solución de fondo es instalar en el servidor un certificado de una entidad de confianza.
@@ -58,7 +86,7 @@ La aplicación usa español si Windows está en español, e inglés en cualquier
 - Validar ejecuta los scripts de verdad: toma bloqueos, gasta números de identidad y secuencias, y no puede deshacer lo que sale de la base (correos, `xp_cmdshell`, servidores vinculados).
 - Un script con COMMIT, ROLLBACK o algo que no admite transacciones no se puede correr.
 - Si un script esconde un COMMIT en SQL dinámico y además se corta la conexión, el programa no puede detectarlo.
-- Cada resultado muestra hasta 500 filas.
+- Cada resultado muestra hasta 500 filas. Al exportar y comparar resultados se usan esas mismas filas, y el programa avisa cuando había más.
 
 ## Dónde guarda
 

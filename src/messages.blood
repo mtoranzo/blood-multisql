@@ -42,6 +42,7 @@ pub enum Msg {
     Answer(bool)
     Mode(bool)
     Parallel(u64)
+    Limit(u64)
     History
     HistoryView(u64)
     HistoryFolder
@@ -66,6 +67,8 @@ pub enum Msg {
     Click { pub row: u64, pub cell: u64, pub clicks: u32, pub extend: bool }
     Drag { pub row: u64, pub cell: u64, pub frame: Frame }
     Release
+    /// Accepts a suggestion of the editor.
+    Suggested(u64)
     Idle(u64)
 
     Check
@@ -76,6 +79,11 @@ pub enum Msg {
     Sort(u64)
     DropOffline
     OnlyPending
+    /// Selects the databases left without changes and validates them again.
+    Retry
+    /// Compares the structure of the selected databases.
+    Compare
+    CompareWith(u64)
 
     RunView(u64)
     RunFilter(u64)

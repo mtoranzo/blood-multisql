@@ -1,9 +1,9 @@
 /// Window state and the calculations the drawing needs.
 namespace bmsql.window
 
-@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, Overwrite, Discard, Notice }
+@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, Compare, OpenProject, Overwrite, Discard, Notice }
 
-@derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access }
+@derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, Limit, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access, Reference }
 
 /// What is waiting for the answer about unsaved changes.
 @derive(Copy, Eq) pub enum Pending { Nothing, New, Open }
@@ -33,13 +33,23 @@ pub struct Line { pub kind: Kind, pub text: str, pub spans: Vec<bmsql.sql.Span> 
 
 /// Visible row of Results.
 @derive(Copy, Eq) pub enum DatumKind { Title, Header, Rule, Row }
-@derive(Copy) pub struct Datum { pub kind: DatumKind, pub group: u64, pub table: u64, pub row: u64 }
+@derive(Copy) pub struct Datum { pub kind: DatumKind, pub group: u64, pub table: u64, pub row: u64, pub odd: bool = false }
+
+/// Visible row of Differences. `odd` is the position in `Contrast.odd`.
+@derive(Copy, Eq) pub enum MismatchKind { Title, Db, Header, Missing, Extra, More }
+@derive(Copy) pub struct Mismatch { pub kind: MismatchKind, pub contrast: u64, pub odd: u64 = 0, pub at: bmsql.run.RowAt = bmsql.run.RowAt { table: 0, row: 0 }, pub more: u64 = 0 }
 
 /// Databases reported by a server in "Lists and servers".
 pub struct Catalog { pub server: u64, pub dbs: Vec<str>, pub error: str, pub loading: bool }
 
 /// Tree row: a server (empty `db`), a database or a notice.
 pub struct Node { pub server: u64, pub db: str, pub notice: str }
+
+/// Structure of one of the databases being compared.
+pub struct Structure { pub key: str, pub name: str, pub engine: bmsql.sql.Engine, pub items: Vec<bmsql.schema.Item> = [], pub error: str = "", pub done: bool = false }
+
+/// Structure of a database already read, for the suggestions of the editor.
+pub struct Known { pub key: str, pub items: Vec<bmsql.schema.Item> = [], pub error: str = "", pub loading: bool = true }
 
 pub struct State {
     pub lang: bmsql.lang.Lang = .En
@@ -60,6 +70,16 @@ pub struct State {
     pub typing: u64 = 0
     /// The editor text hasn't reached the script yet (large files).
     pub unsettled: bool = false
+
+    /// Suggestions of the editor, how many bytes they replace and which one is highlighted.
+    pub known: Vec<Known> = []
+    pub suggested: Vec<bmsql.sql.Suggestion> = []
+    pub suggested_typed: u64 = 0
+    pub suggested_sel: u64 = 0
+    /// They are recalculated when the structure arrives, and whether they were requested with Ctrl+Space.
+    pub suggest_later: bool = false
+    pub suggest_asked: bool = false
+    pub frame: Frame = Frame { height: 400.0, width: 400.0, cw: 7.0 }
 
     /// Changes with everything that alters what will run and where.
     pub rev: u64 = 0
@@ -84,6 +104,8 @@ pub struct State {
     pub running: bool = false
     pub t0: u64 = 0
     pub notice: str = ""
+    /// When this validation passes, it goes straight to the confirmation.
+    pub retrying: bool = false
     /// Added to the history at the end.
     pub archived: bmsql.history.Summary = bmsql.history.Summary {}
 
@@ -95,9 +117,13 @@ pub struct State {
     pub split_count: u64 = 0
     pub groups: Vec<bmsql.run.Group> = []
     pub data: Vec<Datum> = []
+    /// Results that aren't the same on every database, and which databases returned something else.
+    pub contrasts: Vec<bmsql.run.Contrast> = []
+    pub mismatches: Vec<Mismatch> = []
+    pub odd_dbs: Vec<bool> = []
 
-    pub scroll: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    pub side: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub scroll: [f32; 18] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub side: [f32; 18] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// The keyboard types in the editor.
     pub focus: bool = false
     pub pressed: bool = false
@@ -119,6 +145,11 @@ pub struct State {
     pub test_denied: bool = false
     pub edited_list: u64 = 0
     pub catalog: Vec<Catalog> = []
+    /// Databases of "Compare structures" and which one the others are compared with.
+    pub structures: Vec<Structure> = []
+    pub reference: u64 = 0
+    /// Counts the requests: late answers to an earlier one are dropped.
+    pub batch: u64 = 0
     pub accepted: bool = false
     pub pending: Pending = .Nothing
     pub remove_all: bool = false
@@ -160,6 +191,8 @@ pub const R_LISTS: u64 = 12
 pub const R_MENU: u64 = 13
 pub const R_DIFFER: u64 = 14
 pub const R_RECENT: u64 = 15
+pub const R_CONTRAST: u64 = 16
+pub const R_SUGGEST: u64 = 17
 
 /// Scroll position that stays at the bottom when new rows arrive.
 pub const BOTTOM: f32 = 1000000000.0
@@ -296,6 +329,13 @@ pub fn State.pending_dbs(s: State) -> Vec<u64> {
     out
 }
 
+/// The run being viewed is the last one that applied changes, and it left databases to retry.
+pub fn State.can_retry(s: State) -> bool {
+    if s.running || s.viewed >= s.runs.len() || s.runs[s.viewed].kind != .Execution { return false }
+    for i in 0..s.viewed { if s.runs[i].kind == .Execution { return false } }
+    s.pending_dbs().len() > 0
+}
+
 /// Selected databases that didn't respond in the run being viewed.
 pub fn State.offline(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -345,8 +385,18 @@ pub fn State.in_list(s: State, server: u64, db: str) -> bool {
     false
 }
 
+/// Databases of "Compare structures" that still haven't answered.
+pub fn State.unread(s: State) -> u64 { let n: u64 = 0; for x in s.structures { if !x.done { n += 1 } }; n }
+
+/// Databases that returned something different from most.
+pub fn State.odd_count(s: State) -> u64 { let n: u64 = 0; for x in s.odd_dbs { if x { n += 1 } }; n }
+
+/// Widths of Runs and Run on, which shrink in a small window.
+pub fn runs_width(s: State) -> f32 { if s.width < 1200.0 { 176.0 } else { 210.0 } }
+pub fn ran_on_width(s: State) -> f32 { if s.width < 1200.0 { 196.0 } else { 230.0 } }
+
 /// Letters that fit on a line of Messages at the current width.
-fn State.message_letters(s: State) -> u64 { std.num.max((s.width - 16.0 - 440.0 - 62.0 - 160.0 - 50.0) / 6.7, 24.0).to_u64() }
+fn State.message_letters(s: State) -> u64 { std.num.max((s.width - 16.0 - runs_width(s) - ran_on_width(s) - 62.0 - 160.0 - 50.0) / 6.7, 24.0).to_u64() }
 
 /// Splits a text into lines by words, without losing anything. Returns positions.
 fn wrap_text(t: str, limit: u64) -> Vec<(u64, u64)> {

@@ -1,0 +1,229 @@
+/// Writes the results as an Excel workbook, with one sheet per script or per database.
+namespace bmsql.excel
+
+/// `header` is written in bold.
+priv struct Sheet { name: str, rows: Vec<Row>, columns: Vec<u64>, table: bool }
+priv struct Row { cells: Vec<str>, numeric: Vec<bool>, header: bool = false }
+
+/// Excel's limit.
+const MAX_NAME: u64 = 31
+
+/// Text for the XML of a sheet, without the control characters it doesn't allow.
+priv fn escape(s: str) -> str {
+    let t = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let clean = true
+    for i in 0..t.len() { if t.byte(i) < 32 && t.byte(i) != '\n' && t.byte(i) != '\t' { clean = false; break } }
+    if clean { return t }
+    let o: Vec<u8> = []
+    for i in 0..t.len() { let b = t.byte(i); if b >= 32 || b == '\n' || b == '\t' { o.push(b) } }
+    std.text.from_utf8_slice(o.view_of()) catch { std.Malformed { .. } => t }
+}
+
+/// The number as Excel reads it. Empty if it isn't one, or if Excel would round it: it keeps 15 digits.
+fn number(s: str) -> str {
+    let t = if s.starts_with(".") { "0$s" } else if s.starts_with("-.") { "-0${s[1..s.len()]}" } else { s.clone() }
+    let i: u64 = if t.starts_with("-") { 1 } else { 0 }
+    let start = i
+    let digits: u64 = 0
+    let dot = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 } else if b == '.' && !dot && i > start && i + 1 < t.len() { dot = true } else { break }
+        i += 1
+    }
+    if digits == 0 || digits > 15 { return "" }
+    if i < t.len() {
+        if t.byte(i) != 'E' && t.byte(i) != 'e' { return "" }
+        i += 1
+        if i < t.len() && (t.byte(i) == '+' || t.byte(i) == '-') { i += 1 }
+        if i >= t.len() || t.len() - i > 3 { return "" }
+        while i < t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return "" }; i += 1 }
+    }
+    t
+}
+
+/// 0 is A, 26 is AA.
+fn column_name(k: u64) -> str {
+    let out = ""
+    let n = k + 1
+    while n > 0 {
+        let i = (n - 1) % 26
+        out = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i..i + 1]}$out"
+        n = (n - 1) / 26
+    }
+    out
+}
+
+/// A name Excel accepts and that no other sheet has.
+fn sheet_name(name: str, used: Vec<str>) -> str {
+    let t = name.clone()
+    for x in ["[", "]", ":", "*", "?", "/", "\\"] { t = t.replace(x, "_") }
+    t = t.trim().replace("'", "_")
+    if t.len() == 0 { t = "_" }
+    let k: u64 = 1
+    loop {
+        let tail = if k == 1 { "" } else { " ($k)" }
+        let n: u64 = 0
+        let end: u64 = 0
+        for ch in t.chars() {
+            let units: u64 = if ch >= 0x10000 { 2 } else { 1 }
+            if n + units > MAX_NAME - tail.len() { break }
+            n += units
+            end += if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+        }
+        let candidate = "${t[0..end].trim()}$tail"
+        let taken = std.text.lower(candidate) == "history"
+        for u in used { if std.text.lower(u) == std.text.lower(candidate) { taken = true } }
+        if !taken { return candidate }
+        k += 1
+    }
+}
+
+priv fn Sheet.add(mut s: Sheet, move r: Row) {
+    for i in 0..r.cells.len() {
+        let n = bmsql.run.letters(r.cells[i])
+        if i < s.columns.len() { s.columns[i] = std.num.max(s.columns[i], n) } else { s.columns.push(n) }
+    }
+    s.rows.push(move r)
+}
+
+/// Header and rows of a group of tables. `db` limits them to one database.
+priv fn fill(mut s: Sheet, c: bmsql.run.Run, g: bmsql.run.Group, with_db: bool, db: Option<u64>) {
+    let names: Vec<str> = []
+    if with_db { names.push(c.lang.tr("Database", "Base")) }
+    for x in g.columns { names.push(x.clone()) }
+    s.add(Row { cells: move names, numeric: [], header: true })
+    for t in g.tables {
+        let table = c.tables[t].clone()
+        if !(db is .None) && db != .Some(table.db) { continue }
+        for f in table.data.rows {
+            let cells: Vec<str> = []
+            let numeric: Vec<bool> = []
+            if with_db { cells.push(c.dbs[table.db].full_name()); numeric.push(false) }
+            for x in f { cells.push(x.clone()) }
+            for x in table.data.numeric { numeric.push(x) }
+            s.add(Row { cells: move cells, numeric: move numeric })
+        }
+    }
+}
+
+priv fn sheets(c: bmsql.run.Run, filter: Option<u64>, with_db: bool, per_db: bool) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    let used: Vec<str> = []
+    let groups = c.groups(filter)
+    if !per_db {
+        for g in groups {
+            let name = sheet_name(c.scripts[g.script].name, used)
+            used.push(name.clone())
+            let s = Sheet { name, rows: [], columns: [], table: true }
+            fill(mut s, c, g, with_db, .None)
+            out.push(move s)
+        }
+        return out
+    }
+    for b in 0..c.dbs.len() {
+        let s = Sheet { name: "", rows: [], columns: [], table: false }
+        for g in groups {
+            let present = false
+            for t in g.tables { if c.tables[t].db == b { present = true } }
+            if !present { continue }
+            if s.rows.len() > 0 { s.rows.push(Row { cells: [], numeric: [] }) }
+            // The title doesn't count for the width of the column.
+            s.rows.push(Row { cells: [c.scripts[g.script].name.clone()], numeric: [], header: true })
+            fill(mut s, c, g, false, .Some(b))
+        }
+        if s.rows.len() == 0 { continue }
+        s.name = sheet_name(c.dbs[b].full_name(), used)
+        used.push(s.name.clone())
+        out.push(move s)
+    }
+    out
+}
+
+priv fn xml(s: Sheet) -> str {
+    let o = std.text.Builder.new()
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\">${if s.table { "<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>" } else { "" }}</sheetView></sheetViews><cols>")
+    for i in 0..s.columns.len() { o.push_str("<col min=\"${i + 1}\" max=\"${i + 1}\" width=\"${std.num.min(std.num.max(s.columns[i], 6), 60) + 3}\" customWidth=\"1\"/>") }
+    o.push_str("</cols><sheetData>")
+    for f in 0..s.rows.len() {
+        let r = s.rows[f]
+        o.push_str("<row r=\"${f + 1}\">")
+        for k in 0..r.cells.len() {
+            let place = "r=\"${column_name(k)}${f + 1}\"${if r.header { " s=\"1\"" } else { "" }}"
+            let n = if k < r.numeric.len() && r.numeric[k] { number(r.cells[k]) } else { "" }
+            if n.len() > 0 { o.push_str("<c $place><v>$n</v></c>") } else { o.push_str("<c $place t=\"inlineStr\"><is><t xml:space=\"preserve\">${escape(r.cells[k])}</t></is></c>") }
+        }
+        o.push_str("</row>")
+    }
+    o.push_str("</sheetData>")
+    if s.table && s.rows.len() > 1 && s.columns.len() > 0 { o.push_str("<autoFilter ref=\"A1:${column_name(s.columns.len() - 1)}${s.rows.len()}\"/>") }
+    o.push_str("</worksheet>")
+    o.finish()
+}
+
+const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const STYLES: str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+
+/// The workbook with what Results shows. `per_db`: one sheet per database instead of one per script.
+pub fn workbook(c: bmsql.run.Run, filter: Option<u64>, with_db: bool, per_db: bool) -> Vec<u8> {
+    let all = sheets(c, filter, with_db, per_db)
+    let types = std.text.Builder.new()
+    let list = std.text.Builder.new()
+    let links = std.text.Builder.new()
+    for i in 1..=all.len() {
+        types.push_str("<Override PartName=\"/xl/worksheets/sheet$i.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        list.push_str("<sheet name=\"${escape(all[i - 1].name).replace("\"", "&quot;")}\" sheetId=\"$i\" r:id=\"rId$i\"/>")
+        links.push_str("<Relationship Id=\"rId$i\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$i.xml\"/>")
+    }
+    let parts: Vec<(str, str)> = [
+        ("[Content_Types].xml", "$HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>${types.finish()}</Types>"),
+        ("_rels/.rels", "$HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+        ("xl/workbook.xml", "$HEAD<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>${list.finish()}</sheets></workbook>"),
+        ("xl/_rels/workbook.xml.rels", "$HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${links.finish()}<Relationship Id=\"rIdStyles\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"),
+        ("xl/styles.xml", "$HEAD$STYLES"),
+    ]
+    for i in 0..all.len() { parts.push(("xl/worksheets/sheet${i + 1}.xml", xml(all[i]))) }
+    zip(parts)
+}
+
+/// ZIP file with the given names and contents.
+fn zip(parts: Vec<(str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let index: Vec<u8> = []
+    for p in parts {
+        let plain = std.bytes.of_str(p.1)
+        let packed = std.compress.deflate.deflate(plain.view_of())
+        // Version, UTF-8 names, deflate, date (1 January 1980), checksum, sizes and length of the name: the same in both headers.
+        let common: Vec<u8> = []
+        common.push_u16_le(20u16)
+        common.push_u16_le(0x800u16)
+        common.push_u16_le(8u16)
+        common.push_u16_le(0u16)
+        common.push_u16_le(33u16)
+        common.push_u32_le(std.hash.crc32(plain.view_of()))
+        common.push_u32_le(packed.len().to_u32())
+        common.push_u32_le(plain.len().to_u32())
+        common.push_u16_le(p.0.len().to_u16())
+        common.push_u16_le(0u16)
+        index.push_u32_le(0x02014b50u32)
+        index.push_u16_le(20u16)
+        for b in common { index.push(b) }
+        for _ in 0..10u64 { index.push(0u8) }
+        index.push_u32_le(out.len().to_u32())
+        for b in std.bytes.of_str(p.0) { index.push(b) }
+        out.push_u32_le(0x04034b50u32)
+        for b in common { out.push(b) }
+        for b in std.bytes.of_str(p.0) { out.push(b) }
+        for b in packed { out.push(b) }
+    }
+    let start = out.len()
+    for b in index { out.push(b) }
+    out.push_u32_le(0x06054b50u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u32_le(index.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0u16)
+    out
+}

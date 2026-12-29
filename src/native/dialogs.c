@@ -16,7 +16,7 @@ static const Dialog DIALOGS[2][6] = {
         {L"Open project", L"Blood MultiSQL projects (*.bmsql)\0*.bmsql\0", L"bmsql", 0, 0},
         {L"Save project", L"Blood MultiSQL projects (*.bmsql)\0*.bmsql\0", L"bmsql", 1, 0},
         {L"Save script", L"SQL scripts (*.sql)\0*.sql\0All files\0*.*\0", L"sql", 1, 0},
-        {L"Export results", L"CSV (*.csv)\0*.csv\0Text (*.txt)\0*.txt\0", L"csv", 1, 0},
+        {L"Export results", L"Excel, one sheet per script (*.xlsx)\0*.xlsx\0Excel, one sheet per database (*.xlsx)\0*.xlsx\0CSV (*.csv)\0*.csv\0Text (*.txt)\0*.txt\0", L"xlsx", 1, 0},
         {L"Save report", L"Web page (*.html)\0*.html\0PDF (*.pdf)\0*.pdf\0", L"html", 1, 0},
     },
     {
@@ -24,14 +24,14 @@ static const Dialog DIALOGS[2][6] = {
         {L"Abrir proyecto", L"Proyectos de Blood MultiSQL (*.bmsql)\0*.bmsql\0", L"bmsql", 0, 0},
         {L"Guardar proyecto", L"Proyectos de Blood MultiSQL (*.bmsql)\0*.bmsql\0", L"bmsql", 1, 0},
         {L"Guardar script", L"Scripts SQL (*.sql)\0*.sql\0Todos los archivos\0*.*\0", L"sql", 1, 0},
-        {L"Exportar resultados", L"CSV (*.csv)\0*.csv\0Texto (*.txt)\0*.txt\0", L"csv", 1, 0},
+        {L"Exportar resultados", L"Excel, una hoja por script (*.xlsx)\0*.xlsx\0Excel, una hoja por base (*.xlsx)\0*.xlsx\0CSV (*.csv)\0*.csv\0Texto (*.txt)\0*.txt\0", L"xlsx", 1, 0},
         {L"Guardar informe", L"Página web (*.html)\0*.html\0PDF (*.pdf)\0*.pdf\0", L"html", 1, 0},
     },
 };
 
 // `which` is the position in DIALOGS. When saving, `out` brings the suggested name.
 // Leaves in `out` the answer of GetOpenFileNameW: a path, or folder\0file\0file\0\0.
-// 1: chosen. 0: canceled. -1: error, for example too many files.
+// 1 or more: chosen, and it is the position of the file type. 0: canceled. -1: error, for example too many files.
 int32_t bmsql_open(int32_t which, uint16_t *out, size_t cap) {
     if (cap < 2 || cap > 65535 || which < 0 || which >= 6) return -1;
     const Dialog *c = &DIALOGS[bmsql_spanish()][which];
@@ -40,7 +40,7 @@ int32_t bmsql_open(int32_t which, uint16_t *out, size_t cap) {
     OPENFILENAMEW o = {.lStructSize = sizeof o, .hwndOwner = GetActiveWindow(), .lpstrFilter = c->filter, .lpstrFile = (LPWSTR)out,
         .nMaxFile = (DWORD)cap, .lpstrTitle = c->title, .lpstrDefExt = c->extension,
         .Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | (c->save ? OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST : OFN_FILEMUSTEXIST) | (c->many ? OFN_ALLOWMULTISELECT : 0)};
-    if (c->save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o)) return 1;
+    if (c->save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o)) return o.nFilterIndex ? (int32_t)o.nFilterIndex : 1;
     return CommDlgExtendedError() == 0 ? 0 : -1;
 }
 

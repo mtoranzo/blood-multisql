@@ -36,6 +36,8 @@ const FORMAT: str = "blood-multisql"
     /// "all" or "database".
     pub on_error: str = "all"
     pub parallel: u64 = 6
+    /// Seconds per script on each database; 0 is no limit.
+    pub time_limit: u64 = 0
     pub scripts: Vec<Script> = []
 }
 
@@ -64,7 +66,7 @@ priv fn environment(a: bmsql.config.Environment) -> str { match a { .Production 
 /// `sqls` follows the same order as `c.files`.
 pub fn build(c: bmsql.config.Config, sqls: Vec<str>) -> Project {
     let l = c.lists[c.list].clone()
-    let p = Project { format: FORMAT.clone(), version: 2, list: l.name.clone(), environment: environment(l.environment), on_error: if c.all { "all" } else { "database" }, parallel: c.parallel }
+    let p = Project { format: FORMAT.clone(), version: 2, list: l.name.clone(), environment: environment(l.environment), on_error: if c.all { "all" } else { "database" }, parallel: c.parallel, time_limit: c.limit_s }
     let ids: Vec<u64> = []
     for b in l.dbs {
         let .Some(s) = c.server(b.server) else { continue }
@@ -181,5 +183,6 @@ pub fn apply(mut c: bmsql.config.Config, p: Project, lang: bmsql.lang.Lang) -> V
     }
     c.all = p.on_error == "all"
     c.parallel = bmsql.config.valid_parallel(p.parallel)
+    c.limit_s = bmsql.config.valid_limit(p.time_limit)
     added
 }

@@ -1,0 +1,69 @@
+# Vision
+
+## The problem
+
+Whoever maintains the same system for many customers has many databases with the same structure. A change has to reach all of them, in order, and it has to be known exactly where it arrived and where it didn't. Doing it by hand, one by one, is slow and leaves databases behind.
+
+Blood MultiSQL replaces Redgate SQL Multi Script for that job and adds what was missing: knowing what will happen before it happens.
+
+## Who it is for
+
+A developer or database administrator who works on Windows, knows SQL, and is responsible for production databases on several servers and engines. They don't need SQL explained to them. They need not to make mistakes when they are in a hurry.
+
+## Principles
+
+In this order. When two of them clash, the first one wins.
+
+1. **Never leave a database in doubt.** Each one ends up committed, rolled back or marked "check manually". If something can't be guaranteed, it says so.
+2. **Validate before running.** Everything is tried inside a transaction that is rolled back. Running is enabled only afterwards, and if the outcome differs from the validation, it asks.
+3. **Show what is going to happen.** The exact SQL, the databases, the environment and the rows. No hidden steps.
+4. **Say it plainly.** Errors name the database, the script and the line, and what to do next, in the user's language.
+5. **Be fast with many databases.** They run in parallel and the window never freezes.
+6. **Feel like Windows.** Native dialogs, shortcuts and look. It isn't a web page in a window.
+
+## What it will never do
+
+- Save passwords outside Windows Credential Manager.
+- Send anything to anyone: no telemetry, accounts or cloud.
+- Change a database without the user having confirmed it.
+- Rewrite the user's SQL silently.
+
+## What it is not
+
+- An editor to replace SQL Server Management Studio. The editor is there to adjust a script, not to explore a database.
+- A migration framework. It runs the scripts it is given; it doesn't generate them. Comparing structures shows the differences, but doesn't write the script that removes them.
+- A server or a shared service. It is one person's tool, on their PC.
+
+## Where it stands
+
+| Area | State |
+| --- | --- |
+| Validate, run, roll back, resume the pending ones | Works on SQL Server 2022 and PostgreSQL 16 |
+| Comparing results and structures, Excel, completion, time limit | Works on both |
+| MySQL | Written, never tested against a real server |
+| Windows authentication, SQL Server before 2016 | Written, not tested |
+| Installer | Works, without a digital signature |
+
+## What may come next
+
+Proposed, not approved. Each one is agreed with the user before starting.
+
+- Back up before running, and check that it succeeded.
+- Variables in the scripts, with a value per database.
+- Import the lists of SQL Multi Script.
+- Lists that fill themselves in with a query.
+- Run first on a pilot group, and then on the rest.
+- Run from the command line, for scheduled tasks.
+- Test MySQL and Windows authentication for real.
+- Sign the installer.
+
+## How to decide
+
+Before adding something, answer:
+
+1. What mistake does it prevent, or what repeated work does it remove?
+2. Can someone in a hurry misunderstand it and damage a database?
+3. Does it fit in the current window without hiding what matters?
+4. Can it be tested without the user's databases?
+
+If the first has no clear answer, it isn't added.

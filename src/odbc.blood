@@ -34,9 +34,14 @@ const MAX_CELL: u64 = 2000
 /// `line` is relative to the batch sent; 0 if the driver doesn't report it.
 pub enum Error { Sql { msg: str, line: u64, denied: bool } }
 
-@derive(Copy) pub struct Conn { priv env: u64, priv dbc: u64 }
+/// `until` is the time limit for what runs next, on the clock of `std.perf.now_ns`; 0 is no limit.
+@derive(Copy) pub struct Conn { priv env: u64, priv dbc: u64, pub until: u64 = 0 }
 
-pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<str>>, pub truncated: bool }
+/// Statement in progress. Another thread cancels it on request or when its time runs out.
+@derive(Copy) pub struct Active { pub stmt: u64, pub until: u64 }
+
+/// `numeric` tells which columns hold numbers; empty if unknown.
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<str>>, pub truncated: bool, pub numeric: Vec<bool> = [] }
 
 /// What a batch returned.
 pub struct Output { pub affected: i64 = 0, pub messages: Vec<str> = [], pub tables: Vec<Table> = [] }
@@ -150,7 +155,9 @@ pub fn Conn.rollback(c: Conn) needs { Api } fails { Error } {
     if !ok(Api.end_tran(2, c.dbc, 1)) { fail failure(2, c.dbc) }
 }
 
-priv fn read_table(st: u64, cols: i16) -> Table needs { Api } fails { Error } {
+priv fn is_number(kind: i16) -> bool { (kind >= 2 && kind <= 8) || kind == -5 || kind == -6 }
+
+priv fn read_table(st: u64, cols: i16, limit: u64) -> Table needs { Api } fails { Error } {
     let t = Table { columns: [], rows: [], truncated: false }
     for i in 1..=cols.to_u64() {
         let name = Vec.filled<u16>(256, 0)
@@ -161,13 +168,14 @@ priv fn read_table(st: u64, cols: i16) -> Table needs { Api } fails { Error } {
         let nullable: i16 = 0
         let _ = Api.col(st, i.to_u16(), mut name, mut len, mut kind, mut size, mut digits, mut nullable)
         t.columns.push(wide_text(name, len.to_u64()))
+        t.numeric.push(is_number(kind))
     }
     let buf = Vec.filled<u16>(MAX_CELL, 0)
     loop {
         let rc = Api.fetch(st)
         if rc == NO_DATA { break }
         if !ok(rc) { fail failure(3, st) }
-        if t.rows.len() >= MAX_ROWS { t.truncated = true; break }
+        if t.rows.len() >= limit { t.truncated = true; break }
         let row: Vec<str> = []
         for i in 1..=cols.to_u64() {
             let got: i64 = 0
@@ -186,13 +194,16 @@ priv fn read_table(st: u64, cols: i16) -> Table needs { Api } fails { Error } {
 
 /// Sends a batch and goes through all its results: an error may come after the first one.
 /// `active` holds the running statement so another thread can cancel it.
-pub fn Conn.run(c: Conn, sql: str, active: std.sync.Mutex<Vec<u64>>) -> Output needs { Api } fails { Error } {
+pub fn Conn.run(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>) -> Output needs { Api } fails { Error } { c.run_up_to(sql, active, MAX_ROWS)? }
+
+/// The same, with another limit of rows per result.
+pub fn Conn.run_up_to(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>, limit: u64) -> Output needs { Api } fails { Error } {
     let st: u64 = 0
     if !ok(Api.alloc(3, c.dbc, mut st)) { fail failure(2, c.dbc) }
-    active.with { mut v => v.push(st) }
+    active.with { mut v => v.push(Active { stmt: st, until: c.until }) }
     defer {
         active.with { mut v =>
-            for i in 0..v.len() { if v[i] == st { v[i] = 0 } }
+            for i in 0..v.len() { if v[i].stmt == st { let _ = try v.remove(i); break } }
         }
         let _ = Api.free(3, st)
     }
@@ -205,7 +216,7 @@ pub fn Conn.run(c: Conn, sql: str, active: std.sync.Mutex<Vec<u64>>) -> Output n
         if rc == 1 { for m in diagnostics(3, st).texts { s.messages.push(m.clone()) } }
         let cols: i16 = 0
         let _ = Api.cols(st, mut cols)
-        if cols > 0 { s.tables.push(read_table(st, cols)?) } else {
+        if cols > 0 { s.tables.push(read_table(st, cols, limit)?) } else {
             let n: i64 = 0
             let _ = Api.row_count(st, mut n)
             if n > 0 { s.affected += n }
@@ -216,7 +227,7 @@ pub fn Conn.run(c: Conn, sql: str, active: std.sync.Mutex<Vec<u64>>) -> Output n
 }
 
 /// First cell of a query; empty if there are no rows.
-pub fn Conn.scalar(c: Conn, sql: str, active: std.sync.Mutex<Vec<u64>>) -> str needs { Api } fails { Error } {
+pub fn Conn.scalar(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>) -> str needs { Api } fails { Error } {
     let s = c.run(sql, active)?
     if s.tables.len() == 0 || s.tables[0].rows.len() == 0 { return "" }
     s.tables[0].rows[0][0].clone()

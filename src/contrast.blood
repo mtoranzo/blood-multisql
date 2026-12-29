@@ -1,0 +1,100 @@
+/// Compares what each script returned on the different databases.
+namespace bmsql.run
+
+/// Row of a table of the run.
+@derive(Copy, Eq) pub struct RowAt { pub table: u64, pub row: u64 }
+
+/// A database that didn't return the same as most: what it lacks and what it has in excess.
+pub struct Odd { pub db: u64, pub no_table: bool = false, pub other_columns: bool = false, pub missing: Vec<RowAt> = [], pub extra: Vec<RowAt> = [] }
+
+/// A result compared across databases. `reference` is a database that returned the most common result.
+pub struct Contrast { pub script: u64, pub order: u64, pub reference: u64, pub equal: u64, pub odd: Vec<Odd>, pub widths: Vec<u64>, pub columns: Vec<str>, pub truncated: bool }
+
+const SEPARATOR: str = "\u{1F}"
+
+/// The rows as text, sorted, with their position: the order in which they arrived doesn't count as a difference.
+priv fn sorted_rows(t: bmsql.odbc.Table) -> Vec<(str, u64)> {
+    let v: Vec<(str, u64)> = []
+    for i in 0..t.rows.len() { v.push((std.text.join(t.rows[i], SEPARATOR), i)) }
+    v.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    v
+}
+
+priv fn same_rows(a: Vec<(str, u64)>, b: Vec<(str, u64)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].0 != b[i].0 { return false } }
+    true
+}
+
+priv fn table_of(c: Run, db: u64, script: u64, order: u64) -> Option<u64> {
+    for i in 0..c.tables.len() { let t = c.tables[i]; if t.db == db && t.script == script && t.order == order { return .Some(i) } }
+    .None
+}
+
+pub fn Run.contrasts(c: Run, filter: Option<u64>) -> Vec<Contrast> {
+    let out: Vec<Contrast> = []
+    if !c.finished { return out }
+    for g in 0..c.scripts.len() {
+        if !(filter is .None) && filter != .Some(g) { continue }
+        let dbs: Vec<u64> = []
+        for b in 0..c.dbs.len() { if c.visible[b] && c.cells[b][g].step == .Some(.Good) { dbs.push(b) } }
+        let orders: u64 = 0
+        for t in c.tables { if t.script == g && c.visible[t.db] { orders = std.num.max(orders, t.order + 1) } }
+        if dbs.len() < 2 { continue }
+        for order in 0..orders { out.push(contrast(c, g, order, dbs)) }
+    }
+    out
+}
+
+priv fn contrast(c: Run, script: u64, order: u64, dbs: Vec<u64>) -> Contrast {
+    let tables: Vec<Option<u64>> = []
+    let rows: Vec<Vec<(str, u64)>> = []
+    for b in dbs {
+        let t = table_of(c, b, script, order)
+        rows.push(if t is .Some(i) { sorted_rows(c.tables[i].data) } else { [] })
+        tables.push(t)
+    }
+    // For each database, the first one that returned the same.
+    let class: Vec<u64> = []
+    let votes: Vec<u64> = []
+    for i in 0..dbs.len() {
+        let k = i
+        for j in 0..i {
+            if class[j] != j { continue }
+            let equal = match (tables[i], tables[j]) {
+                (.Some(x), .Some(y)) => c.tables[x].data.columns == c.tables[y].data.columns && same_rows(rows[i], rows[j])
+                (.None, .None) => true
+                _ => false
+            }
+            if equal { k = j; break }
+        }
+        class.push(k)
+        votes.push(0)
+        votes[k] += 1
+    }
+    let best: u64 = 0
+    for i in 0..dbs.len() { if votes[i] > votes[best] || (votes[i] == votes[best] && tables[best] is .None && !(tables[i] is .None)) { best = i } }
+    let r = Contrast { script, order, reference: dbs[best], equal: votes[best], odd: [], widths: [], columns: [], truncated: false }
+    for t in tables { if t is .Some(i) { if c.tables[i].data.truncated { r.truncated = true } } }
+    if tables[best] is .Some(i) { r.columns = c.tables[i].data.columns.clone() }
+    for x in r.columns { r.widths.push(if x.len() == 0 { 12 } else { letters(x) }) }
+    for i in 0..dbs.len() {
+        if class[i] == best { continue }
+        let o = Odd { db: dbs[i] }
+        match (tables[i], tables[best]) {
+            (.Some(x), .Some(y)) => {
+                if c.tables[x].data.columns != c.tables[y].data.columns { o.other_columns = true } else {
+                    let (a, b): (u64, u64) = (0, 0)
+                    while a < rows[i].len() || b < rows[best].len() {
+                        let order_of = if a >= rows[i].len() { std.Ordering.Greater } else if b >= rows[best].len() { std.Ordering.Less } else { std.text.cmp(rows[i][a].0, rows[best][b].0) }
+                        if order_of == .Equal { a += 1; b += 1 } else if order_of == .Less { o.extra.push(RowAt { table: x, row: rows[i][a].1 }); a += 1 } else { o.missing.push(RowAt { table: y, row: rows[best][b].1 }); b += 1 }
+                    }
+                    for v in [o.missing.clone(), o.extra.clone()] { for q in v { let f = c.tables[q.table].data.rows[q.row]; for k in 0..f.len() { r.widths[k] = std.num.max(r.widths[k], letters(f[k])) } } }
+                }
+            }
+            _ => o.no_table = tables[i] is .None
+        }
+        r.odd.push(move o)
+    }
+    r
+}

@@ -7,7 +7,8 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
     let desk = bmsql.worker.Desk.new(lang)
     let output: u8 = 0
     scope {
-        let t = fork { bmsql.worker.serve(desk) }
+        let t = fork { bmsql.worker.serve(desk, false) }
+        let t2 = fork { bmsql.worker.serve(desk, true) }
         let r = ui.app.Runner.open<ui.app.Main, bmsql.window.Msg>()
         let alive = true
         while alive {
@@ -28,9 +29,9 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
         }
         if r.open_error_count() > 0 { output = 2 }
         r.close()
-        desk.channel.stop()
-        desk.quit_flag.store(true, .SeqCst)
+        desk.quit()
         std.tasks.Task.join_ok(move t)
+        std.tasks.Task.join_ok(move t2)
         bmsql.window.close_down(mut s, desk)
     }
     bmsql.worker.Desk.close(move desk)

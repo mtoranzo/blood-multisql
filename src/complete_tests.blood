@@ -1,0 +1,54 @@
+namespace bmsql.sql
+
+priv fn structure() -> Vec<bmsql.schema.Item> {
+    let v: Vec<bmsql.schema.Item> = []
+    for t in ["customers", "Order lines"] { v.push(bmsql.schema.Item { kind: .Table, schema: "dbo", parent: "", name: t.clone(), detail: "" }) }
+    v.push(bmsql.schema.Item { kind: .Table, schema: "sales", parent: "", name: "invoices", detail: "" })
+    for c in [("customers", "id"), ("customers", "full_name"), ("Order lines", "id"), ("Order lines", "customer_id")] { v.push(bmsql.schema.Item { kind: .Column, schema: "dbo", parent: c.0.clone(), name: c.1.clone(), detail: "int null" }) }
+    v.push(bmsql.schema.Item { kind: .Column, schema: "sales", parent: "invoices", name: "total", detail: "money null" })
+    v.push(bmsql.schema.Item { kind: .Procedure, schema: "dbo", parent: "", name: "customer_report", detail: "" })
+    v
+}
+
+/// What is offered where the `|` is, separated by commas.
+priv fn offers(t: str, asked: bool) -> str {
+    let at = t.find("|") ?? 0
+    let c = complete(t.replace("|", ""), at, .SqlServer, structure(), asked, .En)
+    let v: Vec<str> = []
+    for x in c.list { v.push(x.insert.clone()) }
+    std.text.join(v, ",")
+}
+
+test "tables after FROM and columns of the tables in the script" {
+    assert offers("SELECT * FROM cu|", false) == "customers"
+    assert offers("SELECT * FROM inv|", false) == "sales.invoices"
+    assert offers("SELECT * FROM or|", false) == "[Order lines]"
+    assert offers("SELECT fu| FROM customers", false) == "full_name,full,function"
+    assert offers("SELECT name| FROM customers", false) == "full_name"
+}
+
+test "after a dot, only what belongs there" {
+    assert offers("SELECT c.| FROM customers c JOIN [Order lines] AS o ON 1 = 1", false) == "id,full_name"
+    assert offers("SELECT * FROM customers c JOIN [Order lines] AS o ON o.cu|", false) == "customer_id"
+    assert offers("SELECT * FROM sales.|", false) == "invoices"
+    assert offers("SELECT i.| FROM customers c, sales.invoices i", false) == "total"
+    assert offers("SELECT x.| FROM customers c", false) == ""
+    assert offers("SELECT a.| FROM customers a;\nSELECT a.id FROM sales.invoices a", false) == "id,full_name"
+}
+
+test "stays quiet in comments, texts, numbers and finished words" {
+    for t in ["-- cu|", "SELECT 'cu|", "SELECT 'cu|' FROM customers", "/* cu|", "/* cu| */", "SELECT 12|", "SELECT @cu|", "SELECT c| FROM customers", "SELECT * FROM customers|", "SELECT|", "SELECT [cu|"] { assert offers(t, false) == "" }
+    assert offers("SELECT 'a' + cu| FROM customers", false).starts_with("customers")
+    assert offers("-- a\ncu|", false).starts_with("customers")
+}
+
+test "procedures, keywords and Ctrl+Space" {
+    assert offers("EXEC cu|", false) == "customer_report"
+    assert offers("sel|", false) == "select" && offers("SEL|", false) == "SELECT"
+    assert offers("SELECT * FROM |", false) == "" && offers("SELECT * FROM |", true) == "customers,[Order lines],sales.invoices"
+}
+
+test "names are quoted only when needed" {
+    assert quote("order", .SqlServer) == "[order]" && quote("a]b", .SqlServer) == "[a]]b]" && quote("Name", .SqlServer) == "Name"
+    assert quote("Name", .Postgres) == "\"Name\"" && quote("name", .Postgres) == "name" && quote("a b", .MySql) == "`a b`"
+}

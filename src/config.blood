@@ -47,6 +47,8 @@ pub fn File.engine(a: File) -> Option<bmsql.sql.Engine> { match a.only { 1 => .S
     pub files: Vec<File> = []
     pub all: bool = true
     pub parallel: u64 = 6
+    /// Seconds each script may take on each database; 0 is no limit.
+    pub limit_s: u64 = 0
     /// Path of the open project and whether it has unsaved changes.
     pub project: str = ""
     pub dirty: bool = false
@@ -62,6 +64,14 @@ pub const PARALLELS: [u64; 4] = [1, 6, 12, 25]
 pub fn valid_parallel(n: u64) -> u64 {
     for p in PARALLELS { if n <= p { return p } }
     25
+}
+
+/// Time limits per script, in seconds.
+pub const LIMITS: [u64; 6] = [0, 30, 60, 300, 900, 3600]
+
+pub fn valid_limit(n: u64) -> u64 {
+    for p in LIMITS { if n <= p { return p } }
+    3600
 }
 
 pub enum Error { Failed { reason: str } }
@@ -116,6 +126,7 @@ pub fn load(dir: str, lang: bmsql.lang.Lang) -> Config needs { std.sys.Fs } fail
     if c.lists.len() == 0 { c.lists = blank(lang).lists }
     if c.list >= c.lists.len() { c.list = 0 }
     c.parallel = valid_parallel(c.parallel)
+    c.limit_s = valid_limit(c.limit_s)
     c
 }
 

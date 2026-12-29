@@ -8,6 +8,10 @@ const MAX_ROWS: u64 = 50000
 const MAX_ROWS_TOTAL: u64 = 200000
 /// Up to this size, the text is analyzed and colored on every keystroke.
 const SMALL: u64 = 150000
+/// From this long, in ms, Windows notifies the end of a run.
+const LONG_RUN: u64 = 10000
+pub const SUGGEST_H: f32 = 25.0
+pub const SUGGEST_ROWS: u64 = 8
 pub const LINE_H: f32 = 20.0
 
 /// When scripts, databases or options change, the validation no longer counts.
@@ -18,6 +22,16 @@ priv fn State.change(mut s: State) {
         if ms != s.scripts[i].engines { s.analyze(i) }
     }
     s.count_done()
+}
+
+/// Leaves selected only the databases that the last run left without changes.
+priv fn State.only_pending(mut s: State) needs { std.sys.Fs } {
+    let p = s.pending_dbs()
+    let li = s.cfg.list
+    for i in 0..s.cfg.lists[li].dbs.len() { s.cfg.lists[li].dbs[i].include = false }
+    for i in p { s.cfg.lists[li].dbs[i].include = true }
+    s.change()
+    s.touched()
 }
 
 /// Counts on how many selected databases each script was already run.
@@ -107,20 +121,53 @@ const NONE: u64 = bmsql.runner.NONE
 priv fn State.build_data(mut s: State) {
     s.groups = []
     s.data = []
+    s.contrasts = []
+    s.mismatches = []
+    s.odd_dbs = []
     if s.viewed >= s.runs.len() { return }
     s.groups = s.runs[s.viewed].groups(s.filter)
+    let extra = s.build_contrasts()
     let out: Vec<Datum> = []
     for g in 0..s.groups.len() {
         out.push(Datum { kind: .Title, group: g, table: 0, row: 0 })
         out.push(Datum { kind: .Header, group: g, table: 0, row: 0 })
         if s.as_text { out.push(Datum { kind: .Rule, group: g, table: 0, row: 0 }) }
-        for t in s.groups[g].tables { for f in 0..s.runs[s.viewed].tables[t].data.rows.len() { out.push(Datum { kind: .Row, group: g, table: t, row: f }) } }
+        for t in s.groups[g].tables { for f in 0..s.runs[s.viewed].tables[t].data.rows.len() { out.push(Datum { kind: .Row, group: g, table: t, row: f, odd: t < extra.len() && f < extra[t].len() && extra[t][f] }) } }
     }
     s.data = move out
 }
 
+/// Rows of each kind shown per database.
+const MAX_MISMATCHES: u64 = 200
+
+/// Fills in Differences. Returns, by table and row, which rows only that database has.
+priv fn State.build_contrasts(mut s: State) -> Vec<Vec<bool>> {
+    let extra: Vec<Vec<bool>> = []
+    let c = s.runs[s.viewed].clone()
+    let all = c.contrasts(s.filter)
+    if all.len() == 0 { return extra }
+    for t in c.tables { extra.push(Vec.filled<bool>(t.data.rows.len(), false)) }
+    s.odd_dbs = Vec.filled<bool>(c.dbs.len(), false)
+    for i in 0..all.len() {
+        s.mismatches.push(Mismatch { kind: .Title, contrast: i })
+        for k in 0..all[i].odd.len() {
+            let o = all[i].odd[k].clone()
+            s.odd_dbs[o.db] = true
+            s.mismatches.push(Mismatch { kind: .Db, contrast: i, odd: k })
+            if o.missing.len() + o.extra.len() > 0 { s.mismatches.push(Mismatch { kind: .Header, contrast: i, odd: k }) }
+            for q in 0..std.num.min(o.missing.len(), MAX_MISMATCHES) { s.mismatches.push(Mismatch { kind: .Missing, contrast: i, odd: k, at: o.missing[q] }) }
+            for q in 0..std.num.min(o.extra.len(), MAX_MISMATCHES) { s.mismatches.push(Mismatch { kind: .Extra, contrast: i, odd: k, at: o.extra[q] }) }
+            let hidden = std.num.max(o.missing.len(), MAX_MISMATCHES) - MAX_MISMATCHES + std.num.max(o.extra.len(), MAX_MISMATCHES) - MAX_MISMATCHES
+            if hidden > 0 { s.mismatches.push(Mismatch { kind: .More, contrast: i, odd: k, more: hidden }) }
+            for q in o.extra { extra[q.table][q.row] = true }
+        }
+    }
+    s.contrasts = move all
+    extra
+}
+
 priv fn State.back_to_top(mut s: State) {
-    for q in [R_MESSAGES, R_DATA, R_STATUS, R_COMPARISON] { s.scroll[q] = 0.0; s.side[q] = 0.0 }
+    for q in [R_MESSAGES, R_DATA, R_STATUS, R_COMPARISON, R_CONTRAST] { s.scroll[q] = 0.0; s.side[q] = 0.0 }
 }
 
 priv fn State.look_at(mut s: State, i: u64) {
@@ -130,7 +177,7 @@ priv fn State.look_at(mut s: State, i: u64) {
     s.locate()
     s.rebuild()
     if i < s.runs.len() { s.notice = s.runs[i].text.clone() }
-    if s.tab == 3 && !s.has_comparison() { s.tab = 0 }
+    if (s.tab == 3 && !s.has_comparison()) || (s.tab == 4 && s.contrasts.len() == 0) { s.tab = 0 }
 }
 
 /// The visible run can be compared with the validation.
@@ -259,6 +306,80 @@ priv fn State.key_press(mut s: State, k: ui.KeyIn, shift: bool, ctrl: bool, m: F
     }
     if change { s.edited(mut cmds) }
     s.show_cursor(m)
+}
+
+// ---- Suggestions
+
+priv fn State.forget_suggestions(mut s: State) {
+    s.suggested = []
+    s.suggest_later = false
+}
+
+/// Looks for what can go where the cursor is. The first time, it asks for the structure of the chosen database.
+priv fn State.suggest(mut s: State, m: bmsql.worker.Desk, asked: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.forget_suggestions()
+    if s.running || s.sel >= s.scripts.len() || s.scripts[s.sel].sql.len() >= SMALL || s.scripts[s.sel].editor.has_selection() { return }
+    let items: Vec<bmsql.schema.Item> = []
+    let engine = s.cfg.files[s.sel].engine() ?? bmsql.sql.Engine.SqlServer
+    let l = s.cfg.lists[s.cfg.list].clone()
+    if s.db < l.dbs.len() { if s.cfg.server(l.dbs[s.db].server) is .Some(srv) {
+        engine = srv.engine
+        let key = s.db_key(s.db)
+        let k = s.known.len()
+        for i in 0..s.known.len() { if s.known[i].key == key { k = i } }
+        if k < s.known.len() { if asked && s.known[k].error.len() > 0 { let _ = try s.known.remove(k); k = s.known.len() } }
+        if k == s.known.len() {
+            let (conn_str, bad) = s.connection(srv, l.dbs[s.db].name)
+            s.known.push(Known { key: key.clone(), error: bad.clone(), loading: bad.len() == 0 })
+            if bad.len() == 0 { m.ask(.ReadSchemas { batch: 0, dbs: [bmsql.worker.SchemaQuery { key, engine, conn_str }] }) }
+        }
+        if s.known[k].loading {
+            s.suggest_later = true
+            s.suggest_asked = asked
+            if asked { s.notice = s.lang.tr("Reading the tables of ${s.full_db_name(s.db)}…", "Leyendo las tablas de ${s.full_db_name(s.db)}…") }
+        } else if asked { s.notice = if s.known[k].error.len() > 0 { s.known[k].error.clone() } else { s.lang.tr("Suggestions from ${s.full_db_name(s.db)}", "Sugerencias de ${s.full_db_name(s.db)}") } }
+        items = s.known[k].items.clone()
+    } }
+    let e = s.scripts[s.sel].editor
+    let at = e.cursor.col
+    for i in 0..e.cursor.row { at += e.lines[i].len() + 1 }
+    let c = bmsql.sql.complete(std.text.join(e.lines, "\n"), at, engine, items, asked, s.lang)
+    s.suggested_typed = c.typed
+    s.suggested_sel = 0
+    s.scroll[R_SUGGEST] = 0.0
+    s.suggested = c.list
+}
+
+priv fn State.accept_suggestion(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) {
+    if i >= s.suggested.len() || s.sel >= s.scripts.len() { return }
+    let t = s.suggested[i].insert.clone()
+    let n = s.suggested_typed
+    s.forget_suggestions()
+    let c = s.scripts[s.sel].editor.cursor
+    s.scripts[s.sel].editor.go_to(bmsql.editor.Pos { row: c.row, col: c.col - std.num.min(n, c.col) }, false)
+    s.scripts[s.sel].editor.go_to(c, true)
+    s.scripts[s.sel].editor.write_text(t)
+    s.edited(mut cmds)
+    let f = s.frame
+    s.show_cursor(f)
+}
+
+/// Keys that act on the open list of suggestions. False if the key belongs to the editor.
+priv fn State.suggestion_key(mut s: State, k: ui.KeyIn, shift: bool, ctrl: bool, mut cmds: ui.Cmds<Msg>) -> bool {
+    if s.suggested.len() == 0 { return false }
+    let n = s.suggested.len()
+    match k {
+        .Down => s.suggested_sel = if s.suggested_sel + 1 < n { s.suggested_sel + 1 } else { 0 }
+        .Up => s.suggested_sel = if s.suggested_sel > 0 { s.suggested_sel - 1 } else { n - 1 }
+        .Enter | .Tab => { if shift || ctrl { return false }; let i = s.suggested_sel; s.accept_suggestion(i, mut cmds); return true }
+        .Escape => { s.forget_suggestions(); return true }
+        _ => return false
+    }
+    let y = s.suggested_sel.to_f32() * SUGGEST_H
+    let visible = SUGGEST_ROWS.to_f32() * SUGGEST_H
+    if s.scroll[R_SUGGEST] > y { s.scroll[R_SUGGEST] = y }
+    if s.scroll[R_SUGGEST] + visible < y + SUGGEST_H { s.scroll[R_SUGGEST] = y + SUGGEST_H - visible }
+    true
 }
 
 priv fn State.select(mut s: State, i: u64) {
@@ -447,7 +568,7 @@ priv fn State.launch(mut s: State, m: bmsql.worker.Desk, mode: bmsql.runner.Mode
     let real = mode == .All || mode == .PerDb
     let title = if real { s.lang.tr("Can't run", "No se puede ejecutar") } else if mode == .Check { s.lang.tr("Can't check", "No se puede comprobar") } else { s.lang.tr("Can't validate", "No se puede validar") }
     if real && s.validated != .Some(s.rev) { s.notify(title, [s.lang.tr("A script changed after the validation. Validate again.", "Un script cambió después de validar. Validá otra vez.")]); return }
-    let p = bmsql.runner.Request { mode, targets: [], scripts: [], parallel: s.cfg.parallel }
+    let p = bmsql.runner.Request { mode, targets: [], scripts: [], parallel: s.cfg.parallel, limit_s: s.cfg.limit_s }
     let (date, id) = bmsql.history.now()
     let l = s.cfg.lists[s.cfg.list].clone()
     let c = bmsql.run.Run {
@@ -513,6 +634,7 @@ priv fn State.launch(mut s: State, m: bmsql.worker.Desk, mode: bmsql.runner.Mode
         if !s.archive(c) { return }
     }
     if real || probe.len() == 0 && mode == .Validate { s.validated = .None }
+    s.retrying = false
     let fresh: Vec<bmsql.run.Run> = [move c]
     let rows: u64 = 0
     for x in s.runs {
@@ -549,7 +671,7 @@ priv fn State.archive(mut s: State, c: bmsql.run.Run) -> bool needs { std.sys.Fs
 priv fn time_of_day() -> str needs { std.sys.Clock } { let (f, _) = bmsql.history.now(); f[11..19].clone() }
 
 /// Brings into the window what the threads reported.
-priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock } {
+priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
     let events = m.channel.drain()
     if events.len() > 0 && s.runs.len() > 0 {
         let h = time_of_day()
@@ -583,6 +705,7 @@ priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, st
                     s.scroll[R_DIFFER] = 0.0
                     s.menu = .NoneOpen
                     s.dialog = .Differ
+                    bmsql.system.notify(s.lang.tr("Your decision is needed", "Hace falta tu decisión"), s.lang.tr("Row counts differ from the validation. The tables stay locked until you answer.", "Las filas no coinciden con la validación. Las tablas quedan bloqueadas hasta que respondas."))
                 }
                 .Finished { errors, offline, ms, canceled, refused } => s.finalize(h, errors, offline, ms, canceled, refused)
             }
@@ -593,6 +716,9 @@ priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, st
             if tables && (s.runs[0].rows < 5000 || !s.running) || (!s.running && s.data.len() == 0) { s.build_data() }
         }
     }
+    let readings = m.readings.with { mut v => std.mem.take(mut v) }
+    for r in readings { s.take_reading(r) }
+    if readings.len() > 0 && s.suggest_later { let asked = s.suggest_asked; s.suggest(m, asked) }
     let arrived = m.listings.with { mut v => std.mem.take(mut v) }
     for l in arrived {
         if l.server >= TEST {
@@ -621,7 +747,7 @@ priv fn State.say(mut s: State, h: str, db: u64, script: u64, line: u64, kind: b
     s.runs[0].messages.push(bmsql.run.Message { time_of_day: h.clone(), db, script, line, kind, text: move t })
 }
 
-priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64, canceled: bool, refused: bool) needs { std.sys.Fs } {
+priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64, canceled: bool, refused: bool) needs { std.sys.Fs, bmsql.system.Api } {
     s.running = false
     if s.dialog == .Differ || s.dialog == .Closing { s.dialog = .NoneOpen }
     let kind = s.runs[0].kind
@@ -649,7 +775,7 @@ priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64,
             if unsure > 0 { parts.push(count_of(unsure, s.lang.tr("database to check manually", "base para revisar a mano"), s.lang.tr("databases to check manually", "bases para revisar a mano"))) }
             if errors > unsure && (committed > 0 || !s.runs[0].all) { parts.push(count_of(errors - unsure, s.lang.tr("rolled back on error", "revertida por error"), s.lang.tr("rolled back on error", "revertidas por error"))) }
             if already > 0 { parts.push(s.lang.tr("$already unchanged", "$already sin cambios")) }
-            if canceled { parts.push("detenido") }
+            if canceled { parts.push(s.lang.tr("stopped", "detenido")) }
             t = if committed == 0 && unsure == 0 && (errors > 0 || canceled || refused) && s.runs[0].all { s.lang.tr("Everything rolled back", "Todo revertido") } else if parts.len() == 0 { s.lang.tr("No changes", "Sin cambios") } else { std.text.join(parts, ", ") }
         }
     } }
@@ -669,8 +795,13 @@ priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64,
         }
         if !severe { s.validated = .Some(s.rev); s.validated_time = h.clone(); s.validated_ms = ms }
     }
+    if s.retrying && kind == .Validation && !severe && s.dialog == .NoneOpen { s.accepted = false; s.menu = .NoneOpen; s.dialog = .Confirm }
+    s.retrying = false
+    if ms >= LONG_RUN { bmsql.system.notify(s.lang.tr("${kind.name(s.lang)} finished", "Terminó la ${std.text.lower(kind.name(s.lang))}"), t) }
     if kind == .Execution {
         s.note_down()
+        // The scripts may have changed the structure.
+        s.known = []
         let (r, g) = bmsql.history.outcome(s.runs[0].phases, canceled, s.lang)
         s.archived.outcome = if offline > 0 { t.clone() } else { r }
         s.archived.severe = g || severe
@@ -679,12 +810,12 @@ priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64,
     }
     if s.viewed != 0 { return }
     s.notice = t
+    s.build_data()
     if !severe {
         s.back_to_top()
         s.tab = if kind == .Execution && bmsql.run.different(s.runs[0].comparison()) > 0 { 3 } else if s.runs[0].rows > 0 { 1 } else { 0 }
         if s.tab == 0 { s.scroll[R_MESSAGES] = BOTTOM }
     }
-    s.build_data()
 }
 
 /// Remembers which scripts were committed on each database, so they aren't repeated.
@@ -706,7 +837,7 @@ priv fn State.note_down(mut s: State) needs { std.sys.Fs } {
 }
 
 /// When closing during a run, saves to the history how it ended.
-pub fn close_down(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock } {
+pub fn close_down(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
     s.receive(m)
     s.settle()
     s.save()
@@ -770,6 +901,100 @@ priv fn State.set_sheet(mut s: State, t: str) {
     s.side[R_SHEET] = 0.0
 }
 
+// ---- Compare structures
+
+/// Reads the structure of the selected databases, to compare them.
+priv fn State.compare(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.structures = []
+    s.reference = 0
+    s.batch += 1
+    let l = s.cfg.lists[s.cfg.list].clone()
+    let requests: Vec<bmsql.worker.SchemaQuery> = []
+    for i in 0..l.dbs.len() {
+        if !l.dbs[i].include { continue }
+        let .Some(srv) = s.cfg.server(l.dbs[i].server) else { continue }
+        let key = s.db_key(i)
+        let (conn_str, bad) = s.connection(srv, l.dbs[i].name)
+        if i == s.db { s.reference = s.structures.len() }
+        s.structures.push(Structure { key: key.clone(), name: s.full_db_name(i), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
+        if bad.len() == 0 { requests.push(bmsql.worker.SchemaQuery { key, engine: srv.engine, conn_str }) }
+    }
+    s.dialog = .Compare
+    s.list_changes()
+    if requests.len() > 0 { m.ask(.ReadSchemas { batch: s.batch, dbs: move requests }) }
+}
+
+priv fn State.take_reading(mut s: State, r: bmsql.worker.Reading) {
+    if r.batch == 0 {
+        for i in 0..s.known.len() {
+            if s.known[i].key != r.key { continue }
+            s.known[i].items = r.items.clone()
+            s.known[i].error = r.error.clone()
+            s.known[i].loading = false
+        }
+        return
+    }
+    if r.batch != s.batch { return }
+    for i in 0..s.structures.len() {
+        if s.structures[i].key != r.key { continue }
+        s.structures[i].items = r.items.clone()
+        s.structures[i].error = r.error.clone()
+        s.structures[i].done = true
+    }
+    if s.unread() == 0 && s.dialog == .Compare { s.list_changes() }
+}
+
+/// Writes in the sheet what each database has differently from the reference.
+priv fn State.list_changes(mut s: State) {
+    let out: Vec<Line> = []
+    if s.unread() == 0 && s.reference < s.structures.len() {
+        let a = s.structures[s.reference].clone()
+        if a.error.len() > 0 { out.push(Line { kind: .Title, text: a.name.clone() }); for l in short_error(a.error) { out.push(Line { kind: .Error, text: l.clone() }) } }
+        else {
+            for i in 0..s.structures.len() {
+                if i == s.reference { continue }
+                let b = s.structures[i].clone()
+                if b.error.len() > 0 {
+                    out.push(Line { kind: .Title, text: s.lang.tr("${b.name}: couldn't be read", "${b.name}: no se pudo leer") })
+                    for l in short_error(b.error) { out.push(Line { kind: .Error, text: l.clone() }) }
+                    continue
+                }
+                if b.engine != a.engine { out.push(Line { kind: .Title, text: s.lang.tr("${b.name}: not compared, it's ${b.engine.name()}", "${b.name}: no se compara, es ${b.engine.name()}") }); continue }
+                let changes = bmsql.schema.compare(a.items, b.items, a.engine)
+                let (missing, different, extra): (u64, u64, u64) = (0, 0, 0)
+                for x in changes { match x.what { .Missing => missing += 1, .Different => different += 1, .Extra => extra += 1 } }
+                let p: Vec<str> = []
+                if missing > 0 { p.push(s.lang.tr("$missing missing", "${if missing == 1 { "falta" } else { "faltan" }} $missing")) }
+                if different > 0 { p.push(s.lang.tr("$different different", count_of(different, "distinto", "distintos"))) }
+                if extra > 0 { p.push(s.lang.tr("$extra extra", "$extra de más")) }
+                out.push(Line { kind: .Title, text: "${b.name}: ${if p.len() == 0 { s.lang.tr("same structure", "misma estructura") } else { std.text.join(p, ", ") }}" })
+                for x in changes {
+                    let name = "${x.item.kind.name(s.lang)} ${x.item.full_name()}"
+                    let column = x.item.kind == .Column
+                    out.push(match x.what {
+                        .Missing => Line { kind: .Error, text: s.lang.tr("Missing: $name${if column { ", ${x.before}" } else { "" }}", "Falta: $name${if column { ", ${x.before}" } else { "" }}") }
+                        .Different => Line { kind: .Note, text: if column { s.lang.tr("Different: $name is ${x.now}, and ${x.before} in the reference", "Distinto: $name es ${x.now}, y ${x.before} en la referencia") } else { s.lang.tr("Different: $name has another definition", "Distinto: $name tiene otra definición") } }
+                        .Extra => Line { kind: .Plain, text: s.lang.tr("Extra: $name${if column { ", ${x.now}" } else { "" }}", "De más: $name${if column { ", ${x.now}" } else { "" }}") }
+                    })
+                }
+            }
+        }
+    }
+    let t: Vec<str> = []
+    for l in out { t.push(if l.kind == .Title { l.text.clone() } else { "  ${l.text}" }) }
+    s.sheet_text = std.text.join(t, "\n")
+    s.sheet = move out
+    s.copied = false
+    s.scroll[R_SHEET] = 0.0
+    s.side[R_SHEET] = 0.0
+}
+
+priv fn short_error(t: str) -> Vec<str> {
+    let v: Vec<str> = []
+    for l in t.lines() { for p in wrap_text(l, 110) { v.push(l[p.0..p.1].clone()) } }
+    v
+}
+
 // ---- Lists and servers
 
 priv fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
@@ -789,7 +1014,7 @@ priv fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) ne
     if requests.len() > 0 { m.ask(.ListDbs { servers: move requests }) }
 }
 
-pub fn State.listing(s: State) -> bool { if s.testing { return true }; for c in s.catalog { if c.loading { return true } }; false }
+pub fn State.listing(s: State) -> bool { if s.testing || s.unread() > 0 { return true }; for k in s.known { if k.loading { return true } }; for c in s.catalog { if c.loading { return true } }; false }
 
 /// The list being edited changed.
 priv fn State.list_touched(mut s: State) needs { std.sys.Fs } {
@@ -913,8 +1138,8 @@ pub fn open(dir: str, history_dir: str, lang: bmsql.lang.Lang) -> State needs { 
 priv fn frozen(m: Msg) -> bool {
     match m {
         .ProjectNew | .ProjectOpen | .ProjectRecent(_) | .ProjectChoose | .ProjectSave(_) | .ProjectContinue(_) | .Validate | .OpenPreview | .Execute | .Confirmed
-            | .Mode(_) | .Parallel(_) | .New | .Add | .MoveScript(_) | .Include(_) | .Remove(_) | .RemoveYes | .Target(_) | .TestSelection | .SaveScript | .OverwriteYes | .UseFile
-            | .Repeat | .Type { .. } | .Check | .ListSelect(_) | .DbsAll | .DbInclude(_) | .DropOffline | .OnlyPending | .Lists | .RunDelete | .RunView(_) => true
+            | .Mode(_) | .Parallel(_) | .Limit(_) | .Retry | .Compare | .New | .Add | .MoveScript(_) | .Include(_) | .Remove(_) | .RemoveYes | .Target(_) | .TestSelection | .SaveScript | .OverwriteYes | .UseFile
+            | .Repeat | .Type { .. } | .Suggested(_) | .Check | .ListSelect(_) | .DbsAll | .DbInclude(_) | .DropOffline | .OnlyPending | .Lists | .RunDelete | .RunView(_) => true
         _ => false
     }
 }
@@ -922,8 +1147,16 @@ priv fn frozen(m: Msg) -> bool {
 pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api, bmsql.system.Api } {
     if s.running && frozen(msg) { return }
-    if s.unsettled { match msg { .KeyPress { .. } | .Type { .. } | .Click { .. } | .Drag { .. } | .Release | .Scroll { .. } | .ScrollTo { .. } | .SideTo { .. } | .Grab(_) | .EditorFocus(_) | .Tick => {}, _ => s.settle() } }
+    if s.unsettled { match msg { .KeyPress { .. } | .Type { .. } | .Suggested(_) | .Click { .. } | .Drag { .. } | .Release | .Scroll { .. } | .ScrollTo { .. } | .SideTo { .. } | .Grab(_) | .EditorFocus(_) | .Tick => {}, _ => s.settle() } }
     match msg { .Tick | .Window { .. } | .Idle(_) | .Scroll { .. } | .ScrollTo { .. } | .Field { .. } | .EditorFocus(_) | .Grab(_) => {}, _ => s.menu = .NoneOpen }
+    match msg {
+        .KeyPress { frame, .. } => s.frame = frame
+        .Type { frame, .. } => s.frame = frame
+        .Tick | .Idle(_) | .EditorFocus(_) | .Suggested(_) | .Release | .Grab(_) => {}
+        .Scroll { what, .. } => { if what != R_SUGGEST { s.forget_suggestions() } }
+        .ScrollTo { what, .. } => { if what != R_SUGGEST { s.forget_suggestions() } }
+        _ => s.forget_suggestions()
+    }
     let li = s.cfg.list
     match move msg {
         .Tick => s.receive(m)
@@ -1013,6 +1246,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .Answer(yes) => { m.channel.answer(yes); s.dialog = .NoneOpen }
         .Mode(all) => { s.cfg.all = all; s.touched() }
         .Parallel(n) => { s.cfg.parallel = n; s.touched() }
+        .Limit(n) => { s.cfg.limit_s = n; s.touched() }
         .History => { s.history = bmsql.history.list(s.history_dir); s.scroll[R_HISTORY] = 0.0; s.dialog = .History }
         .HistoryView(i) => { if i < s.history.len() { s.view_history(i) } }
         .HistoryFolder => { if !bmsql.system.reveal("${s.history_dir}\\${s.history[s.viewed_history].id}.details.json") { s.form_error = s.lang.tr("Couldn't open the folder.", "No se pudo abrir la carpeta.") } }
@@ -1067,8 +1301,16 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         }
         .Repeat => { if s.sel < s.cfg.files.len() { s.cfg.files[s.sel].repeat_run = !s.cfg.files[s.sel].repeat_run; s.change(); s.touched() } }
 
-        .KeyPress { key, shift, ctrl, frame } => s.key_press(key, shift, ctrl, frame, mut cmds)
-        .Type { text, frame } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.write_text(text); s.edited(mut cmds); s.show_cursor(frame) } }
+        .KeyPress { key, shift, ctrl, frame } => {
+            if s.suggestion_key(key, shift, ctrl, mut cmds) { return }
+            if key == .Space && ctrl { s.suggest(m, true); return }
+            let was_open = s.suggested.len() > 0
+            s.forget_suggestions()
+            s.key_press(key, shift, ctrl, frame, mut cmds)
+            if was_open && key == .Backspace { s.suggest(m, false) }
+        }
+        .Type { text, frame } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.write_text(text); s.edited(mut cmds); s.show_cursor(frame); s.suggest(m, false) } }
+        .Suggested(i) => s.accept_suggestion(i, mut cmds)
         .Click { row, cell, clicks, extend } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.click(row, cell, clicks, extend); s.pressed = clicks == 1 } }
         .Release => s.pressed = false
         .Drag { row, cell, frame } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.click(row, cell, 1u32, true); s.show_cursor(frame) } }
@@ -1094,13 +1336,16 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .DbSelect(i) => s.db = i
         .Sort(k) => { if s.order != k { s.order = k; s.descending = false } else if !s.descending { s.descending = true } else { s.order = 0; s.descending = false } }
         .DropOffline => { for i in s.offline() { s.cfg.lists[li].dbs[i].include = false }; s.change(); s.touched() }
-        .OnlyPending => {
-            let p = s.pending_dbs()
-            for i in 0..s.cfg.lists[li].dbs.len() { s.cfg.lists[li].dbs[i].include = false }
-            for i in p { s.cfg.lists[li].dbs[i].include = true }
-            s.change()
-            s.touched()
+        .OnlyPending => s.only_pending()
+        .Retry => {
+            if s.can_retry() {
+                s.only_pending()
+                if s.can_validate() { s.launch(m, .Validate, ""); s.retrying = s.running }
+            }
         }
+
+        .Compare => { if s.selected_dbs() > 1 { s.compare(m) } }
+        .CompareWith(i) => { s.reference = i; s.list_changes() }
 
         .RunView(i) => { if i < s.runs.len() { s.look_at(i) } }
         .RunFilter(g) => { s.filter = if s.filter == .Some(g) { .None } else { .Some(g) }; s.back_to_top(); s.rebuild() }
@@ -1126,11 +1371,16 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .WithDb => s.with_db = !s.with_db
         .Export => {
             if s.viewed >= s.runs.len() { return }
-            let path = bmsql.system.select(.Export, s.lang.tr("Results.csv", "Resultados.csv")) catch { bmsql.system.Error.Failed => { s.notify(s.lang.tr("Export results", "Exportar resultados"), [s.lang.tr("Windows couldn't open the file dialog.", "Windows no pudo abrir el cuadro de archivos.")]); return } }
+            let (path, kind) = bmsql.system.select_type(.Export, s.lang.tr("Results.xlsx", "Resultados.xlsx")) catch { bmsql.system.Error.Failed => { s.notify(s.lang.tr("Export results", "Exportar resultados"), [s.lang.tr("Windows couldn't open the file dialog.", "Windows no pudo abrir el cuadro de archivos.")]); return } }
             if path.len() == 0 { return }
+            let title = s.lang.tr("Export results", "Exportar resultados")
+            if std.text.lower(path).ends_with(".xlsx") {
+                s.write_bytes(path, bmsql.excel.workbook(s.runs[s.viewed], s.filter, s.with_db, kind == 2), title)
+                return
+            }
             let csv = !std.text.lower(path).ends_with(".txt")
             // The leading mark makes Excel read accents correctly.
-            s.write_file(path, "\u{FEFF}${s.runs[s.viewed].export_rows(s.filter, s.with_db, csv)}", s.lang.tr("Export results", "Exportar resultados"))
+            s.write_file(path, "\u{FEFF}${s.runs[s.viewed].export_rows(s.filter, s.with_db, csv)}", title)
         }
         .Report => { if s.viewed < s.runs.len() { let t = bmsql.report.text(s.runs[s.viewed]); s.set_sheet(t); s.dialog = .Report } }
         .ReportSave => {
@@ -1233,8 +1483,10 @@ priv fn State.view_list(mut s: State, i: u64) {
     s.fields[C_LIST].set(s.cfg.lists[i].name)
 }
 
-priv fn State.write_file(mut s: State, path: str, t: str, title: str) needs { std.sys.Fs } {
-    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(t))?; true } catch { std.sys.IoError { .. } => false }
+priv fn State.write_file(mut s: State, path: str, t: str, title: str) needs { std.sys.Fs } { s.write_bytes(path, std.bytes.of_str(t), title) }
+
+priv fn State.write_bytes(mut s: State, path: str, b: Vec<u8>, title: str) needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.write_atomic(path, b)?; true } catch { std.sys.IoError { .. } => false }
     if ok { s.notice = s.lang.tr("Saved to $path", "Guardado en $path") } else { s.notify(title, [s.lang.tr("Couldn't save $path. It may be open in another program.", "No se pudo guardar $path. Puede estar abierto en otro programa.")]) }
 }
 

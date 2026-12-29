@@ -19,6 +19,34 @@
 
 Shift + mouse wheel moves sideways in the SQL and in the results.
 
+## Completion
+
+While you type, the editor suggests the tables, views, columns and procedures of the database selected in the list, plus SQL keywords. After a table's alias and a dot it shows only that table's columns. The arrows choose, Tab or Enter accepts, and Esc closes. Ctrl+Space asks for the suggestions at any time.
+
+The first time, it reads the structure of that database. If it can't connect, it only suggests keywords; Ctrl+Space tries again and shows the error.
+
+## Comparing results
+
+The **Differences** tab appears when at least two databases returned results. The most common result is the reference, and each database that returned something else shows the rows it lacks and the ones it has in excess. The order of the rows doesn't matter. The same rows are highlighted in **Results**.
+
+## Comparing structures
+
+**Compare structures**, above the database list, compares the selected databases with one of them, which you choose. It covers tables, views, columns with their type, procedures, functions and triggers. It doesn't cover indexes, keys, constraints or permissions. Only databases of the same engine are compared, and nothing is changed on any of them.
+
+## Exporting
+
+**Export…** saves the results. The file type chooses the format: Excel with one sheet per script, Excel with one sheet per database, CSV or text.
+
+## Time limit
+
+**Limit** sets how long each script may take on each database. When it runs out, the script is stopped and counts as an error, so its changes are rolled back.
+
+When a run takes more than 10 seconds and the window isn't in front, Windows notifies you when it ends.
+
+## Retrying
+
+If some databases were left unchanged, **Retry** appears at the bottom. It selects only those, validates again and, if everything is fine, asks to confirm the run.
+
 ## If the connection fails because of the certificate
 
 The connection to SQL Server is always encrypted. Many internal servers use a certificate that Windows can't verify, and the error says "The certificate chain was issued by an authority that is not trusted". If the server is yours or belongs to your network, edit it and check **Trust the certificate even if it can't be verified**. The connection is still encrypted, but nothing checks that the server is who it claims to be. The proper solution is to install a certificate from a trusted authority on the server.
@@ -58,7 +86,7 @@ The application is in Spanish when Windows is in Spanish, and in English otherwi
 - Validating really runs the scripts: it takes locks, uses up identity and sequence numbers, and can't undo what leaves the database (mail, `xp_cmdshell`, linked servers).
 - A script with COMMIT, ROLLBACK or anything that doesn't allow transactions can't be run.
 - If a script hides a COMMIT in dynamic SQL and the connection is also lost, the program can't detect it.
-- Each result shows up to 500 rows.
+- Each result shows up to 500 rows. Exporting and comparing results use those same rows, and the program tells you when there were more.
 
 ## Where data is stored
 

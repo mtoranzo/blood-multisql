@@ -17,7 +17,8 @@ pub struct Target { pub db: u64, pub engine: bmsql.sql.Engine, pub conn_str: str
 /// `only` limits the script to one engine when the list mixes them.
 pub struct Script { pub name: str, pub sql: str, pub only: Option<bmsql.sql.Engine> }
 
-pub struct Request { pub mode: Mode, pub targets: Vec<Target>, pub scripts: Vec<Script>, pub parallel: u64 }
+/// `limit_s`: seconds each script may take on each database; 0 is no limit.
+pub struct Request { pub mode: Mode, pub targets: Vec<Target>, pub scripts: Vec<Script>, pub parallel: u64, pub limit_s: u64 = 0 }
 
 pub enum Event {
     State { pub db: u64, pub phase: Phase, pub details: str }
@@ -37,7 +38,7 @@ pub const NONE: u64 = 999999
 pub struct Channel {
     pub lang: bmsql.lang.Lang
     pub events: std.sync.Mutex<Vec<Event>>
-    pub active: std.sync.Mutex<Vec<u64>>
+    pub active: std.sync.Mutex<Vec<bmsql.odbc.Active>>
     pub cancel_flag: std.sync.Atomic<bool>
     pub abort: std.sync.Atomic<bool>
     pub different: std.sync.Atomic<bool>
@@ -49,7 +50,7 @@ pub fn Channel.new(lang: bmsql.lang.Lang) -> Channel {
     Channel {
         lang
         events: std.sync.Mutex.new<Vec<Event>>([])
-        active: std.sync.Mutex.new<Vec<u64>>([])
+        active: std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
         cancel_flag: std.sync.Atomic.new(false)
         abort: std.sync.Atomic.new(false)
         different: std.sync.Atomic.new(false)
@@ -75,7 +76,7 @@ pub fn Channel.answer(c: Channel, confirm: bool) { c.answer_value.store(if confi
 
 priv fn Channel.interrupt(c: Channel) needs { bmsql.odbc.Api } {
     // While the lock is held, no thread can free the statement being canceled.
-    c.active.with { mut v => for st in v { if st != 0 { let _ = bmsql.odbc.Api.cancel(st) } } }
+    c.active.with { mut v => for a in v { let _ = bmsql.odbc.Api.cancel(a.stmt) } }
 }
 
 /// Stops the run: cuts what is running and starts nothing else.
@@ -154,6 +155,19 @@ priv fn committed_itself(c: Channel, d: Target, conn: bmsql.odbc.Conn, query: st
     }
 }
 
+pub fn limit_text(s: u64, lang: bmsql.lang.Lang) -> str { if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min" } else { "${s / 3600} h" } }
+
+/// Cancels the statements whose time ran out. It insists: a cancellation that arrives just before the statement starts is lost.
+priv fn watch(c: Channel, finished: std.sync.Atomic<bool>) needs { bmsql.odbc.Api } {
+    let f = std.sync.WaitFlag.new()
+    while !finished.load(.SeqCst) {
+        let now = std.perf.now_ns()
+        c.active.with { mut v => for a in v { if a.until != 0 && now >= a.until { let _ = bmsql.odbc.Api.cancel(a.stmt) } } }
+        let _ = f.wait_timeout(100_000_000)
+    }
+    std.sync.WaitFlag.close(move f)
+}
+
 /// Returns how many scripts ran.
 priv fn run_scripts(c: Channel, p: Request, d: Target, conn: bmsql.odbc.Conn) -> u64 needs { bmsql.odbc.Api } fails { Failure } {
     let query = open(c, d.engine, conn) catch { e => fail Failure.Sql { msg: reason(e), script: NONE, line: 0 } }
@@ -174,11 +188,17 @@ priv fn run_scripts(c: Channel, p: Request, d: Target, conn: bmsql.odbc.Conn) ->
         let affected: i64 = 0
         let rows: u64 = 0
         let tables: u64 = 0
+        // Only the script has a time limit: the queries that check the transaction must always finish.
+        let timed = conn
+        if p.limit_s > 0 { timed.until = std.perf.now_ns() + p.limit_s * 1_000_000_000 }
         for l in bmsql.sql.batches(g.sql, d.engine) {
             for _ in 0..l.times {
                 if c.should_stop() { fail Failure.Cut }
-                let s = conn.run(l.sql, c.active) catch { e => {
+                let late = c.lang.tr("${g.name}: it exceeded the time limit of ${limit_text(p.limit_s, c.lang)} per script", "${g.name}: superó el tiempo máximo de ${limit_text(p.limit_s, c.lang)} por script")
+                if timed.until != 0 && std.perf.now_ns() >= timed.until { fail Failure.Sql { msg: late, script: gi, line: l.line } }
+                let s = timed.run(l.sql, c.active) catch { e => {
                     let (msg, line) = with_script(e, g.name, l.line, c.lang)
+                    if timed.until != 0 && std.perf.now_ns() >= timed.until { msg = late; line = l.line }
                     if committed_itself(c, d, conn, query, initial, l.sql) { fail Failure.Closed { msg, script: gi, line } }
                     fail Failure.Sql { msg, script: gi, line }
                 } }
@@ -326,6 +346,17 @@ priv fn roll_back(c: Channel, mode: Mode, db: u64, conn: bmsql.odbc.Conn, res: O
 
 /// Runs a complete request and reports the end with `Event.Finished`.
 pub fn run(c: Channel, p: Request) needs { bmsql.odbc.Api, std.tasks.Tasks } {
+    if p.limit_s == 0 { carry_out(c, p); return }
+    let finished = std.sync.Atomic.new(false)
+    scope {
+        let t = fork { watch(c, finished) }
+        carry_out(c, p)
+        finished.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+priv fn carry_out(c: Channel, p: Request) needs { bmsql.odbc.Api, std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
     c.abort.store(false, .SeqCst)
     c.different.store(false, .SeqCst)
