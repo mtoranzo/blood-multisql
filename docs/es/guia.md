@@ -268,7 +268,7 @@ La aplicación usa español si Windows está en español, e inglés en cualquier
 
 ## Rendimiento
 
-Mediana, con el mínimo y el máximo entre paréntesis. Medido el 30/12/2026 con la versión 0.4.0 en desarrollo:
+Mediana, con el mínimo y el máximo entre paréntesis. Medido el 30/12/2026 con la versión 0.5.0 en desarrollo:
 
 - **PC**: AMD Ryzen 7 7445HS (6 núcleos, 12 hilos), 64 GB de memoria, disco NVMe, Windows 11 Pro 10.0.26300. El procesador estaba al 5 o 6 % antes de empezar.
 - **Servidores**: SQL Server 2022 (16.0.4335.5) y PostgreSQL 16.16, en contenedores en la misma PC. No hay demora de red: con servidores reales, todo lo que consulta una base tarda más.

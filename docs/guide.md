@@ -268,7 +268,7 @@ The application is in Spanish when Windows is in Spanish, and in English otherwi
 
 ## Performance
 
-Median, with the minimum and the maximum in parentheses. Measured on 2026-12-30 with version 0.4.0 in development:
+Median, with the minimum and the maximum in parentheses. Measured on 2026-12-30 with the development build of version 0.5.0:
 
 - **PC**: AMD Ryzen 7 7445HS (6 cores, 12 threads), 64 GB of memory, NVMe disk, Windows 11 Pro 10.0.26300. The processor was at 5 or 6 % before starting.
 - **Servers**: SQL Server 2022 (16.0.4335.5) and PostgreSQL 16.16, in containers on the same PC. There is no network delay: with real servers, everything that asks a database takes longer.
