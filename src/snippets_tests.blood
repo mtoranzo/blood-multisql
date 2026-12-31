@@ -1,0 +1,32 @@
+namespace bmsql.snippets
+
+test "saves and reads the snippets; without a file there are the initial ones" {
+    provide { std.sys.MemFs } {
+        assert (try { load("cfg", .Es)? == initial(.Es) } catch { Error.Failed { .. } => false })
+        let x = Shelf { list: [Snippet { name: "año", sql: "SELECT 1\nFROM t" }] }
+        assert (try { save("cfg", x, .En)?; load("cfg", .En)? == x } catch { Error.Failed { .. } => false })
+        // Deleting them all is also a choice.
+        assert (try { save("cfg", Shelf {}, .En)?; load("cfg", .En)?.list.len() == 0 } catch { Error.Failed { .. } => false })
+        let _ = try std.sys.Fs.write_atomic("cfg\\snippets.json", std.bytes.of_str("{\"list\":[{\"name\":\"a\"}]}"))
+        assert (try { load("cfg", .En)?.list[0] == Snippet { name: "a" } } catch { Error.Failed { .. } => false })
+        let _ = try std.sys.Fs.write_atomic("cfg\\snippets.json", std.bytes.of_str("nothing"))
+        assert (try { load("cfg", .En)?; false } catch { Error.Failed { .. } => true })
+    }
+}
+
+test "the initial ones only read, and each engine sees its own" {
+    for lang in [bmsql.lang.Lang.En, .Es] {
+        let all = initial(lang)
+        for e in [bmsql.sql.Engine.SqlServer, .Postgres, .MySql] {
+            let mine = all.for_engine(.Some(e))
+            assert mine.len() == 4
+            for i in mine {
+                let ps = bmsql.sql.pieces(all.list[i].sql, e)
+                assert ps.len() == 1 && bmsql.sql.refusal(ps[0], e) is .None
+                // Only the one of any table has something to fill in.
+                assert bmsql.sql.hole(ps[0].sql, e) is .None != (all.list[i].only == 0)
+            }
+        }
+        assert all.for_engine(.None).len() == all.list.len()
+    }
+}

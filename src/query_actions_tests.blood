@@ -1,0 +1,79 @@
+namespace bmsql.window
+
+fn state() -> State { State { dir: "cfg", cfg: bmsql.config.blank(.En) } }
+
+fn shown(rows: u64) -> Shown {
+    let t = bmsql.odbc.Table { columns: ["id", "text"], rows: [], truncated: false }
+    for i in 0..rows { t.rows.push(["$i", "a\nb"]) }
+    Shown { title: "", ms: 0, widths: widths(t), table: move t }
+}
+
+test "the results go one below the other" {
+    let sizes: Vec<u64> = [2, 0, 1]
+    assert line_at(sizes, 0) == .Row { result: 0, row: 0 } && line_at(sizes, 1) == .Row { result: 0, row: 1 }
+    assert line_at(sizes, 2) == .Gap && line_at(sizes, 3) == .Title(1) && line_at(sizes, 4) == .Header(1)
+    // The second one is empty.
+    assert line_at(sizes, 5) == .Gap && line_at(sizes, 6) == .Title(2) && line_at(sizes, 7) == .Header(2) && line_at(sizes, 8) == .Row { result: 2, row: 0 }
+    for i in 0..3u64 { if sizes[i] > 0 { assert line_at(sizes, first_line(sizes, i)) == .Row { result: i, row: 0 } } }
+    let s = state()
+    let q = s.add_query(bmsql.explore.Spot { server: 1, db: "b" }, "Query 1", "")
+    for n in sizes { s.x.queries[q].shown.push(shown(n)) }
+    assert s.x.queries[q].lines() == 9 && s.x.queries[q].rows() == 3
+}
+
+test "a cell is copied as it is, and a row as Excel expects it" {
+    let s = state()
+    let q = s.add_query(bmsql.explore.Spot {}, "Query 1", "")
+    s.x.queries[q].shown.push(shown(2))
+    assert s.x.queries[q].copied() == ""
+    s.x.queries[q].cell = .Some(CellAt { result: 0, row: 1, col: 1 })
+    assert s.x.queries[q].copied() == "a\nb"
+    s.x.queries[q].cell = .Some(CellAt { result: 0, row: 1, col: NONE })
+    assert s.x.queries[q].copied() == "1\ta b"
+    // The arrows don't leave the result.
+    s.step_cell(q, 5, 0)
+    assert s.x.queries[q].cell == .Some(CellAt { result: 0, row: 1, col: NONE })
+    s.step_cell(q, -100, 0)
+    assert s.x.queries[q].cell == .Some(CellAt { result: 0, row: 0, col: NONE })
+}
+
+test "the error says which query failed and what happened to the rest" {
+    let s = state()
+    let e = bmsql.querier.Ending { piece: 1, error: "Invalid column name 'x'." }
+    assert s.error_text(3, e) == "Query 2: Invalid column name 'x'. The following queries weren't run."
+    assert s.error_text(2, e) == "Query 2: Invalid column name 'x'." && s.error_text(1, bmsql.querier.Ending { piece: 0, error: "Bad" }) == "Bad."
+    // It didn't connect: no query failed.
+    assert s.error_text(3, bmsql.querier.Ending { error: "No connection" }) == "No connection."
+}
+
+test "the tabs come back with their text, their file and what wasn't saved" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.write_atomic("a.sql", std.bytes.of_str("SELECT 1"))
+        let _ = try std.sys.Fs.write_atomic("b.sql", std.bytes.of_str("SELECT 2"))
+        let s = state()
+        let first = s.add_query(bmsql.explore.Spot { server: 3, db: "shop" }, "Query 1", "SELECT 'ñ'")
+        s.x.queries[first].typed = true
+        for x in ["a.sql", "b.sql"] {
+            let q = s.add_query(bmsql.explore.Spot {}, x, "SELECT ${if x == "a.sql" { "1" } else { "2" }}")
+            s.x.queries[q].path = x.clone()
+            s.x.queries[q].text.on_disk = s.x.queries[q].text.fingerprint.clone()
+        }
+        s.x.queries[2].text.editor.write_text("-- mine\n")
+        s.settle_query(2)
+        s.x.page = 2
+        assert s.unsaved_queries() == [0, 2]
+        s.save()
+        // Another program changed the first file, which had no changes here.
+        let _ = try std.sys.Fs.write_atomic("a.sql", std.bytes.of_str("SELECT 10"))
+        let c = try { bmsql.config.load("cfg", .En)? } catch { bmsql.config.Error.Failed { .. } => bmsql.config.blank(.En) }
+        assert c.queries.len() == 3 && c.queries[1].text == ""
+        let r = State { dir: "cfg", cfg: move c }
+        r.restore_tabs()
+        assert r.x.page == 2 && r.unsaved_queries() == [0, 2]
+        assert r.x.queries[0].text.sql == "SELECT 'ñ'" && r.x.queries[0].db == "shop" && r.x.queries[0].server == 3
+        assert r.x.queries[1].text.sql == "SELECT 10" && r.x.queries[2].text.sql == "-- mine\nSELECT 2"
+        assert !r.changed_on_disk(2)
+        let _ = try std.sys.Fs.write_atomic("b.sql", std.bytes.of_str("SELECT 20"))
+        assert r.changed_on_disk(2)
+    }
+}

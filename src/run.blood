@@ -58,17 +58,17 @@ pub fn of_phase(f: bmsql.runner.Phase, lang: bmsql.lang.Lang) -> (str, Tone) {
     match f {
         .Offline => (lang.tr("offline", "sin conexión"), .Bad)
         .Connected => (lang.tr("connected", "conectada"), .Good)
-        .NotRun => (lang.tr("not run", "no ejecutado"), .Gray)
-        .AlreadyDone => (lang.tr("already run", "ya ejecutado"), .Gray)
+        .NotRun => (lang.tr("not run", "no ejecutada"), .Gray)
+        .AlreadyDone => (lang.tr("already run", "ya ejecutada"), .Gray)
         .Waiting => (lang.tr("pending", "pendiente"), .Gray)
         .Connecting => (lang.tr("connecting", "conectando"), .Active)
         .Running => (lang.tr("running", "ejecutando"), .Active)
         .Ready => (lang.tr("uncommitted", "sin confirmar"), .Active)
-        .Valid => (lang.tr("passed", "correcto"), .Good)
-        .Committed => (lang.tr("committed", "confirmado"), .Good)
-        .RolledBack => (lang.tr("rolled back", "revertido"), .Attention)
+        .Valid => (lang.tr("passed", "correcta"), .Good)
+        .Committed => (lang.tr("committed", "confirmada"), .Good)
+        .RolledBack => (lang.tr("rolled back", "volvió atrás"), .Attention)
         .Error => ("error", .Bad)
-        .Canceled => (lang.tr("stopped", "detenido"), .Attention)
+        .Canceled => (lang.tr("stopped", "detenida"), .Attention)
         .Unsure => (lang.tr("check manually", "revisar a mano"), .Bad)
     }
 }
@@ -87,7 +87,7 @@ pub fn Run.cell(c: Run, b: u64, g: u64) -> (str, Tone) {
             .Bad => ("error", .Bad)
             .Running => if settled(f) { (c.lang.tr("stopped", "detenido"), .Attention) } else { (c.lang.tr("running", "ejecutando"), .Active) }
             .Good => if f == .Unsure { (c.lang.tr("check manually", "revisar a mano"), .Bad) } else if c.kind == .Validation { (c.lang.tr("passed", "correcto"), .Good) } else {
-                match f { .Committed => (c.lang.tr("committed", "confirmado"), .Good), .RolledBack | .Error => (c.lang.tr("rolled back", "revertido"), .Attention), _ => (c.lang.tr("uncommitted", "sin confirmar"), .Active) }
+                match f { .Committed => (c.lang.tr("committed", "confirmado"), .Good), .RolledBack | .Error => (c.lang.tr("rolled back", "volvió atrás"), .Attention), _ => (c.lang.tr("uncommitted", "sin confirmar"), .Active) }
             }
         }
     }

@@ -39,7 +39,7 @@ priv fn ops(s: State, what: Menu) -> Ops {
         .PreviewMoment => { o.names = [s.lang.tr("When validating", "Al validar"), s.lang.tr("When running", "Al ejecutar")]; o.current = if s.preview_run { 1 } else { 0 } }
         .Environment => for i in 0..bmsql.config.ENVIRONMENTS.len() {
             o.names.push(bmsql.config.ENVIRONMENTS[i].name(s.lang))
-            if bmsql.config.ENVIRONMENTS[i] == s.cfg.lists[s.edited_list].environment { o.current = i }
+            if bmsql.config.ENVIRONMENTS[i] == s.form.environment { o.current = i }
         }
         .Engine => for i in 0..bmsql.sql.ENGINES.len() {
             o.names.push(bmsql.sql.ENGINES[i].name())
@@ -50,14 +50,19 @@ priv fn ops(s: State, what: Menu) -> Ops {
             if s.form.engine == .SqlServer { o.names.push("Windows") }
             o.current = if s.form.windows { 1 } else { 0 }
         }
-        .Reference => { for x in s.structures { o.names.push(x.name.clone()) }; o.current = s.reference }
+        .ObjectKind => {
+            o.names.push(kind_name(.None, s.lang))
+            for i in 0..OBJECT_KINDS.len() {
+                o.names.push(kind_name(.Some(OBJECT_KINDS[i]), s.lang))
+                if s.object_kind == .Some(OBJECT_KINDS[i]) { o.current = i + 1 }
+            }
+        }
         _ => {}
     }
     move o
 }
 
 fn preview_text(lang: bmsql.lang.Lang) -> str { lang.tr("The files aren't merged. The application sends each step separately, in this order and over the same connection. After each batch it checks that the transaction is still open.", "Los archivos no se unen. La aplicación envía cada paso por separado, en este orden y por la misma conexión. Después de cada lote comprueba que la transacción siga abierta.") }
-const REFERENCE_LABEL_W: f32 = 110.0
 const DB_LABEL_W: f32 = 66.0
 const MOMENT_LABEL_W: f32 = 62.0
 
@@ -71,8 +76,7 @@ priv fn dialog_menu(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
     let (x, y, a): (f32, f32, f32) = match s.menu {
         .PreviewDb => (26.0 + DB_LABEL_W, preview_y, db)
         .PreviewMoment => (42.0 + DB_LABEL_W + db + MOMENT_LABEL_W, preview_y, 150.0)
-        .Environment => (w - 32.0 - button_width(mut v, t.lang.tr("Add server", "Agregar servidor")) - 118.0, 52.0 + 35.0, 118.0)
-        .Reference => (18.0 + REFERENCE_LABEL_W, 52.0 + 30.0, w - 36.0 - REFERENCE_LABEL_W)
+        .Environment => (18.0, 52.0 + 64.0 * 3.0 + 54.0, middle)
         .Engine => (18.0, 52.0 + 54.0, middle)
         .Access => (18.0, 52.0 + 64.0 * 2.0 + 54.0, middle)
         _ => return
@@ -91,8 +95,8 @@ priv fn select_in_dialog(what: Menu, choices: Vec<u64>, i: u64) -> Msg {
     match what {
         .PreviewDb => .PreviewDb(choices[i])
         .PreviewMoment => .PreviewMoment(i == 1)
-        .Environment => .ListEnvironment(i)
-        .Reference => .CompareWith(i)
+        .Environment => .ServerEnvironment(i)
+        .ObjectKind => .ObjectKind(if i == 0 { .None } else { .Some(OBJECT_KINDS[i - 1]) })
         .Engine => .ServerEngine(i)
         _ => .ServerAccess(i == 1)
     }
@@ -141,6 +145,9 @@ priv fn sheet(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, height: f32) {
     }
 }
 
+/// File that would be overwritten.
+fn State.saving_path(s: State) -> str { if s.query() is .Some(q) { s.x.queries[q].path.clone() } else { s.cfg.files[s.sel].path.clone() } }
+
 priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32) {
     let limit = width - 24.0
     let w = std.num.min(780.0, limit)
@@ -150,6 +157,7 @@ priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32
     let length = std.num.min(420.0, height - 220.0)
     match s.dialog {
         .NoneOpen => {}
+        .Snippet | .DeleteSnippet | .ClearPast => snippet_dialogs(s, t, mut v, middle)
         .Lists => lists(s, t, mut v, w, std.num.min(440.0, height - 200.0))
         .Server => server(s, t, mut v, std.num.min(560.0, limit))
         .Confirm => confirm(s, t, mut v, std.num.min(620.0, limit))
@@ -204,19 +212,7 @@ priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32
             button(mut v, t, "yes", t.lang.tr("Commit anyway", "Confirmar igual"), "", .Plain, true, .Answer(true))
             button(mut v, t, "no", t.lang.tr("Roll everything back", "Volver todo atrás"), "", .Primary, true, .Answer(false))
         }
-        .Compare => dialog_box(mut v, s, t, "d_compare", t.lang.tr("Compare structures", "Comparar estructuras"), w, { mut v =>
-            v.row("op", ui.Box { h: fixed(30.0), align: .Center }) { mut v =>
-                cell(mut v, "b", t.lang.tr("Compare with:", "Comparar con:"), REFERENCE_LABEL_W, t.ink, ui.FACE_REGULAR, false)
-                picker(mut v, s, t, "ref", t.lang.tr("Compare with", "Comparar con"), .Reference, u - REFERENCE_LABEL_W, true)
-            }
-            paragraph(mut v, t.dim, "p", t.lang.tr("Tables, views, columns, procedures, functions and triggers. Nothing is changed on any database.", "Tablas, vistas, columnas, procedimientos, funciones y triggers. No se cambia nada en ninguna base."), u)
-            let n = s.unread()
-            if n > 0 { panel(mut v, t, "wait", u, length - 60.0) { mut v => empty_state(mut v, t, t.lang.tr("Reading the structure: ${s.structures.len() - n} of ${s.structures.len()} databases.", "Leyendo la estructura: ${s.structures.len() - n} de ${s.structures.len()} bases."), u) } } else { sheet(mut v, s, t, u, length - 60.0) }
-        }) { mut v =>
-            v.space()
-            button(mut v, t, "copy_text", if s.copied { t.lang.tr("Copied", "Copiado") } else { t.lang.tr("Copy all", "Copiar todo") }, "", .Plain, s.sheet.len() > 0, .SheetCopy)
-            button(mut v, t, "close", t.lang.tr("Close", "Cerrar"), "", .Plain, true, .Close)
-        }
+        .OpenFiles => files_dialog(s, t, mut v, w, height - 260.0)
         .OpenProject => dialog_box(mut v, s, t, "d_open", t.lang.tr("Open project", "Abrir proyecto"), std.num.min(620.0, limit), { mut v =>
             let uu = std.num.min(620.0, limit) - 36.0
             text(mut v, "p", t.lang.tr("Recent projects", "Proyectos recientes"), t.ink)
@@ -251,17 +247,74 @@ priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32
             button(mut v, t, "yes", t.lang.tr("Remove anyway", "Quitar igual"), "", .Danger, true, .RemoveYes)
             button(mut v, t, "no", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
         }
-        .Overwrite => dialog_box(mut v, s, t, "d_overwrite", t.lang.tr("The file changed", "El archivo cambió"), middle, { mut v => paragraph(mut v, t.ink, "p", t.lang.tr("${s.cfg.files[s.sel].path} no longer has the contents you started editing. If you save, it's replaced with the SQL in the editor.", "${s.cfg.files[s.sel].path} ya no tiene el contenido con el que empezaste a editar. Si guardás, se reemplaza por el SQL del editor."), um) }) { mut v =>
+        .Overwrite => dialog_box(mut v, s, t, "d_overwrite", t.lang.tr("The file changed", "El archivo cambió"), middle, { mut v => paragraph(mut v, t.ink, "p", t.lang.tr("${s.saving_path()} no longer has the contents you started editing. If you save, it's replaced with the SQL in the editor.", "${s.saving_path()} ya no tiene el contenido con el que empezaste a editar. Si guardás, se reemplaza por el SQL del editor."), um) }) { mut v =>
             v.space()
             button(mut v, t, "yes", t.lang.tr("Replace", "Reemplazar"), "", .Danger, true, .OverwriteYes)
             button(mut v, t, "no", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+        }
+        .SaveQuery => {
+            let list = s.unsaved_queries()
+            let one = s.x.closing != NONE || list.len() == 1
+            let name = if s.x.closing < s.x.pages.len() { if s.query_of(s.x.pages[s.x.closing]) is .Some(q) { s.x.queries[q].title() } else { "" } } else if list.len() > 0 { s.x.queries[list[0]].title() } else { "" }
+            dialog_box(mut v, s, t, "d_query", t.lang.tr("Unsaved changes", "Cambios sin guardar"), middle, { mut v =>
+                paragraph(mut v, t.ink, "p", if one { t.lang.tr("$name has changes that aren't saved to a file.", "$name tiene cambios que no están guardados en un archivo.") } else { t.lang.tr("${list.len()} queries have changes that aren't saved to a file.", "${list.len()} consultas tienen cambios que no están guardados en un archivo.") }, um)
+                paragraph(mut v, t.dim, "q", if s.x.closing == NONE { t.lang.tr("If you don't save, the tabs will still be here with their text when you open the application again.", "Si no guardás, las pestañas van a seguir acá con su texto cuando vuelvas a abrir la aplicación.") } else { t.lang.tr("If you don't save, they are lost.", "Si no guardás, se pierden.") }, um)
+            }) { mut v =>
+                v.space()
+                button(mut v, t, "save", t.lang.tr("Save", "Guardar"), "", .Primary, true, .Query(.Leave(true)))
+                button(mut v, t, "discard", t.lang.tr("Don't save", "No guardar"), "", .Plain, true, .Query(.Leave(false)))
+                button(mut v, t, "cancel_flag", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+            }
+        }
+        .Allow => {
+            let at = s.query()
+            let .Some(q) = at else { return }
+            let x = s.x.queries[q]
+            let place = s.full_name(x.spot())
+            dialog_box(mut v, s, t, "d_allow", t.lang.tr("Allow changes in production?", "¿Permitir cambios en producción?"), middle, { mut v =>
+                paragraph(mut v, t.ink, "p", t.lang.tr("This query will be able to change $place.", "Esta consulta va a poder modificar $place."), um)
+                paragraph(mut v, t.ink, "q", if x.manual { t.lang.tr("Transactions are manual: each change stays pending until you commit it or roll it back.", "Las transacciones son manuales: cada cambio queda pendiente hasta que lo confirmes o vuelvas atrás.") } else { t.lang.tr("Transactions are automatic: each run is committed if everything goes well, and then it can't be rolled back. An UPDATE or DELETE without WHERE, a TRUNCATE or a DROP wait for you to commit them.", "Las transacciones son automáticas: cada ejecución se confirma si todo sale bien, y después no se puede volver atrás. Un UPDATE o DELETE sin WHERE, un TRUNCATE o un DROP esperan a que los confirmes.") }, um)
+            }) { mut v =>
+                v.space()
+                button(mut v, t, "yes", allow_text(t.lang), "", .Primary, true, .Query(.AllowYes))
+                button(mut v, t, "cancel_flag", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+            }
+        }
+        .Undecided => {
+            let .Some(l) = s.x.leaving else { return }
+            let at = s.query_by(l.query)
+            let .Some(q) = at else { return }
+            let x = s.x.queries[q]
+            let name = x.title()
+            let place = s.full_name(x.spot())
+            let running = x.ticket != 0
+            let text = s.strip_text(x, std.perf.now_ns())
+            dialog_box(mut v, s, t, "d_undecided", if running { t.lang.tr("Changes still running", "Cambios en ejecución") } else { t.lang.tr("Changes that aren't committed", "Cambios sin confirmar") }, middle, { mut v =>
+                if running {
+                    paragraph(mut v, t.ink, "p", t.lang.tr("$name is running and can change $place.", "$name se está ejecutando y puede modificar $place."), um)
+                    paragraph(mut v, t.dim, "q", t.lang.tr("If you stop it, what isn't committed is rolled back.", "Si la detenés, lo que no esté confirmado vuelve atrás."), um)
+                } else {
+                    paragraph(mut v, t.ink, "p", t.lang.tr("$name has something pending in $place.", "$name tiene algo pendiente en $place."), um)
+                    if text is .Some(k) { paragraph(mut v, t.dim, "q", "${k.0} ${k.1}", um) }
+                }
+            }) { mut v =>
+                v.space()
+                if !running { button(mut v, t, "commit", t.lang.tr("Commit", "Confirmar"), "", .Primary, x.deal.state == .Open, .Query(.Decide(true))) }
+                button(mut v, t, "back", if running { t.lang.tr("Stop and roll back", "Detener y volver atrás") } else { t.lang.tr("Roll back", "Volver atrás") }, "", .Plain, true, .Query(.Decide(false)))
+                button(mut v, t, "cancel_flag", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+            }
+        }
+        .Value => dialog_box(mut v, s, t, "d_value", s.notice_title, w, { mut v => sheet(mut v, s, t, u, length) }) { mut v =>
+            v.space()
+            button(mut v, t, "copy_text", if s.copied { t.lang.tr("Copied", "Copiado") } else { t.lang.tr("Copy", "Copiar") }, "", .Plain, true, .SheetCopy)
+            button(mut v, t, "close", t.lang.tr("Close", "Cerrar"), "", .Primary, true, .Close)
         }
         .Notice => dialog_box(mut v, s, t, "d_notice", s.notice_title, std.num.min(600.0, limit), { mut v =>
             if s.sheet.len() <= 12 {
                 v.col("t", ui.Box { gap: 3.0 }) { mut v => for i in 0..s.sheet.len() { text(mut v, "l$i", s.sheet[i].text, t.ink) } }
             } else { sheet(mut v, s, t, std.num.min(600.0, limit) - 36.0, std.num.min(300.0, length)) }
         }) { mut v => v.space(); button(mut v, t, "close", t.lang.tr("Close", "Cerrar"), "", .Primary, true, .Close) }
-        .Closing => dialog_box(mut v, s, t, "d_closing", t.lang.tr("A run is in progress", "Hay una corrida en curso"), middle, { mut v => paragraph(mut v, t.ink, "p", t.lang.tr("If you close now, it stops and whatever wasn't committed is rolled back.", "Si cerrás ahora se detiene y se revierte lo que no se confirmó."), um) }) { mut v =>
+        .Closing => dialog_box(mut v, s, t, "d_closing", t.lang.tr("A run is in progress", "Hay una corrida en curso"), middle, { mut v => paragraph(mut v, t.ink, "p", t.lang.tr("If you close now, it stops and whatever wasn't committed is rolled back.", "Si cerrás ahora se detiene y vuelve atrás lo que no se confirmó."), um) }) { mut v =>
             v.space()
             button(mut v, t, "go_on", t.lang.tr("Keep waiting", "Seguir esperando"), "", .Plain, true, .Close)
             button(mut v, t, "close", t.lang.tr("Stop and close", "Detener y cerrar"), "", .Danger, true, .CloseAnyway)
@@ -320,14 +373,15 @@ priv fn history(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
 priv fn confirm(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
     let u = w - 36.0
     let l = s.cfg.lists[s.cfg.list]
-    let prod = l.environment == .Production
+    let env = s.cfg.environment(l) ?? .Production
+    let prod = env == .Production
     dialog_box(mut v, s, t, "d_confirm", t.lang.tr("Run and apply changes", "Ejecutar y aplicar cambios"), w, { mut v =>
         v.row("what", ui.Box { h: fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
             text(mut v, "a", t.lang.tr("${count_of(s.selected_scripts(), "script", "scripts")} on", "${count_of(s.selected_scripts(), "script", "scripts")} en"), t.ink)
             bold(mut v, "b", count_of(s.selected_dbs(), t.lang.tr("database", "base"), t.lang.tr("databases", "bases")), t.ink)
             text(mut v, "c", t.lang.tr("from list", "de la lista"), t.ink)
             bold(mut v, "l", l.name, t.ink)
-            pill(mut v, t, "p", l.environment)
+            pill(mut v, t, "p", env)
         }
         paragraph(mut v, t.ink, "when", t.lang.tr("Validated at ${s.validated_time}. The validation took ${seconds(s.validated_ms, t.lang)}; the run should take about as long.", "Validado a las ${s.validated_time}. La validación tardó ${seconds(s.validated_ms, t.lang)}; la ejecución debería tardar algo parecido."), u)
         let rows: i64 = 0
@@ -395,7 +449,8 @@ priv fn lists(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
             panel(mut v, t, "tree", right, height) { mut v =>
                 strip(mut v, t, "t", STRIP) { mut v =>
                     field(mut v, s, t, C_LIST, t.lang.tr("List name", "Nombre de la lista"), "", .Fill)
-                    picker(mut v, s, t, "env", t.lang.tr("Environment", "Ambiente"), .Environment, 118.0, true)
+                    // The most delicate among its servers.
+                    if s.cfg.environment(s.cfg.lists[s.edited_list]) is .Some(e) { pill(mut v, t, "env", e) }
                     button(mut v, t, "add", t.lang.tr("Add server", "Agregar servidor"), "plus", .Plain, true, .ServerNew)
                 }
                 strip(mut v, t, "b", 36.0) { mut v => field(mut v, s, t, C_TREE, t.lang.tr("Search", "Buscar"), t.lang.tr("Search all servers", "Buscar en todos los servidores"), .Fill) }
@@ -473,6 +528,10 @@ priv fn server(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
             }
             if !s.form.windows { labeled(mut v, t, "user", t.lang.tr("User", "Usuario"), c) { mut v => field(mut v, s, t, C_USER, t.lang.tr("User", "Usuario"), "", .Fill) } }
         }
+        v.row("f4", ui.Box { gap: 12.0 }) { mut v =>
+            labeled(mut v, t, "environment", t.lang.tr("Environment", "Ambiente"), c) { mut v => picker(mut v, s, t, "d", t.lang.tr("Environment", "Ambiente"), .Environment, c, true) }
+            labeled(mut v, t, "alias", t.lang.tr("Alias (optional)", "Alias (opcional)"), c) { mut v => field(mut v, s, t, C_ALIAS, t.lang.tr("Alias", "Alias"), t.lang.tr("For example, Customers", "Por ejemplo, Clientes"), .Fill) }
+        }
         option(mut v, t, "cert", if sql { t.lang.tr("Trust the certificate even if it can't be verified", "Confiar en el certificado aunque no se pueda verificar") } else { t.lang.tr("Allow unencrypted connection", "Permitir conexión sin cifrar") }, mark(s.form.trust), true, .ServerTrust)
         if !s.form.windows { paragraph(mut v, t.dim, "note", t.lang.tr("When you save, Windows asks for the password and stores it in Credential Manager.", "Al guardar, Windows pide la contraseña y la guarda en su Administrador de credenciales."), u) }
         if s.form.engine == .MySql { paragraph(mut v, t.warn, "mysql", t.lang.tr("Needs the MySQL ODBC driver. Only scripts that change data are accepted, because MySQL can't roll back schema changes. This engine hasn't been tested against a real server yet.", "Necesita el driver ODBC de MySQL. Solo se aceptan scripts que cambian datos, porque MySQL no puede volver atrás los cambios de estructura. Este motor todavía no se probó contra un servidor real."), u) }
@@ -485,6 +544,6 @@ priv fn server(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
         button(mut v, t, "test", t.lang.tr("Test connection", "Probar conexión"), "", .Plain, !s.testing, .ServerTest)
         v.space()
         button(mut v, t, "save", if s.form.id == 0 { t.lang.tr("Connect and add", "Conectar y agregar") } else { t.lang.tr("Save", "Guardar") }, "", .Primary, true, .ServerSave)
-        button(mut v, t, "back", t.lang.tr("Back", "Volver"), "", .Plain, true, .Close)
+        button(mut v, t, "back", if s.from_lists { t.lang.tr("Back", "Volver") } else { t.lang.tr("Cancel", "Cancelar") }, "", .Plain, true, .Close)
     }
 }

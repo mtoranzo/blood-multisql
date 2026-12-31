@@ -1,0 +1,204 @@
+/// What happens in the panel next to the tabs of the explorer: history of queries and snippets.
+namespace bmsql.window
+
+@derive(Copy, Eq) pub enum Panel { Properties, History, Snippets }
+
+pub struct Aside {
+    pub panel: Panel = .Properties
+    pub past: bmsql.past.Past = bmsql.past.Past {}
+    /// The ones that the search finds.
+    pub found: Vec<u64> = []
+    /// To show only the time of the ones of today.
+    pub today: str = ""
+    pub shelf: bmsql.snippets.Shelf = bmsql.snippets.Shelf {}
+    /// What happened with each file. If it couldn't be read, it isn't overwritten.
+    pub past_error: str = ""
+    pub past_broken: bool = false
+    pub shelf_error: str = ""
+    pub shelf_broken: bool = false
+    /// Snippet that the dialog is about; NONE is `draft`, a new one.
+    pub chosen: u64 = NONE
+    pub draft: str = ""
+    /// Files that are being written.
+    pub storing: u64 = 0
+}
+
+/// Messages of History and Snippets.
+pub enum Reuse {
+    Panel(Panel)
+    /// Opens a query of the history in another tab, without running it.
+    Past(u64)
+    KeepPast
+    /// With `true`, it was already confirmed.
+    ClearPast(bool)
+    /// Writes it where the cursor is.
+    Snippet(u64)
+    SnippetMenu { pub i: u64, pub x: f32, pub y: f32 }
+    SnippetOpen(u64)
+    SnippetNew
+    SnippetRename(u64)
+    SnippetNamed
+    SnippetDelete { pub i: u64, pub sure: bool }
+}
+
+const NAME_LETTERS: u64 = 80
+
+/// Reads both files, when the application opens.
+fn State.open_aside(mut s: State) -> Vec<str> needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    try { s.aside.past = bmsql.past.load(s.dir, s.lang)? } catch { bmsql.past.Error.Failed { reason } => { s.aside.past_broken = true; s.aside.past_error = reason.clone(); problems.push(reason) } }
+    try { s.aside.shelf = bmsql.snippets.load(s.dir, s.lang)? } catch { bmsql.snippets.Error.Failed { reason } => { s.aside.shelf_broken = true; s.aside.shelf_error = reason.clone(); problems.push(reason) } }
+    s.aside.found = s.aside.past.search("")
+    problems
+}
+
+fn State.search_past(mut s: State) needs { std.sys.Clock } {
+    s.aside.found = s.aside.past.search(s.fields[C_PAST].value)
+    let (now, _) = bmsql.history.now()
+    s.aside.today = now[0..10].clone()
+}
+
+/// The files are written on another thread.
+priv fn State.store_past(mut s: State, m: bmsql.worker.Desk) { s.aside.storing += 1; m.ask(.SavePast { dir: s.dir.clone(), past: s.aside.past.clone() }) }
+
+priv fn State.store_shelf(mut s: State, m: bmsql.worker.Desk) {
+    if s.aside.shelf_broken { return }
+    s.aside.storing += 1
+    m.ask(.SaveSnippets { dir: s.dir.clone(), shelf: s.aside.shelf.clone() })
+}
+
+/// Notes down how the last run of a query ended. The ones that weren't sent aren't noted.
+fn State.note_query(mut s: State, m: bmsql.worker.Desk, q: u64, e: bmsql.querier.Ending) needs { std.sys.Clock } {
+    if !s.cfg.keep_queries || s.aside.past_broken { return }
+    let x = s.x.queries[q]
+    let more = e.crowded
+    for r in x.shown { if r.table.truncated { more = true } }
+    let (date, _) = bmsql.history.now()
+    let entry = bmsql.past.Entry { sql: x.ran.trim().clone(), server: x.server, place: s.server_name(x.server), db: x.db.clone(), date, ms: e.ms, rows: x.rows(), more, stopped: e.stopped, error: bmsql.run.flat(e.error).trim().clone() }
+    // A SELECT to look at what is pending is only a query.
+    if e.change is .Some(c) { if c.state == .Unknown || bmsql.sql.changes(x.ran, s.engine_of(x.server)) {
+        // What failed inside a pending transaction was undone on its own.
+        let failed = e.error.len() > 0 || e.stopped
+        entry.fate = if c.state.pending() && failed { "undone" } else { fate_code(c.state) }
+        entry.waits = if c.state.pending() && !failed { x.id } else { 0 }
+        entry.affected = match e.rows { .Exact(n) | .Rough(n) => .Some(n), _ => .None }
+    } }
+    if !s.aside.past.add(move entry) { return }
+    s.search_past()
+    s.store_past(m)
+}
+
+fn fate_code(s: bmsql.transaction.State) -> str {
+    match s { .None => "", .Committed => "committed", .RolledBack => "undone", .Expired => "expired", .Lost => "lost", .Unknown => "unknown", _ => "pending" }
+}
+
+/// The runs of a tab that were waiting say what became of them.
+fn State.note_fate(mut s: State, m: bmsql.worker.Desk, tab: u64, state: bmsql.transaction.State) { if s.aside.past.settle(tab, fate_code(state)) { s.store_past(m) } }
+
+/// How the files ended.
+fn State.stored(mut s: State, x: bmsql.worker.Saved) {
+    s.aside.storing = std.num.max(s.aside.storing, 1) - 1
+    if x.path == "snippets" { if !s.aside.shelf_broken { s.aside.shelf_error = x.error.clone() } } else if !s.aside.past_broken { s.aside.past_error = x.error.clone() }
+}
+
+/// What was left to write when the application closes.
+fn State.close_aside(mut s: State) needs { std.sys.Fs } {
+    if s.aside.storing == 0 { return }
+    if !s.aside.past_broken { let _ = try { bmsql.past.save(s.dir, s.aside.past, s.lang)?; true } catch { bmsql.past.Error.Failed { .. } => false } }
+    if !s.aside.shelf_broken { let _ = try { bmsql.snippets.save(s.dir, s.aside.shelf, s.lang)?; true } catch { bmsql.snippets.Error.Failed { .. } => false } }
+}
+
+/// Engine of the query being seen: only its snippets are shown.
+fn State.query_engine(s: State) -> Option<bmsql.sql.Engine> { if s.query() is .Some(q) { if s.x.queries[q].db.len() > 0 { return .Some(s.engine_of(s.x.queries[q].server)) } }; .None }
+
+/// What a new snippet would have: the selection of the query, or all of it.
+fn State.snippet_text(s: State) -> str {
+    let .Some(q) = s.query() else { return "" }
+    let picked = s.x.queries[q].text.editor.selection()
+    if picked.trim().len() > 0 { picked } else { s.x.queries[q].text.editor.text() }
+}
+
+/// New tab with a text that is somewhere else: closing it loses nothing.
+priv fn State.open_text(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot, sql: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let name = s.next_name()
+    let _ = s.add_query(spot, name, sql)
+    s.view_page(m, s.x.pages.len() - 1)
+    cmds.focus(editor_id())
+    s.save()
+}
+
+/// Asks for the name of a snippet.
+priv fn State.name_snippet(mut s: State, i: u64, name: str, mut cmds: ui.Cmds<Msg>) {
+    s.aside.chosen = i
+    s.fields[C_SNIPPET].set(name)
+    s.form_error = ""
+    s.dialog = .Snippet
+    cmds.focus(ui.Id.root().child("root").child("d_snippet").child("select_all").child("panel").child("body").child("name").child("campo$C_SNIPPET").child("f"))
+}
+
+fn State.reuse(mut s: State, m: bmsql.worker.Desk, move msg: Reuse, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    match move msg {
+        .Panel(p) => {
+            s.x.properties = .Some(true)
+            s.aside.panel = p
+            if p == .History { s.search_past() }
+            s.read_chosen(m)
+        }
+        .Past(i) => {
+            if i >= s.aside.past.entries.len() { return }
+            let e = s.aside.past.entries[i].clone()
+            s.open_text(m, bmsql.explore.Spot { server: e.server, db: e.db.clone() }, e.sql, mut cmds)
+        }
+        .KeepPast => { s.cfg.keep_queries = !s.cfg.keep_queries; s.save() }
+        .ClearPast(sure) => {
+            if !sure { s.dialog = .ClearPast; return }
+            s.dialog = .NoneOpen
+            s.aside.past = bmsql.past.Past {}
+            s.aside.past_broken = false
+            s.aside.past_error = ""
+            s.search_past()
+            s.store_past(m)
+        }
+        .Snippet(i) => {
+            if i >= s.aside.shelf.list.len() { return }
+            let sql = s.aside.shelf.list[i].sql.clone()
+            let at = s.query()
+            let .Some(_) = at else { let spot = s.current_db(); s.open_text(m, spot, sql, mut cmds); return }
+            s.edit { mut e => e.write_text(sql) }
+            s.edited(mut cmds)
+            let f = s.frame
+            s.show_cursor(f)
+            cmds.focus(editor_id())
+        }
+        .SnippetMenu { i, x, y } => { s.aside.chosen = i; s.x.x = x; s.x.y = y; s.menu = .Snippet }
+        .SnippetOpen(i) => { if i < s.aside.shelf.list.len() { let sql = s.aside.shelf.list[i].sql.clone(); let spot = s.current_db(); s.open_text(m, spot, sql, mut cmds) } }
+        .SnippetNew => {
+            let t = s.snippet_text()
+            if t.trim().len() == 0 || t.len() > bmsql.snippets.MOST_TEXT || s.aside.shelf.list.len() >= bmsql.snippets.MOST { return }
+            s.aside.draft = t
+            s.name_snippet(NONE, "", mut cmds)
+        }
+        .SnippetRename(i) => { if i < s.aside.shelf.list.len() { let n = s.aside.shelf.list[i].name.clone(); s.name_snippet(i, n, mut cmds) } }
+        .SnippetNamed => {
+            let n = s.fields[C_SNIPPET].value.trim().clone()
+            if n.len() == 0 { s.form_error = s.lang.tr("Write a name.", "Escribí un nombre."); return }
+            if bmsql.run.letters(n) > NAME_LETTERS { s.form_error = s.lang.tr("The name can have up to $NAME_LETTERS letters.", "El nombre puede tener hasta $NAME_LETTERS letras."); return }
+            let i = s.aside.chosen
+            if i < s.aside.shelf.list.len() { s.aside.shelf.list[i].name = n } else {
+                s.aside.shelf.list.push(bmsql.snippets.Snippet { name: n, sql: s.aside.draft.clone() })
+                s.scroll[R_SHELF] = BOTTOM
+            }
+            s.aside.draft = ""
+            s.dialog = .NoneOpen
+            s.store_shelf(m)
+        }
+        .SnippetDelete { i, sure } => {
+            if i >= s.aside.shelf.list.len() { return }
+            s.aside.chosen = i
+            if !sure { s.dialog = .DeleteSnippet; return }
+            s.dialog = .NoneOpen
+            let _ = try s.aside.shelf.list.remove(i)
+            s.store_shelf(m)
+        }
+    }
+}

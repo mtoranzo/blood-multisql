@@ -1,0 +1,150 @@
+/// The `USE` of a query. The application moves the tab to that database: the word is never sent to a server, so it works the same on every engine.
+namespace bmsql.sql
+
+/// How a text starts. `rest` is the text with the USE in blanks: every byte and every line stays where it was.
+pub enum Lead { Nothing, Nameless { line: u64 }, To { name: str, rest: str } }
+
+pub struct Offer { pub typed: str, pub bytes: u64 }
+
+/// Whether a server has a database, as far as it was read.
+@derive(Eq) pub enum Found { There(str), Closed(bmsql.catalog.Shut), Own, Missing }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// Past the blanks and the comments that follow `i`.
+priv fn past_comments(s: str, i: u64, engine: Engine) -> u64 {
+    let p = i
+    while p < s.len() {
+        if is_space(s.byte(p)) { p += 1; continue }
+        let end = if starts_comment(s, p, engine) { opaque(s, p, engine) } else { p }
+        if end == p { break }
+        p = end
+    }
+    p
+}
+
+priv fn is_use(s: str, i: u64) -> bool {
+    i + 3 <= s.len() && std.text.ascii_upper_str(s[i..i + 3].clone()) == "USE" && (i == 0 || !is_word_byte(s.byte(i - 1))) && (i + 3 == s.len() || !is_word_byte(s.byte(i + 3)))
+}
+
+/// The character that closes a name that starts with `b`, or 0 if it doesn't open one.
+priv fn closing(b: u8, engine: Engine) -> u8 { if b == '"' || (b == '`' && engine == .MySql) { b } else if b == '[' && engine == .SqlServer { ']' } else { 0 } }
+
+/// The name at `i` and where it ends. Without quotes it goes up to a blank, so that `sales-north` is found too.
+priv fn name_at(s: str, i: u64, engine: Engine) -> (str, u64) {
+    if i >= s.len() { return ("", i) }
+    let z = closing(s.byte(i), engine)
+    if z != 0 {
+        let end = i + 1
+        while end < s.len() { if s.byte(end) == z { if end + 1 < s.len() && s.byte(end + 1) == z { end += 1 } else { break } }; end += 1 }
+        if end >= s.len() { return ("", s.len()) }
+        let one = s[end..end + 1].clone()
+        return (s[i + 1..end].clone().replace("$one$one", one), end + 1)
+    }
+    let end = i
+    while end < s.len() && !is_space(s.byte(end)) && s.byte(end) != ';' && !(starts_comment(s, end, engine) && opaque(s, end, engine) > end) { end += 1 }
+    (s[i..end].clone(), end)
+}
+
+pub fn lead(s: str, engine: Engine) -> Lead {
+    let start = past_comments(s, 0, engine)
+    if !is_use(s, start) { return .Nothing }
+    let from = past_comments(s, start + 3, engine)
+    let (name, end) = name_at(s, from, engine)
+    if name.trim().len() == 0 { return .Nameless { line: 1 + count_lines(s, 0, start) } }
+    let after = past_comments(s, end, engine)
+    if after < s.len() && s.byte(after) == ';' { end = after + 1 }
+    let b = std.text.Builder.new()
+    b.push_str(s[0..start])
+    for i in start..end { b.push_str(if s.byte(i) == '\n' { "\n" } else { " " }) }
+    b.push_str(s[end..s.len()])
+    .To { name, rest: b.finish() }
+}
+
+/// It isn't only comments.
+pub fn says_something(s: str, engine: Engine) -> bool { past_comments(s, 0, engine) < s.len() }
+
+/// Line of a USE that would change the database, wherever it is. The hints of SQL Server and the indexes of MySQL aren't one.
+pub fn use_line(s: str, engine: Engine) -> Option<u64> {
+    let ps = tokens(s, 0, s.len(), engine)
+    for i in 0..ps.len() {
+        if ps[i].up != "USE" { continue }
+        let line = 1 + count_lines(s, 0, ps[i].start)
+        let before = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+        let moves = if engine == .SqlServer { !((before == "(" || before == ",") && one_of(up_at(ps, i + 1), ["HINT", "PLAN"])) }
+            // In the others it isn't reserved, or it means something else: it has to be a statement, or a line of its own.
+            else { before == ";" || (alone(s, ps[i].start) && i + 1 < ps.len() && can_name(ps[i + 1]) && count_lines(s, ps[i].start, ps[i + 1].start) == 0 && (i + 2 >= ps.len() || is_mark(ps, i + 2, ";") || count_lines(s, ps[i + 1].start, ps[i + 2].start) > 0)) }
+        if moves { return .Some(line) }
+    }
+    .None
+}
+
+/// Nothing but blanks before `i` on its line.
+priv fn alone(s: str, i: u64) -> bool { let k = i; while k > 0 && s.byte(k - 1) != '\n' { if !is_space(s.byte(k - 1)) { return false }; k -= 1 }; true }
+
+/// What was typed of the name of a database, if the cursor is where a USE expects it.
+pub fn use_typed(s: str, at: u64, engine: Engine) -> Option<Offer> {
+    if at < s.len() && (is_word_byte(s.byte(at)) || s.byte(at) == ']') { return .None }
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    while i + 3 < at {
+        if !is_use(s, i) || !is_space(s.byte(i + 3)) { i += 1; continue }
+        let from = i + 3
+        while from < at && is_space(s.byte(from)) { from += 1 }
+        let start = i
+        i += 1
+        let t = s[from..at]
+        let z = if t.len() > 0 { closing(t.byte(0), engine) } else { 0 }
+        let typed = if z != 0 { t[1..t.len()].clone() } else { t.clone() }
+        let ended = false
+        for k in 0..typed.len() { let b = typed.byte(k); if (z != 0 && b == z) || (z == 0 && (is_space(b) || b == ';')) { ended = true } }
+        if ended { continue }
+        let .Some((first, _)) = extent(s, start, engine) else { continue }
+        let ps = tokens(s, first, start, engine)
+        let open = ps.len() > 0 && (is_mark(ps, ps.len() - 1, "(") || is_mark(ps, ps.len() - 1, ","))
+        if ps.len() == 0 || (engine != .MySql && alone(s, start) && !open) { return .Some(Offer { typed: std.text.lower(typed), bytes: at - from }) }
+    }
+    .None
+}
+
+/// Databases of a server that answer to what was typed: first those that start with it. The ones that can't be used are seen, and can't be chosen.
+pub fn databases(h: bmsql.explore.Host, typed: str, engine: Engine, lang: bmsql.lang.Lang) -> Vec<Suggestion> {
+    let found: Vec<(u64, Suggestion)> = []
+    for p in h.places {
+        if p.absent { continue }
+        let size = if p.kb is .Some(kb) { bmsql.explore.kb_text(kb, lang) } else { "" }
+        found.push((place_of(typed, p.name), Suggestion { text: p.name.clone(), insert: quote(p.name, engine), detail: size, db: p.name.clone() }))
+    }
+    for c in h.closed { found.push((place_of(typed, c.name), Suggestion { text: c.name.clone(), insert: "", detail: c.why.text(lang), off: true })) }
+    let out: Vec<Suggestion> = []
+    for k in 0..2u64 {
+        let group: Vec<Suggestion> = []
+        for x in found { if x.0 == k { group.push(x.1.clone()) } }
+        group.sort_by { a, b => std.text.cmp(std.text.lower(a.text), std.text.lower(b.text)) }
+        for x in move group { if out.len() < MOST { out.push(move x) } }
+    }
+    out
+}
+
+/// 0 it starts with it, 1 it has it inside.
+priv fn place_of(typed: str, name: str) -> u64 {
+    let n = std.text.lower(name)
+    if n.starts_with(typed) { 0 } else if n.contains(typed) || bmsql.names.level(typed, name) != bmsql.names.NO_MATCH { 1 } else { bmsql.names.NO_MATCH }
+}
+
+/// Looks for a database by its name. The capitals only matter if there are two that differ in them.
+pub fn seek(h: bmsql.explore.Host, name: str, engine: Engine) -> Found {
+    let alike: Vec<Found> = []
+    let wanted = std.text.lower(name)
+    for p in h.places {
+        if p.absent { continue }
+        if p.name == name { return .There(p.name.clone()) }
+        if std.text.lower(p.name) == wanted { alike.push(.There(p.name.clone())) }
+    }
+    for c in h.closed {
+        if c.name == name { return .Closed(c.why) }
+        if std.text.lower(c.name) == wanted { alike.push(.Closed(c.why)) }
+    }
+    if alike.len() == 1 { return alike[0].clone() }
+    if alike.len() == 0 && bmsql.catalog.is_own(engine, wanted) { .Own } else { .Missing }
+}

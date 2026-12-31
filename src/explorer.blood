@@ -1,0 +1,558 @@
+/// "Explore": servers, tree of databases and Properties. The tabs are in `explorer_tabs`.
+namespace bmsql.window
+
+/// Strip with the three spaces, and the room below it.
+const NAV_H: f32 = 41.0
+const SIDE_W: f32 = 300.0
+const TREE_ROW: f32 = 27.0
+const INFO_H: f32 = 94.0
+const OFFLINE_H: f32 = 72.0
+/// Place of the size of each database.
+const SIZE_W: f32 = 76.0
+
+priv fn spaces(s: State, t: Theme, mut v: ui.View<Msg>) {
+    let all: [(bmsql.config.Space, str); 3] = [(.Explore, t.lang.tr("Explore", "Explorar")), (.Run, t.lang.tr("Run on many databases", "Ejecutar en varias bases")), (.Compare, t.lang.tr("Compare structures", "Comparar estructuras"))]
+    let st = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 0.0) })
+    v.row("spaces", ui.Box { h: fixed(36.0), style: st }) { mut v =>
+        for i in 0..all.len() {
+            let selected = s.cfg.space == all[i].0
+            let f = ui.Font.sized(14.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            let w = v.measure_text(all[i].1, f) + 32.0
+            v.stack_at("s", i, ui.Box { w: fixed(w), h: fixed(36.0) }) { mut v =>
+                let id = v.scope_id().child("b")
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, radius: 4.0, text_align: .Some(.Center), pad: ui.Insets { top: 8.0, left: 0.0, right: 0.0, bottom: 8.0 }, focus_for: id })
+                v.button_box("b", all[i].1, .Fill, .Fill, st, .Space(all[i].0))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                if selected { underline(mut v, t, w, 36.0) }
+            }
+        }
+    }
+    rule(mut v, t, "spaces_rule")
+    v.spacer("spaces_gap", fixed(1.0), fixed(NAV_H - 37.0))
+}
+
+/// Line below what is selected.
+priv fn underline(mut v: ui.View<Msg>, t: Theme, w: f32, height: f32) {
+    v.col("line", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        v.spacer("a", fixed(1.0), fixed(height - 2.0))
+        let st = v.style(ui.Style { bg: .Some(t.accent) })
+        v.rect("r", ui.Box { w: fixed(w), h: fixed(2.0), style: st })
+    }
+}
+
+priv fn servers_height(s: State) -> f32 { STRIP + 7.0 + (if s.cfg.servers.len() == 0 { 74.0 } else { std.num.min(s.cfg.servers.len(), if s.height < 760.0 { 4 } else { 8 }).to_f32() * TREE_ROW }) }
+
+/// Servers being looked at that can't be read now.
+fn State.failing(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for sc in s.scopes() { if s.x.hosts[sc.host].error.len() > 0 { out.push(sc.host) } }
+    out
+}
+
+/// Position and height of the tree in the window.
+fn tree_top(s: State) -> f32 { NAV_H + servers_height(s) + GAP + STRIP * 2.0 + 38.0 + 3.0 + (if s.failing().len() > 0 { OFFLINE_H } else { 0.0 }) }
+fn tree_height(s: State) -> f32 { std.num.max(s.height - FOOT_H - INFO_H - 2.0 - tree_top(s), TREE_ROW) }
+
+/// What the tree has really moved: `scroll` can be past the end.
+fn tree_scroll(s: State) -> f32 { std.num.min(s.scroll[R_EXPLORE], std.num.max(s.x.rows.len().to_f32() * TREE_ROW - tree_height(s), 0.0)) }
+
+priv fn explorer(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
+    let sides = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 0.0) })
+    v.row("explorer", ui.Box { h: fixed(height), gap: GAP, style: sides }) { mut v =>
+        let top = servers_height(s)
+        v.col("left", ui.Box { w: fixed(SIDE_W), gap: GAP }) { mut v =>
+            servers(s, t, mut v, top)
+            databases(s, t, mut v, height - top - GAP)
+        }
+        let open = s.with_properties()
+        pages(s, t, mut v, w - SIDE_W - GAP - (if open { SIDE_W + GAP } else { 0.0 }), height)
+        if open { aside(s, t, mut v, height) }
+    }
+}
+
+/// Color of the environment. Next to it there is always its word, or its name for screen readers.
+priv fn dot(mut v: ui.View<Msg>, t: Theme, a: bmsql.config.Environment) {
+    let st = v.style(ui.Style { bg: .Some(environment_color(t, a)), radius: 5.0 })
+    v.rect("dot", ui.Box { w: fixed(10.0), h: fixed(10.0), style: st })
+}
+
+priv fn servers(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    panel(mut v, t, "servers", SIDE_W, height) { mut v =>
+        strip(mut v, t, "t", STRIP) { mut v =>
+            bold(mut v, "t", t.lang.tr("Servers", "Servidores"), t.ink)
+            v.space()
+            button(mut v, t, "add", t.lang.tr("Add…", "Agregar…"), "", .Flat, true, .ServerNew)
+        }
+        rule(mut v, t, "r")
+        if s.cfg.servers.len() == 0 { empty_state(mut v, t, t.lang.tr("Add a server to see its databases.", "Agregá un servidor para ver sus bases."), SIDE_W); return }
+        v.spacer("s", fixed(1.0), fixed(2.0))
+        scroller(mut v, t, "list", s, R_SERVERS, s.cfg.servers.len(), height - STRIP - 7.0, TREE_ROW) { mut v, i =>
+            let x = s.cfg.servers[i]
+            let selected = s.x.list is .None && s.x.server == x.id
+            let h = if s.host(x.id) is .Some(k) { s.x.hosts[k].clone_status() } else { (false, false, false) }
+            let state = if h.0 { t.lang.tr("connecting", "conectando") } else if h.1 { t.lang.tr("no connection", "sin conexión") } else if h.2 { t.lang.tr("available", "disponible") } else { "" }
+            let st = v.style(ui.Style { bg: .Some(if selected { t.sel } else { t.pane }), hover_bg: .Some(if selected { t.sel } else { t.hov }), pad: ui.Insets.xy(8.0, 0.0) })
+            v.row_ix(i, ui.Box { h: fixed(TREE_ROW), align: .Center, gap: 7.0, style: st }) { mut v =>
+                v.on_click(.Explore(.Server(x.id)))
+                v.describe_label(t.lang.tr("Server ${x.name}, ${x.environment.name(t.lang)}${if state.len() > 0 { ", $state" } else { "" }}", "Servidor ${x.name}, ${x.environment.name(t.lang)}${if state.len() > 0 { ", $state" } else { "" }}"))
+                dot(mut v, t, x.environment)
+                cylinder(mut v, "m", x.engine)
+                // The alias gives up its place first.
+                let state_w: f32 = if h.1 { v.measure_text(state, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 22.0 } else { 18.0 }
+                let free = SIDE_W - 2.0 - 16.0 - 10.0 - 21.0 - state_w - 28.0 - 26.0 - 12.0
+                let name_w = std.num.min(v.measure_text(x.name, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 1.0, free)
+                cell(mut v, "n", x.name, name_w, t.ink, ui.FACE_SEMIBOLD, false)
+                if free - name_w > 30.0 { cell(mut v, "a", x.alias, free - name_w, t.dim, ui.FACE_REGULAR, false) }
+                v.space()
+                if h.1 { icon(mut v, t, "x", .Bad); text(mut v, "e", state, t.err) } else if h.0 { icon(mut v, t, "x", .Active) } else if h.2 { icon(mut v, t, "x", .Good) }
+                button_of(mut v, t, "edit", "", t.lang.tr("Edit ${x.name}", "Editar ${x.name}"), "pencil", .Flat, true, 23.0, .ServerEdit(x.id))
+            }
+        }
+    }
+}
+
+/// It is being read, it can't be read, and it was read.
+fn bmsql.explore.Host.clone_status(h: bmsql.explore.Host) -> (bool, bool, bool) { (h.ticket != 0, h.error.len() > 0, h.read) }
+
+/// What the tree shows: all the databases of a server, or those of a list.
+fn State.scope_names(s: State) -> Vec<str> {
+    let out: Vec<str> = [if s.x.server != 0 { s.lang.tr("All the databases of ${s.server_name(s.x.server)}", "Todas las bases de ${s.server_name(s.x.server)}") } else { s.lang.tr("All the databases of a server", "Todas las bases de un servidor") }]
+    for l in s.cfg.lists { out.push(s.lang.tr("Only those of ${l.name} (${l.dbs.len()})", "Solo las de ${l.name} (${l.dbs.len()})")) }
+    out
+}
+
+priv fn databases(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    panel(mut v, t, "databases", SIDE_W, height) { mut v =>
+        strip(mut v, t, "t", STRIP) { mut v =>
+            bold(mut v, "t", t.lang.tr("Databases", "Bases"), t.ink)
+            let kb: u64 = 0
+            for r in s.x.rows { if r is .Db { host, db } { kb += s.x.hosts[host].places[db].kb ?? 0 } }
+            if kb > 0 { text(mut v, "n", t.lang.tr("${bmsql.explore.kb_text(kb, t.lang)} in total", "${bmsql.explore.kb_text(kb, t.lang)} en total"), t.dim) }
+            v.space()
+            if s.x.list is .Some(i) { if s.cfg.environment(s.cfg.lists[i]) is .Some(e) { pill(mut v, t, "p", e) } }
+            else { button(mut v, t, "server", t.lang.tr("View server", "Ver servidor"), "", .Flat, s.x.server != 0, .Explore(.Open(bmsql.explore.Spot { server: s.x.server }))) }
+        }
+        rule(mut v, t, "r")
+        strip(mut v, t, "scope", STRIP) { mut v =>
+            dropdown(mut v, s, t, "d", t.lang.tr("Databases shown", "Bases que se muestran"), .Scope, SIDE_W - 18.0, true, s.scope_names(), if s.x.list is .Some(i) { i + 1 } else { 0 }) { i => Msg.Explore(.Scope(if i == 0 { .None } else { .Some(i - 1) })) }
+        }
+        strip(mut v, t, "search", 38.0) { mut v =>
+            field(mut v, s, t, C_EXPLORE, t.lang.tr("Search databases and objects", "Buscar bases y objetos"), t.lang.tr("Search", "Buscar"), .Fill)
+            dropdown(mut v, s, t, "order", t.lang.tr("Order", "Orden"), .Order, 126.0, true, [t.lang.tr("By name", "Por nombre"), t.lang.tr("By size", "Por tamaño")], if s.x.by_size { 1 } else { 0 }) { i => Msg.Explore(.Order(i == 1)) }
+        }
+        let failing = s.failing()
+        if failing.len() > 0 {
+            let st = v.style(ui.Style { bg: .Some(t.errb), pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("offline", ui.Box { h: fixed(OFFLINE_H), align: .Center, gap: 6.0, style: st }) { mut v =>
+                let h = s.x.hosts[failing[0]]
+                let name = s.server_name(h.id)
+                let who = if failing.len() == 1 { name } else { t.lang.tr("$name and ${failing.len() - 1} more", "$name y ${failing.len() - 1} más") }
+                let retry = t.lang.tr("Retry", "Reintentar")
+                let text_w = SIDE_W - 2.0 - 16.0 - 6.0 - button_width(mut v, retry) + 23.0
+                v.col("text", ui.Box { w: fixed(text_w) }) { mut v => paragraph(mut v, t.err, "p", "${t.lang.tr("No connection with $who.", "Sin conexión con $who.")}${if h.read { t.lang.tr(" This is the last thing read.", " Se ve lo último leído.") } else { "" }}", text_w) }
+                v.describe_live_polite()
+                button(mut v, t, "retry", retry, "", .Plain, true, .Explore(.Retry))
+            }
+        }
+        rule(mut v, t, "r2")
+        tree(s, t, mut v, tree_height(s))
+        rule(mut v, t, "r3")
+        info(s, t, mut v)
+    }
+}
+
+/// Why the tree is empty. Empty if it isn't.
+fn State.tree_text(s: State) -> str {
+    let sc = s.scopes()
+    if sc.len() == 0 { return if s.x.list is .None { s.lang.tr("Choose a server to see its databases.", "Elegí un servidor para ver sus bases.") } else { s.lang.tr("The list has no databases.", "La lista no tiene bases.") } }
+    if s.x.list is .None {
+        let h = s.x.hosts[sc[0].host]
+        if h.places.len() == 0 {
+            if h.ticket != 0 { return s.lang.tr("Reading the databases…", "Leyendo las bases…") }
+            if h.error.len() > 0 { return h.error.clone() }
+            if h.read { return s.lang.tr("There are no databases this user can open.", "No hay bases que este usuario pueda abrir.") }
+        }
+    }
+    if s.x.rows.len() == 0 { s.lang.tr("Nothing matches the search. Objects are only searched in open databases.", "No hay coincidencias. Los objetos solo se buscan en las bases abiertas.") } else { "" }
+}
+
+priv fn tree(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    let empty_text = s.tree_text()
+    if empty_text.len() > 0 { v.col("tree_empty", ui.Box { h: fixed(height) }) { mut v => empty_state(mut v, t, empty_text, SIDE_W) }; return }
+    scroller(mut v, t, "tree", s, R_EXPLORE, s.x.rows.len(), height, TREE_ROW) { mut v, i => tree_row(s, t, mut v, i) }
+}
+
+priv fn tree_row(s: State, t: Theme, mut v: ui.View<Msg>, i: u64) {
+    let r = s.x.rows[i]
+    let grouped = !(s.x.list is .None)
+    let level: f32 = match r { .Server { .. } => 0.0, .Db { .. } => 0.0, .Folder { .. } => 1.0, .Object { .. } => 2.0, .Note { .. } => 1.0 }
+    if grouped { if !(r is .Server { .. }) { level += 1.0 } }
+    let left = 6.0 + level * 15.0
+    let chosen = s.is_chosen(r)
+    let header = r is .Server { .. }
+    let back_color = if chosen { t.sel } else if header { t.sub } else { t.pane }
+    let st = v.style(ui.Style { bg: .Some(back_color), hover_bg: .Some(if chosen { t.sel } else { t.hov }), pad: ui.Insets { left, right: 6.0, top: 0.0, bottom: 0.0 } })
+    // The bar of the scroller takes its place on the right.
+    let w = SIDE_W - 2.0 - 12.0 - left - 6.0
+    v.row_ix(i, ui.Box { h: fixed(TREE_ROW), align: .Center, gap: 6.0, style: st }) { mut v =>
+        if r is .Note { host, db } {
+            let (busy, reason) = if db == NONE { (s.x.hosts[host].ticket != 0, s.x.hosts[host].error.clone()) } else { (s.x.hosts[host].places[db].ticket != 0, s.x.hosts[host].places[db].error.clone()) }
+            cell(mut v, "n", if busy { t.lang.tr("Reading…", "Leyendo…") } else { reason }, w, if busy { t.dim } else { t.err }, ui.FACE_REGULAR, false)
+            return
+        }
+        v.on_click(.Explore(.Row(i)))
+        match r {
+            .Server { host } => {
+                let h = s.x.hosts[host]
+                let x = s.cfg.server(h.id) ?? bmsql.config.Server {}
+                v.describe_label(t.lang.tr("Server ${x.name}", "Servidor ${x.name}"))
+                dot(mut v, t, x.environment)
+                cylinder(mut v, "m", x.engine)
+                cell(mut v, "n", x.name, w - 80.0, t.ink, ui.FACE_SEMIBOLD, false)
+                v.space()
+                if h.error.len() > 0 { icon(mut v, t, "e", .Bad) } else if h.ticket != 0 { icon(mut v, t, "e", .Active) } else if h.read { icon(mut v, t, "e", .Good) }
+            }
+            .Db { host, db } => {
+                let p = s.x.hosts[host].places[db]
+                let size = if p.kb is .Some(kb) { bmsql.explore.kb_text(kb, t.lang) } else { "–" }
+                v.describe_label(t.lang.tr("Database ${p.name}, $size", "Base ${p.name}, $size"))
+                twisty(mut v, t, p.open)
+                database_icon(mut v, t)
+                cell(mut v, "n", p.name, w - 12.0 - 16.0 - SIZE_W - 18.0, t.ink, ui.FACE_REGULAR, false)
+                v.space()
+                sized(mut v, t, size, p.kb ?? 0, s.x.largest)
+            }
+            .Folder { host, db, folder, count } => {
+                let k = bmsql.explore.FOLDERS[folder]
+                v.describe_label("${kind_name(.Some(k), t.lang)}, $count, ${s.x.hosts[host].places[db].name}")
+                twisty(mut v, t, s.is_unfolded(r))
+                folder_icon(mut v, t)
+                cell(mut v, "n", kind_name(.Some(k), t.lang), w - 12.0 - 16.0 - 60.0 - 18.0, t.ink, ui.FACE_REGULAR, false)
+                v.space()
+                text(mut v, "c", bmsql.explore.thousands(count, t.lang), t.dim)
+            }
+            .Object { host, db, entry } => {
+                let p = s.x.hosts[host].places[db]
+                let .Some(c) = p.contents else { return }
+                let e = c.entries[entry]
+                let name = bmsql.catalog.short_name(s.engine_of(s.x.hosts[host].id), e.schema, e.parent, e.name)
+                v.describe_label("${e.kind.name(t.lang)} $name")
+                v.spacer("t", fixed(10.0), fixed(1.0))
+                kind_icon(mut v, t, e.kind)
+                // By size, the size is seen; if not, the rows.
+                let rows = e.kind == .Table && !(e.rows is .None && !s.x.by_size)
+                cell(mut v, "n", name, w - 12.0 - 16.0 - (if rows { SIZE_W } else { 0.0 }) - 18.0, t.ink, ui.FACE_REGULAR, false)
+                v.space()
+                if e.kind == .Table && s.x.by_size { if bmsql.explore.space(e) is .Some(kb) { sized(mut v, t, bmsql.explore.kb_text(kb, t.lang), kb, p.largest) } }
+                else if e.rows is .Some(n) { cell(mut v, "r", bmsql.explore.thousands(n, t.lang), SIZE_W, t.dim, ui.FACE_REGULAR, true) }
+            }
+            _ => {}
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button, clicks } => if button == .Right { .Send(.Explore(.Menu { row: i, x: e.rect.x + e.x, y: e.rect.y + e.y })) }
+            else if button == .Left && clicks == 2 && r is .Object { .. } { .Send(.Explore(.Open(bmsql.explore.spot(s.x.hosts, r)))) }
+            else { .Pass }
+        // A row that listens to the mouse doesn't let the wheel reach the list.
+        .Wheel { dx, dy, .. } => .Send(.Scroll { what: R_EXPLORE, dx, dy: dy + tree_scroll(s) - s.scroll[R_EXPLORE] })
+        _ => .Pass
+    } }
+}
+
+fn State.engine_of(s: State, server: u64) -> bmsql.sql.Engine { if s.cfg.server(server) is .Some(x) { x.engine } else { .SqlServer } }
+
+priv fn twisty(mut v: ui.View<Msg>, t: Theme, open: bool) { v.row("w", ui.Box { w: fixed(10.0), align: .Center, justify: .Center }) { mut v => text_of(mut v, "t", if open { "▾" } else { "▸" }, t.dim, 11.0, ui.FACE_REGULAR) } }
+
+/// Size with a bar behind it, relative to the largest.
+priv fn sized(mut v: ui.View<Msg>, t: Theme, size: str, kb: u64, largest: u64) {
+    v.stack("z", ui.Box { w: fixed(SIZE_W), h: fixed(20.0) }) { mut v =>
+        if largest > 0 && kb > 0 {
+            v.row("b", ui.Box { h: .Fill }) { mut v =>
+                v.space()
+                let st = v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.22)), radius: 2.0 })
+                v.rect("r", ui.Box { w: fixed(std.num.max(SIZE_W * (kb.to_f64() / largest.to_f64()).to_f32(), 2.0)), h: fixed(20.0), style: st })
+            }
+        }
+        cell(mut v, "t", size, SIZE_W - 4.0, t.dim, ui.FACE_REGULAR, true)
+    }
+}
+
+// ---- Icons. The ones of Windows don't tell apart a table, a view or a procedure.
+
+priv fn p(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// Lines that go through the points.
+priv fn path(mut c: ui.canvas.Ctx, points: Vec<(f32, f32)>, ink: ui.Color) { for i in 1..points.len() { c.line(p(points[i - 1].0, points[i - 1].1), p(points[i].0, points[i].1), ui.canvas.StrokeStyle { width: 1.2, ink }) } }
+
+priv fn database_icon(mut v: ui.View<Msg>, t: Theme) {
+    let ink = t.warn
+    v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.2, ink }
+        c.quad_bezier(p(2.5, 4.0), p(8.0, 0.8), p(13.5, 4.0), st)
+        for y in [4.0f32, 8.0, 12.0] { c.quad_bezier(p(2.5, y), p(8.0, y + 3.2), p(13.5, y), st) }
+        c.line(p(2.5, 4.0), p(2.5, 12.0), st)
+        c.line(p(13.5, 4.0), p(13.5, 12.0), st)
+    }
+}
+
+priv fn folder_icon(mut v: ui.View<Msg>, t: Theme) {
+    let ink = t.dim
+    v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c => path(mut c, [(1.5, 13.0), (1.5, 3.0), (6.0, 3.0), (7.5, 5.0), (14.5, 5.0), (14.5, 13.0), (1.5, 13.0)], ink) }
+}
+
+priv fn kind_icon(mut v: ui.View<Msg>, t: Theme, k: bmsql.schema.Kind) {
+    match k {
+        .Table => {
+            let ink = t.accent
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                path(mut c, [(1.5, 2.5), (14.5, 2.5), (14.5, 13.5), (1.5, 13.5), (1.5, 2.5)], ink)
+                path(mut c, [(1.5, 6.0), (14.5, 6.0)], ink)
+                path(mut c, [(1.5, 9.7), (14.5, 9.7)], ink)
+                path(mut c, [(6.0, 6.0), (6.0, 13.5)], ink)
+            }
+        }
+        .View => {
+            let ink = t.ok
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                let st = ui.canvas.StrokeStyle { width: 1.2, ink }
+                c.quad_bezier(p(1.0, 8.0), p(8.0, 0.8), p(15.0, 8.0), st)
+                c.quad_bezier(p(1.0, 8.0), p(8.0, 15.2), p(15.0, 8.0), st)
+                c.arc(p(8.0, 8.0), 2.0, 0.0, 6.2832, st)
+            }
+        }
+        .Procedure => {
+            let ink = t.kw
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                path(mut c, [(1.5, 2.5), (14.5, 2.5), (14.5, 13.5), (1.5, 13.5), (1.5, 2.5)], ink)
+                path(mut c, [(4.5, 5.5), (7.0, 8.0), (4.5, 10.5)], ink)
+                path(mut c, [(8.5, 10.5), (11.5, 10.5)], ink)
+            }
+        }
+        .Trigger => {
+            let ink = t.str_c
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c => path(mut c, [(9.5, 1.5), (3.5, 9.0), (7.5, 9.0), (6.5, 14.5), (12.5, 7.0), (8.5, 7.0), (9.5, 1.5)], ink) }
+        }
+        _ => v.row("i", ui.Box { w: fixed(16.0), h: fixed(16.0), align: .Center, justify: .Center }) { mut v => text_of(mut v, "t", "ƒ", t.num, 14.0, ui.FACE_SEMIBOLD) }
+    }
+}
+
+// ---- What is chosen
+
+/// Most important facts of what is chosen in the tree.
+priv fn info(s: State, t: Theme, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(10.0, 6.0) })
+    v.col("info", ui.Box { h: fixed(INFO_H), style: st }) { mut v =>
+        let c = s.x.chosen
+        let w = SIDE_W - 22.0
+        let .Some(p) = s.place(c) else { return }
+        let label: f32 = 92.0
+        if c.item is .Some(x) {
+            cell(mut v, "n", bmsql.catalog.short_name(s.engine_of(c.server), x.schema, x.parent, x.name), w, t.ink, ui.FACE_SEMIBOLD, false)
+            if x.kind == .Table {
+                let e = s.entry_of(c)
+                let total: Option<u64> = if e is .Some(k) { bmsql.explore.space(k) } else { .None }
+                let index: u64 = if e is .Some(k) { k.index_kb ?? 0 } else { 0 }
+                fact(mut v, t, "a", t.lang.tr("Size", "Tamaño"), if total is .Some(kb) { t.lang.tr("${bmsql.explore.kb_text(kb, t.lang)} (indexes: ${bmsql.explore.kb_text(index, t.lang)})", "${bmsql.explore.kb_text(kb, t.lang)} (índices: ${bmsql.explore.kb_text(index, t.lang)})") } else { unavailable(t) }, label, w, t.ink)
+                fact(mut v, t, "b", t.lang.tr("Rows", "Filas"), s.rows_text(c), label, w, t.ink)
+            } else { fact(mut v, t, "a", t.lang.tr("Type", "Tipo"), t.lang.tr("${x.kind.name(t.lang)}, takes no space of its own", "${x.kind.name(t.lang)}, no ocupa espacio propio"), label, w, t.ink) }
+            fact(mut v, t, "c", t.lang.tr("Database", "Base"), c.db, label, w, t.ink)
+            return
+        }
+        cell(mut v, "n", p.name, w, t.ink, ui.FACE_SEMIBOLD, false)
+        let log = if p.log_kb is .Some(kb) { t.lang.tr(" (log: ${bmsql.explore.kb_text(kb, t.lang)})", " (registro: ${bmsql.explore.kb_text(kb, t.lang)})") } else { "" }
+        fact(mut v, t, "a", t.lang.tr("Size", "Tamaño"), if p.kb is .Some(kb) { "${bmsql.explore.kb_text(kb, t.lang)}$log" } else { unavailable(t) }, label, w, t.ink)
+        fact(mut v, t, "b", t.lang.tr("Last backup", "Último backup"), bmsql.explore.backup_text(p.backup, t.lang), label, w, if bmsql.explore.stale(p.backup) { t.warn } else { t.ink })
+        fact(mut v, t, "c", t.lang.tr("Permissions", "Permisos"), if p.contents is .Some(k) { permissions_text(k.permissions, t.lang) } else { "–" }, label, w, t.ink)
+    }
+}
+
+priv fn unavailable(t: Theme) -> str { t.lang.tr("not available", "no disponible") }
+
+priv fn size_or(t: Theme, kb: Option<u64>) -> str { if kb is .Some(k) { bmsql.explore.kb_text(k, t.lang) } else { unavailable(t) } }
+
+/// The same in a table, where a dash is enough.
+priv fn short_size(t: Theme, kb: Option<u64>) -> str { if kb is .Some(k) { bmsql.explore.kb_text(k, t.lang) } else { "–" } }
+
+/// What is known of an object in the contents of its database.
+fn State.entry_of(s: State, spot: bmsql.explore.Spot) -> Option<bmsql.catalog.Entry> {
+    if spot.item is .Some(x) { if s.place(spot) is .Some(p) { if bmsql.explore.entry(p, x) is .Some(i) { if p.contents is .Some(c) { return .Some(c.entries[i].clone()) } } } }
+    .None
+}
+
+/// Rows of a table. Only SQL Server counts them; the others estimate.
+fn State.rows_text(s: State, spot: bmsql.explore.Spot) -> str {
+    let e = s.entry_of(spot)
+    let n: Option<u64> = if e is .Some(x) { x.rows } else { .None }
+    if n is .Some(k) { let t = bmsql.explore.thousands(k, s.lang); if s.engine_of(spot.server) == .SqlServer { t } else { s.lang.tr("about $t", "unas $t") } } else { s.lang.tr("not available", "no disponible") }
+}
+
+/// Line of Properties: a title, a value with its name, or a text.
+priv enum Fact { Head(str), Pair { name: str, value: str, tone: Shade }, Note(str) }
+/// Color of a value, by its meaning.
+@derive(Copy, Eq) priv enum Shade { Ink, Dim, Ok, Warn, Err, Environment }
+
+priv fn pair(name: str, value: str) -> Fact { .Pair { name: name.clone(), value: value.clone(), tone: .Ink } }
+
+fn State.facts_of(s: State, t: Theme) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    let c = s.x.chosen
+    let missing = unavailable(t)
+    let x = s.cfg.server(c.server) ?? bmsql.config.Server {}
+    let host = if s.host(c.server) is .Some(h) { s.x.hosts[h].clone_status() } else { (false, false, false) }
+    let version = if s.host(c.server) is .Some(h) { s.x.hosts[h].version.clone() } else { "" }
+    if c.item is .Some(o) {
+        let e = s.entry_of(c)
+        let d = s.detail_of(c)
+        if o.kind == .Table {
+            let data: Option<u64> = if e is .Some(k) { k.data_kb } else { .None }
+            let index: Option<u64> = if e is .Some(k) { k.index_kb } else { .None }
+            let total: Option<u64> = if e is .Some(k) { bmsql.explore.space(k) } else { .None }
+            out.push(.Head(t.lang.tr("Space", "Espacio")))
+            out.push(pair(t.lang.tr("Rows", "Filas"), s.rows_text(c)))
+            out.push(pair(t.lang.tr("Total size", "Tamaño total"), size_or(t, total)))
+            out.push(pair(t.lang.tr("Data", "Datos"), size_or(t, data)))
+            out.push(pair(t.lang.tr("Indexes", "Índices"), size_or(t, index)))
+            let part = missing.clone()
+            if s.place(c) is .Some(q) { if total is .Some(a) { if q.kb is .Some(b) { if b > 0 { let k = a * 100 / b; part = if k == 0 && a > 0 { t.lang.tr("less than 1%", "menos de 1 %") } else { t.lang.tr("$k%", "$k %") } } } } }
+            out.push(pair(t.lang.tr("Part of the database", "Parte de la base"), part))
+        }
+        if d is .Some(k) {
+            if k.error.len() > 0 { out.push(.Note(k.error.clone())) }
+            else if k.detail is .Some(a) {
+                if o.kind == .Table {
+                    out.push(.Head(t.lang.tr("Structure", "Estructura")))
+                    let primary = missing.clone()
+                    let bare = false
+                    if a.indexes is .Some(l) { primary = t.lang.tr("none", "no tiene"); bare = true; for i in l { if i.primary { primary = std.text.join(i.columns, ", "); bare = false } } }
+                    out.push(.Pair { name: t.lang.tr("Primary key", "Clave primaria"), value: primary, tone: if bare { .Warn } else { .Ink } })
+                    out.push(pair(t.lang.tr("Indexes", "Índices"), if a.indexes is .Some(l) { "${l.len()}" } else { missing.clone() }))
+                    out.push(pair(t.lang.tr("Points to", "Apunta a"), related(a, true, t)))
+                    out.push(pair(t.lang.tr("Used by", "La usan"), related(a, false, t)))
+                }
+                if a.columns.len() > 0 {
+                    out.push(.Head(t.lang.tr("Columns (${a.columns.len()})", "Columnas (${a.columns.len()})")))
+                    for q in a.columns { out.push(pair(q.name, "${q.kind}${if q.nullable { t.lang.tr(", nullable", ", admite nulos") } else { "" }}")) }
+                }
+                if o.kind != .Table { out.push(.Head(t.lang.tr("Space", "Espacio"))); out.push(pair(t.lang.tr("Own space", "Espacio propio"), t.lang.tr("none", "no ocupa"))) }
+            } else { out.push(.Note(t.lang.tr("Reading…", "Leyendo…"))) }
+        }
+    } else if s.place(c) is .Some(q) {
+        out.push(.Head(t.lang.tr("Space", "Espacio")))
+        out.push(pair(t.lang.tr("Size", "Tamaño"), size_or(t, q.kb)))
+        out.push(pair(t.lang.tr("Log", "Registro"), size_or(t, q.log_kb)))
+        if q.contents is .Some(k) {
+            let big = t.lang.tr("none", "ninguna")
+            for i in q.by_size { if k.entries[i].kind == .Table { big = missing.clone(); if bmsql.explore.space(k.entries[i]) is .Some(kb) { big = "${bmsql.catalog.short_name(x.engine, k.entries[i].schema, "", k.entries[i].name)}, ${bmsql.explore.kb_text(kb, t.lang)}" }; break } }
+            out.push(pair(t.lang.tr("Largest table", "Tabla más grande"), big))
+            out.push(.Head(t.lang.tr("Contents", "Contenido")))
+            for f in bmsql.explore.FOLDERS { let n: u64 = 0; for e in k.entries { if e.kind == f { n += 1 } }; if n > 0 || f != .Trigger { out.push(pair(kind_name(.Some(f), t.lang), bmsql.explore.thousands(n, t.lang))) } }
+        } else { out.push(.Note(if q.ticket != 0 { t.lang.tr("Reading…", "Leyendo…") } else { q.error.clone() })) }
+        out.push(.Head(t.lang.tr("Activity", "Actividad")))
+        out.push(.Pair { name: t.lang.tr("Last backup", "Último backup"), value: bmsql.explore.backup_text(q.backup, t.lang), tone: if bmsql.explore.stale(q.backup) { .Warn } else { .Ink } })
+        if q.contents is .Some(k) {
+            out.push(pair(t.lang.tr("Active connections", "Conexiones activas"), if k.connections is .Some(n) { "$n" } else { missing.clone() }))
+            out.push(pair(t.lang.tr("Permissions", "Permisos"), permissions_text(k.permissions, t.lang)))
+        }
+    } else if s.host(c.server) is .Some(h) {
+        if s.x.hosts[h].read {
+            let (n, kb, old) = bmsql.explore.totals(s.x.hosts[h])
+            out.push(.Head(t.lang.tr("Contents", "Contenido")))
+            out.push(pair(t.lang.tr("Databases", "Bases"), "$n"))
+            out.push(pair(t.lang.tr("Space used", "Espacio usado"), bmsql.explore.kb_text(kb, t.lang)))
+            out.push(.Pair { name: t.lang.tr("No backup in 48 h", "Sin backup en 48 h"), value: if old is .Some(k) { "$k" } else { missing.clone() }, tone: if (old ?? 0) > 0 { .Warn } else { .Ink } })
+        }
+        if s.x.hosts[h].error.len() > 0 { out.push(.Note(s.x.hosts[h].error.clone())) }
+    }
+    out.push(.Head(t.lang.tr("Location", "Ubicación")))
+    if !(c.item is .None) { out.push(pair(t.lang.tr("Database", "Base"), c.db)) }
+    out.push(pair(t.lang.tr("Server", "Servidor"), x.name))
+    out.push(pair(t.lang.tr("Engine", "Motor"), if version.len() > 0 { version } else { x.engine.name() }))
+    out.push(.Pair { name: t.lang.tr("Environment", "Ambiente"), value: x.environment.name(t.lang), tone: .Environment })
+    if host.1 { out.push(.Pair { name: t.lang.tr("Status", "Estado"), value: t.lang.tr("no connection", "sin conexión"), tone: .Err }) } else if host.2 { out.push(.Pair { name: t.lang.tr("Status", "Estado"), value: t.lang.tr("available", "disponible"), tone: .Ok }) }
+    out
+}
+
+/// Tables related to one, without repeating them.
+priv fn related(d: bmsql.catalog.Detail, out: bool, t: Theme) -> str {
+    let .Some(l) = d.relations else { return unavailable(t) }
+    let names: Vec<str> = []
+    for r in l { if r.out == out { let known = false; for n in names { if n == r.other { known = true } }; if !known { names.push(r.other.clone()) } } }
+    if names.len() == 0 { t.lang.tr("none", "ninguna") } else { std.text.join(names, ", ") }
+}
+
+priv fn properties(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    let c = s.x.chosen
+    if c.server == 0 { empty_state(mut v, t, t.lang.tr("Choose something in the tree.", "Elegí algo del árbol."), SIDE_W); return }
+    let head = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("head", ui.Box { h: fixed(38.0), align: .Center, gap: 8.0, style: head }) { mut v =>
+        let (name, kind) = if c.item is .Some(x) { (bmsql.catalog.short_name(s.engine_of(c.server), x.schema, x.parent, x.name), std.text.lower(x.kind.name(t.lang))) } else if c.db.len() > 0 { (c.db.clone(), t.lang.tr("database", "base")) } else { (s.server_name(c.server), t.lang.tr("server", "servidor")) }
+        if c.item is .Some(x) { kind_icon(mut v, t, x.kind) } else if c.db.len() > 0 { database_icon(mut v, t) } else { cylinder(mut v, "m", s.engine_of(c.server)) }
+        let kind_w = v.measure_text(kind, ui.Font.sized(13.0, ui.FACE_REGULAR))
+        cell(mut v, "n", name, SIDE_W - 68.0 - kind_w, t.ink, ui.FACE_SEMIBOLD, false)
+        v.space()
+        text(mut v, "k", kind, t.dim)
+    }
+    v.row("open", ui.Box { h: fixed(38.0), style: head }) { mut v => button(mut v, t, "b", t.lang.tr("Open detail", "Abrir detalle"), "", .Plain, true, .Explore(.Open(c.clone()))) }
+    rule(mut v, t, "r2")
+    let lines: Vec<Fact> = []
+    // A long text takes as many lines as it needs.
+    for f in move s.facts_of(t) { if f is .Note(x) { for q in wrap_text(x, 40) { lines.push(.Note(x[q.0..q.1].clone())) } } else { lines.push(f.clone()) } }
+    scroller(mut v, t, "facts", s, R_PROPS, lines.len(), height - 38.0 * 2.0 - 1.0, 24.0) { mut v, i =>
+        let st = v.style(ui.Style { bg: .Some(if lines[i] is .Head(_) { t.sub } else { t.pane }), pad: ui.Insets.xy(10.0, 0.0) })
+        v.row_ix(i, ui.Box { h: fixed(24.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+            let w = SIDE_W - 2.0 - 12.0 - 20.0
+            match lines[i] {
+                .Head(x) => cell(mut v, "h", x, w, t.ink, ui.FACE_SEMIBOLD, false)
+                .Note(x) => cell(mut v, "n", x, w, t.dim, ui.FACE_REGULAR, false)
+                .Pair { name, value, tone } => {
+                    let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    // The value has what the name leaves, and the name at least a third.
+                    let a = std.num.max(std.num.min(v.measure_text(name, f) + 1.0, w - 6.0 - v.measure_text(value, f) - 1.0), std.num.min(v.measure_text(name, f) + 1.0, w * 0.5))
+                    let e = s.environment_of(c.server)
+                    cell(mut v, "a", name, a, t.dim, ui.FACE_REGULAR, false)
+                    cell(mut v, "b", value, w - a - 6.0, match tone { .Ink => t.ink, .Dim => t.dim, .Ok => t.ok, .Warn => t.warn, .Err => t.err, .Environment => environment_color(t, e) }, ui.FACE_REGULAR, true)
+                }
+            }
+        }
+    }
+}
+
+const SEPARATOR_H: f32 = 9.0
+const GENERATED: [bmsql.sql.Template; 5] = [.Select, .Insert, .Update, .Delete, .Create]
+
+priv fn separator(mut v: ui.View<Msg>, t: Theme, key: str) { v.col(key, ui.Box { h: fixed(SEPARATOR_H), justify: .Center }) { mut v => rule(mut v, t, "r") } }
+
+/// Menu of the tree, where it was asked for.
+priv fn tree_menu(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let c = s.x.chosen
+    let w: f32 = 260.0
+    let db = c.db.len() > 0
+    let x = clamp(s.x.x, 0.0, width - w - 8.0)
+    let kind: Option<bmsql.schema.Kind> = if c.item is .Some(i) { .Some(i.kind) } else { .None }
+    let table = kind == .Some(.Table)
+    // A procedure isn't for querying.
+    let query = db && (kind is .None || table || kind == .Some(.View))
+    let entries = (if db { 4.0 } else { 2.0 }) + (if query { 1.0 } else { 0.0 }) + (if table { 5.0 } else { 0.0 })
+    let y = clamp(s.x.y, 0.0, std.num.max(height - entries * 30.0 - (if table { 2.0 } else if db { 1.0 } else { 0.0 }) * SEPARATOR_H - 14.0, 0.0))
+    v.row("tree_menu", ui.Box { h: fixed(y) }) { mut v =>
+        v.spacer("x", fixed(x), fixed(1.0))
+        v.col("c", ui.Box { w: fixed(w), h: fixed(y) }) { mut v =>
+            v.spacer("y", fixed(1.0), fixed(y))
+            popup(mut v, t, "menu", w) { mut v =>
+                menu_entry(mut v, t, "open", if !(c.item is .None) { t.lang.tr("Open", "Abrir") } else if db { t.lang.tr("View size and tables", "Ver tamaño y tablas") } else { t.lang.tr("View server", "Ver servidor") }, "", true, .Explore(.Open(c.clone())))
+                if query { menu_entry(mut v, t, "query", t.lang.tr("New query", "Nueva consulta"), "", true, .Query(.New(bmsql.explore.Spot { server: c.server, db: c.db.clone(), item: c.item.clone() }))) }
+                if table {
+                    separator(mut v, t, "s1")
+                    for k in GENERATED { menu_entry(mut v, t, "g${k.word()}", t.lang.tr("Generate ${k.word()}", "Generar ${k.word()}"), "", true, .Query(.Make { spot: bmsql.explore.Spot { server: c.server, db: c.db.clone(), item: c.item.clone() }, kind: k })) }
+                }
+                if db {
+                    separator(mut v, t, "s2")
+                    menu_entry(mut v, t, "compare", t.lang.tr("Compare with other databases", "Comparar con otras bases"), "", true, .CompareSpot(c.clone()))
+                    menu_entry(mut v, t, "run", t.lang.tr("Run on many databases", "Ejecutar en varias bases"), "", !s.running, .Explore(.RunOn(c.clone())))
+                }
+                menu_entry(mut v, t, "refresh", t.lang.tr("Refresh", "Actualizar"), if s.query() is .None { "F5" } else { "" }, true, .Explore(.Refresh(c.clone())))
+            }
+        }
+    }
+}

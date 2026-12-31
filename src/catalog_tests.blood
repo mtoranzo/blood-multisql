@@ -1,0 +1,46 @@
+namespace bmsql.catalog
+
+test "names and texts can't leave their quotes" {
+    assert quoted(.SqlServer, "a]b") == "[a]]b]" && quoted(.Postgres, "a\"b") == "\"a\"\"b\"" && quoted(.MySql, "a`b") == "`a``b`"
+    assert literal(.SqlServer, "it's") == "N'it''s'" && literal(.Postgres, "it's") == "'it''s'" && literal(.MySql, "a\\'") == "'a\\\\'''"
+    // The name goes first between brackets and then inside a text.
+    assert object_id("dbo", "it's]") == "OBJECT_ID(N'[dbo].[it''s]]]')"
+}
+
+test "asks for one row more than it shows" {
+    assert rows_sql(.SqlServer, "dbo", "a", 50) == "SELECT TOP (51) * FROM [dbo].[a]"
+    assert rows_sql(.Postgres, "public", "a", 50) == "SELECT * FROM \"public\".\"a\" LIMIT 51" && rows_sql(.MySql, "", "a", 50) == "SELECT * FROM `a` LIMIT 51"
+}
+
+test "the schema is only written when it isn't the usual one" {
+    assert short_name(.SqlServer, "dbo", "", "a") == "a" && short_name(.SqlServer, "sales", "", "a") == "sales.a" && short_name(.Postgres, "public", "t", "a") == "t.a"
+}
+
+test "without permission to see sizes or backups, the databases are listed all the same" {
+    let a = databases(["x", "y"], [["x", "2048", "1024"], ["other", "1", "1"]], .Some([["x", "3"]]))
+    assert a.len() == 2 && a[0].kb == .Some(2048) && a[0].log_kb == .Some(1024) && a[0].backup == .Ago { hours: 3 }
+    assert a[1].kb is .None && a[1].backup == .Never
+    let b = databases(["x"], [["x", "10", "NULL"]], .None)
+    assert b[0].kb == .Some(10) && b[0].log_kb is .None && b[0].backup == .Unknown
+}
+
+test "each table gets its own space" {
+    let items: Vec<bmsql.schema.Item> = []
+    for x in [("dbo", "a"), ("sales", "a")] { items.push(bmsql.schema.Item { kind: .Table, schema: x.0.clone(), parent: "", name: x.1.clone(), detail: "" }) }
+    items.push(bmsql.schema.Item { kind: .Trigger, schema: "sales", parent: "t", name: "a", detail: "" })
+    let e = with_space(items, [["sales", "a", "7", "16", "8"]])
+    assert e[0].rows is .None && e[1].rows == .Some(7) && e[1].data_kb == .Some(16) && e[1].index_kb == .Some(8) && e[2].rows is .None && e[2].parent == "t"
+}
+
+test "indexes and relations gather their columns" {
+    let i = indexes([["pk", "1", "1", "16", "a"], ["pk", "1", "1", "16", "b"], ["ix", "0", "0", "NULL", "b"], ["cs", "0", "0", "8", "NULL"]])
+    assert i.len() == 3 && i[0].columns == ["a", "b"] && i[0].primary && !i[1].unique && i[1].kb is .None && i[2].columns.len() == 0
+    let r = relations([["f", "1", "dbo", "t", "a", "x"], ["f", "1", "dbo", "t", "b", "y"], ["f", "0", "sales", "u", "x", "a"]], .SqlServer)
+    assert r.len() == 2 && r[0].out && r[0].other == "t" && r[0].columns == ["a", "b"] && r[0].other_columns == ["x", "y"] && !r[1].out && r[1].other == "sales.u"
+}
+
+test "the databases that can't be used say why" {
+    let v = closed([["a", "0"], ["b", "6"], ["c", "1"]])
+    assert v.len() == 3 && v[0].why == .Denied && v[1].why == .Offline && v[2].why == .Unready && v[1].why.text(.Es) == "Fuera de línea"
+    assert is_own(.SqlServer, "master") && !is_own(.Postgres, "master") && is_own(.MySql, "mysql")
+}

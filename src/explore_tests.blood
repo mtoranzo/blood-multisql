@@ -1,0 +1,92 @@
+namespace bmsql.explore
+
+priv fn table(schema: str, name: str, kb: u64) -> bmsql.catalog.Entry { bmsql.catalog.Entry { kind: .Table, schema: schema.clone(), parent: "", name: name.clone(), rows: .Some(1), data_kb: .Some(kb), index_kb: .Some(0) } }
+
+/// Two servers: the first with databases `Beta` and `alpha`, and in `alpha` two tables and a procedure.
+priv fn sample() -> Vec<Host> {
+    let a = Host { id: 1 }
+    a.update(bmsql.catalog.Server { version: "", dbs: [bmsql.catalog.Db { name: "Beta", kb: .Some(500), backup: .Never }, bmsql.catalog.Db { name: "alpha", kb: .Some(100), backup: .Ago { hours: 48 } }] })
+    a.places[1].update(bmsql.catalog.Contents { entries: [table("sales", "orders", 80), table("dbo", "Customers", 10), bmsql.catalog.Entry { kind: .Procedure, schema: "dbo", parent: "", name: "total" }] })
+    let b = Host { id: 2 }
+    let out: Vec<Host> = [move a, move b]
+    out
+}
+
+priv fn all() -> Vec<Scope> { [Scope { host: 0, names: .None }] }
+
+test "the tree is ordered by name or by size" {
+    let h = sample()
+    assert rows(h, all(), false, "", false) == [.Db { host: 0, db: 1 }, .Db { host: 0, db: 0 }]
+    assert rows(h, all(), false, "", true) == [.Db { host: 0, db: 0 }, .Db { host: 0, db: 1 }]
+    h[0].places[1].open = true
+    // Customers goes before sales.orders; by size, after. Procedures are closed, and there are no triggers.
+    assert rows(h, all(), false, "", false)[0..6] == [.Db { host: 0, db: 1 }, .Folder { host: 0, db: 1, folder: 0, count: 2 }, .Object { host: 0, db: 1, entry: 1 }, .Object { host: 0, db: 1, entry: 0 }, .Folder { host: 0, db: 1, folder: 1, count: 0 }, .Folder { host: 0, db: 1, folder: 2, count: 1 }]
+    let z = rows(h, all(), false, "", true)
+    assert z.len() == 8 && z[3] == .Object { host: 0, db: 1, entry: 0 } && h[0].places[1].largest == 80
+}
+
+test "the search finds databases, and objects of those that are open" {
+    let h = sample()
+    assert rows(h, all(), false, "BET", false) == [.Db { host: 0, db: 0 }]
+    assert rows(h, all(), false, "total", false).len() == 0
+    h[0].places[1].open = true
+    // The folder of what was found is shown open.
+    assert rows(h, all(), false, "total", false) == [.Db { host: 0, db: 1 }, .Folder { host: 0, db: 1, folder: 2, count: 1 }, .Object { host: 0, db: 1, entry: 2 }]
+}
+
+test "with a list, only its databases, by server" {
+    let h = sample()
+    let _ = h[1].ensure("gone")
+    h[1].error = "offline"
+    let scopes: Vec<Scope> = [Scope { host: 0, names: .Some(["Beta"]) }, Scope { host: 1, names: .Some(["gone"]) }]
+    assert rows(h, scopes, true, "", false) == [.Server { host: 0 }, .Db { host: 0, db: 0 }, .Server { host: 1 }, .Db { host: 1, db: 0 }]
+    // Out of the list, a database the server doesn't mention isn't shown.
+    h[1].update(bmsql.catalog.Server { version: "v", dbs: [] })
+    assert h[1].places.len() == 1 && rows(h, [Scope { host: 1, names: .None }], false, "", false).len() == 0
+}
+
+test "what is being read, or couldn't be, is said below" {
+    let h = sample()
+    h[0].places[0].open = true
+    assert rows(h, all(), false, "", true)[0..2] == [.Db { host: 0, db: 0 }, .Note { host: 0, db: 0 }]
+    h[1].ticket = 5
+    assert rows(h, [Scope { host: 1, names: .None }], false, "", false) == [.Note { host: 1, db: NONE }]
+}
+
+test "reading a server again keeps what was open and what was chosen" {
+    let h = sample()
+    h[0].places[1].open = true
+    let s = spot(h, .Object { host: 0, db: 1, entry: 2 })
+    h[0].update(bmsql.catalog.Server { version: "", dbs: [bmsql.catalog.Db { name: "new" }, bmsql.catalog.Db { name: "alpha", kb: .Some(7) }] })
+    assert find(h, s) == .Some((0, 1)) && h[0].places[1].open && h[0].places[1].kb == .Some(7) && h[0].places.len() == 2
+    assert s.item == .Some(Item { kind: .Procedure, schema: "dbo", parent: "", name: "total" })
+    if s.item is .Some(x) { assert entry(h[0].places[1], x) == .Some(2) }
+}
+
+test "backups older than two days are pointed out, and the unknown ones aren't" {
+    assert stale(.Never) && stale(.Ago { hours: 49 }) && !stale(.Ago { hours: 48 }) && !stale(.Unknown)
+    assert totals(sample()[0]) == (2, 600, .Some(1))
+    let h = Host { id: 1 }
+    h.update(bmsql.catalog.Server { version: "", dbs: [bmsql.catalog.Db { name: "x" }] })
+    assert totals(h) == (1, 0, .None)
+    assert backup_text(.Unknown, .Es) == "no disponible" && backup_text(.Never, .En) == "none recorded"
+}
+
+test "sizes and numbers are read as in each language" {
+    assert kb_text(900, .En) == "900 KB" && kb_text(2048, .En) == "2 MB" && kb_text(2831156, .Es) == "2,7 GB" && kb_text(2831156, .En) == "2.7 GB" && kb_text(1610612736, .En) == "1.5 TB"
+    assert thousands(0, .En) == "0" && thousands(999, .En) == "999" && thousands(1284330, .En) == "1,284,330" && thousands(48210, .Es) == "48.210"
+}
+
+test "500 databases and 5,000 objects are ordered without being noticed" {
+    let h = Host { id: 1 }
+    let dbs: Vec<bmsql.catalog.Db> = []
+    for i in 0..500u64 { dbs.push(bmsql.catalog.Db { name: "customer_$i", kb: .Some(i) }) }
+    h.update(bmsql.catalog.Server { version: "", dbs: move dbs })
+    let entries: Vec<bmsql.catalog.Entry> = []
+    for i in 0..5000u64 { entries.push(table("dbo", "table_$i", i)) }
+    h.places[3].update(bmsql.catalog.Contents { entries: move entries })
+    h.places[3].open = true
+    let hosts: Vec<Host> = [move h]
+    let r = rows(hosts, all(), false, "", true)
+    assert r.len() == 500 + 4 + 5000 && rows(hosts, all(), false, "table_4999", false).len() == 3
+}

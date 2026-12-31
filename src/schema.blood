@@ -1,15 +1,10 @@
-/// Structure of a database: tables, views, columns and routines. Used to compare databases and to complete names in the editor.
+/// Names in a database: tables, views, columns and routines. Used to complete them in the editor and in the tree of the explorer; comparing is in `bmsql.definition` and `bmsql.compare`.
 namespace bmsql.schema
 
 @derive(Copy, Eq) pub enum Kind { Table, View, Column, Procedure, Function, Trigger }
 
-/// `parent` is the table of a column or trigger. `detail` is the type of a column; for the rest, a fingerprint of its definition.
+/// `parent` is the table of a column or trigger. `detail` is the type of a column.
 pub struct Item { pub kind: Kind, pub schema: str, pub parent: str, pub name: str, pub detail: str }
-
-@derive(Copy, Eq) pub enum What { Missing, Extra, Different }
-
-/// `before` is the detail in the reference and `now` the one in the compared database.
-pub struct Change { pub what: What, pub item: Item, pub before: str, pub now: str }
 
 const MAX_ITEMS: u64 = 200000
 
@@ -25,33 +20,32 @@ pub fn Kind.name(k: Kind, lang: bmsql.lang.Lang) -> str {
 }
 
 /// Name with its schema and table, as it is written in SQL.
-pub fn Item.full_name(x: Item) -> str {
+pub fn full_name(schema: str, parent: str, name: str) -> str {
     let p: Vec<str> = []
-    for t in [x.schema.clone(), x.parent.clone(), x.name.clone()] { if t.len() > 0 { p.push(t.clone()) } }
+    for t in [schema.clone(), parent.clone(), name.clone()] { if t.len() > 0 { p.push(t.clone()) } }
     std.text.join(p, ".")
 }
 
-const SQL_SERVER: str = "SELECT k, s, p, n, d FROM (
-SELECT CASE WHEN o.type = 'U' THEN 'T' WHEN o.type = 'V' THEN 'V' WHEN o.type IN ('P', 'PC') THEN 'P' WHEN o.type = 'TR' THEN 'R' ELSE 'F' END AS k, sc.name AS s,
- CASE WHEN o.type = 'TR' THEN OBJECT_NAME(o.parent_object_id) ELSE '' END AS p, o.name AS n, ISNULL(@HASH, '') AS d, 0 AS pos
-FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
-WHERE o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT', 'TR') AND o.is_ms_shipped = 0
-UNION ALL
-SELECT 'C', sc.name, o.name, c.name, ty.name + CASE WHEN ty.name IN ('varchar', 'char', 'varbinary', 'binary') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CONVERT(varchar(10), c.max_length) END + ')'
+/// Type of the column `c`, with its length. `ty` is its row in `sys.types`.
+pub const SQL_SERVER_TYPE: str = "ty.name + CASE WHEN ty.name IN ('varchar', 'char', 'varbinary', 'binary') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CONVERT(varchar(10), c.max_length) END + ')'
  WHEN ty.name IN ('nvarchar', 'nchar') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CONVERT(varchar(10), c.max_length / 2) END + ')'
  WHEN ty.name IN ('decimal', 'numeric') THEN '(' + CONVERT(varchar(10), c.precision) + ',' + CONVERT(varchar(10), c.scale) + ')'
- WHEN ty.name IN ('datetime2', 'time', 'datetimeoffset') THEN '(' + CONVERT(varchar(10), c.scale) + ')' ELSE '' END
+ WHEN ty.name IN ('datetime2', 'time', 'datetimeoffset') THEN '(' + CONVERT(varchar(10), c.scale) + ')' ELSE '' END"
+
+const SQL_SERVER: str = "SELECT k, s, p, n, d FROM (
+SELECT CASE WHEN o.type = 'U' THEN 'T' WHEN o.type = 'V' THEN 'V' WHEN o.type IN ('P', 'PC') THEN 'P' WHEN o.type = 'TR' THEN 'R' ELSE 'F' END AS k, sc.name AS s,
+ CASE WHEN o.type = 'TR' THEN OBJECT_NAME(o.parent_object_id) ELSE '' END AS p, o.name AS n, '' AS d, 0 AS pos
+FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id
+WHERE o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT', 'TR') AND o.is_ms_shipped = 0
+UNION ALL
+SELECT 'C', sc.name, o.name, c.name, @TYPE
  + CASE WHEN c.is_identity = 1 THEN ' identity' ELSE '' END + CASE WHEN c.is_nullable = 1 THEN ' null' ELSE ' not null' END, c.column_id
 FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id
 WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0
 ) x ORDER BY k, s, p, pos, n"
 
-/// Before SQL Server 2016, HASHBYTES accepts up to 8000 bytes.
-const HASH_2016: str = "CONVERT(varchar(64), HASHBYTES('SHA2_256', REPLACE(m.definition, CHAR(13), '')), 2)"
-const HASH_OLDER: str = "CONVERT(varchar(20), BINARY_CHECKSUM(REPLACE(m.definition, CHAR(13), ''))) + '/' + CONVERT(varchar(20), LEN(REPLACE(m.definition, CHAR(13), '')))"
-
 const POSTGRES: str = "SELECT k, s, p, n, d FROM (
-SELECT CASE WHEN c.relkind IN ('v', 'm') THEN 'V' ELSE 'T' END AS k, ns.nspname::text AS s, '' AS p, c.relname::text AS n, CASE WHEN c.relkind IN ('v', 'm') THEN md5(pg_get_viewdef(c.oid)) ELSE '' END AS d, 0 AS pos
+SELECT CASE WHEN c.relkind IN ('v', 'm') THEN 'V' ELSE 'T' END AS k, ns.nspname::text AS s, '' AS p, c.relname::text AS n, '' AS d, 0 AS pos
 FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = c.oid AND e.deptype = 'e')
 UNION ALL
@@ -59,97 +53,30 @@ SELECT 'C', ns.nspname::text, c.relname::text, a.attname::text, format_type(a.at
 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace
 WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = c.oid AND e.deptype = 'e')
 UNION ALL
-SELECT CASE WHEN to_jsonb(f)->>'prokind' = 'p' THEN 'P' ELSE 'F' END, ns.nspname::text, '', f.proname::text || '(' || pg_get_function_identity_arguments(f.oid) || ')', md5(replace(f.prosrc, chr(13), '')), 0
+SELECT CASE WHEN to_jsonb(f)->>'prokind' = 'p' THEN 'P' ELSE 'F' END, ns.nspname::text, '', f.proname::text || '(' || pg_get_function_identity_arguments(f.oid) || ')', '', 0
 FROM pg_proc f JOIN pg_namespace ns ON ns.oid = f.pronamespace
 WHERE ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = f.oid AND e.deptype = 'e')
 UNION ALL
-SELECT 'R', ns.nspname::text, c.relname::text, t.tgname::text, md5(pg_get_triggerdef(t.oid)), 0
+SELECT 'R', ns.nspname::text, c.relname::text, t.tgname::text, '', 0
 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE NOT t.tgisinternal
 ) x ORDER BY k, s, p, pos, n"
 
 const MYSQL: str = "SELECT k, s, p, n, d FROM (
 SELECT CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END AS k, '' AS s, '' AS p, table_name AS n, '' AS d, 0 AS pos FROM information_schema.tables WHERE table_schema = DATABASE()
 UNION ALL SELECT 'C', '', table_name, column_name, CONCAT(column_type, CASE WHEN is_nullable = 'YES' THEN ' null' ELSE ' not null' END), ordinal_position FROM information_schema.columns WHERE table_schema = DATABASE()
-UNION ALL SELECT CASE WHEN routine_type = 'PROCEDURE' THEN 'P' ELSE 'F' END, '', '', routine_name, COALESCE(MD5(routine_definition), ''), 0 FROM information_schema.routines WHERE routine_schema = DATABASE()
-UNION ALL SELECT 'R', '', event_object_table, trigger_name, COALESCE(MD5(action_statement), ''), 0 FROM information_schema.triggers WHERE trigger_schema = DATABASE()
+UNION ALL SELECT CASE WHEN routine_type = 'PROCEDURE' THEN 'P' ELSE 'F' END, '', '', routine_name, '', 0 FROM information_schema.routines WHERE routine_schema = DATABASE()
+UNION ALL SELECT 'R', '', event_object_table, trigger_name, '', 0 FROM information_schema.triggers WHERE trigger_schema = DATABASE()
 ) x ORDER BY k, s, p, pos, n"
 
-pub fn read(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Item> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
-    let c = bmsql.odbc.Conn.open(conn_str)?
-    defer c.close()
-    let s = match engine {
-        .SqlServer => c.run_up_to(SQL_SERVER.replace("@HASH", HASH_2016), active, MAX_ITEMS) catch { bmsql.odbc.Error.Sql { .. } => c.run_up_to(SQL_SERVER.replace("@HASH", HASH_OLDER), active, MAX_ITEMS)? }
-        .Postgres => c.run_up_to(POSTGRES, active, MAX_ITEMS)?
-        .MySql => c.run_up_to(MYSQL, active, MAX_ITEMS)?
-    }
+/// Names of a database. Without the columns, which are most of what is read, it takes much less.
+pub fn read_on(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, columns: bool) -> Vec<Item> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let sql = match engine { .SqlServer => SQL_SERVER.replace("@TYPE", SQL_SERVER_TYPE), .Postgres => POSTGRES.clone(), .MySql => MYSQL.clone() }
+    if !columns { sql = sql.replace(") x ORDER BY", ") x WHERE k <> 'C' ORDER BY") }
+    let s = c.run_up_to(sql, active, MAX_ITEMS)?
     let out: Vec<Item> = []
     for t in s.tables { for f in t.rows {
         let kind: Kind = match f[0].trim() { "T" => .Table, "V" => .View, "C" => .Column, "P" => .Procedure, "R" => .Trigger, _ => .Function }
         out.push(Item { kind, schema: f[1].clone(), parent: f[2].clone(), name: f[3].clone(), detail: f[4].clone() })
     } }
     out
-}
-
-/// A table and a view can't share a name: if one became the other, it counts as missing plus extra.
-priv fn key(x: Item, engine: bmsql.sql.Engine) -> str {
-    let k: u64 = match x.kind { .Table => 0, .View => 1, .Column => 2, .Procedure => 3, .Function => 4, .Trigger => 5 }
-    let t = "$k\u{1F}${x.schema}\u{1F}${x.parent}\u{1F}${x.name}"
-    if engine == .Postgres { t } else { std.text.lower(t) }
-}
-
-priv fn sorted(v: Vec<Item>, engine: bmsql.sql.Engine) -> Vec<(str, u64)> {
-    let out: Vec<(str, u64)> = []
-    for i in 0..v.len() { out.push((key(v[i], engine), i)) }
-    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
-    out
-}
-
-priv fn has(v: Vec<(str, u64)>, k: str) -> bool {
-    let (a, b): (u64, u64) = (0, v.len())
-    while a < b {
-        let m = (a + b) / 2
-        let c = std.text.cmp(v[m].0, k)
-        if c == .Equal { return true }
-        if c == .Less { a = m + 1 } else { b = m }
-    }
-    false
-}
-
-/// The table or view it belongs to is there. Otherwise that one is already reported, and listing its columns adds nothing.
-priv fn parent_in(v: Vec<(str, u64)>, x: Item, engine: bmsql.sql.Engine) -> bool {
-    if x.parent.len() == 0 { return true }
-    let p = Item { kind: .Table, schema: x.schema.clone(), parent: "", name: x.parent.clone(), detail: "" }
-    if has(v, key(p, engine)) { return true }
-    p.kind = .View
-    has(v, key(p, engine))
-}
-
-/// What a database has differently from the reference: first what is missing, then what is different and what is extra.
-pub fn compare(reference: Vec<Item>, other: Vec<Item>, engine: bmsql.sql.Engine) -> Vec<Change> {
-    let a = sorted(reference, engine)
-    let b = sorted(other, engine)
-    let missing: Vec<Change> = []
-    let different: Vec<Change> = []
-    let extra: Vec<Change> = []
-    let (i, j): (u64, u64) = (0, 0)
-    while i < a.len() || j < b.len() {
-        let c = if i >= a.len() { std.Ordering.Greater } else if j >= b.len() { std.Ordering.Less } else { std.text.cmp(a[i].0, b[j].0) }
-        if c == .Equal {
-            let (x, y) = (reference[a[i].1].clone(), other[b[j].1].clone())
-            if x.detail != y.detail { different.push(Change { what: .Different, before: x.detail.clone(), now: y.detail.clone(), item: y }) }
-            i += 1
-            j += 1
-        } else if c == .Less {
-            let x = reference[a[i].1].clone()
-            if parent_in(b, x, engine) { missing.push(Change { what: .Missing, before: x.detail.clone(), now: "", item: x }) }
-            i += 1
-        } else {
-            let y = other[b[j].1].clone()
-            if parent_in(a, y, engine) { extra.push(Change { what: .Extra, before: "", now: y.detail.clone(), item: y }) }
-            j += 1
-        }
-    }
-    for x in different { missing.push(x.clone()) }
-    for x in extra { missing.push(x.clone()) }
-    missing
 }

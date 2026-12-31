@@ -1,0 +1,197 @@
+/// Queries of a tab that can change data: what isn't sent even so, what is only committed after seeing it, and what each part answers about its rows.
+namespace bmsql.sql
+
+/// Why something isn't sent although the tab can change data.
+@derive(Copy, Eq) pub enum Bar {
+    /// It handles the transaction, which is for the application to do.
+    Transaction
+    /// The server doesn't accept it inside a transaction.
+    Outside
+    /// It acts on other databases or outside the server: going back wouldn't undo it.
+    Elsewhere
+    /// MySQL commits it on the spot, with everything before it.
+    Instant
+    /// It would leave the tab on another database.
+    Moves
+    /// It would stop the checks after a run from being done.
+    Blinds
+}
+
+pub struct Barred { pub word: str, pub line: u64, pub why: Bar }
+
+const APART: [str; 5] = ["OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "XP_CMDSHELL", "SP_OACREATE"]
+
+priv fn barred_sql_server(ps: Vec<Word>, i: u64) -> Option<(str, Bar)> {
+    let t = ps[i].t.clone()
+    let after = word(ps, i + 1)
+    let before = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+    if one_of(t, ["COMMIT", "ROLLBACK", "IMPLICIT_TRANSACTIONS"]) { return .Some((t, .Transaction)) }
+    if t == "SAVE" && one_of(after, ["TRAN", "TRANSACTION"]) { return .Some(("SAVE TRANSACTION", .Transaction)) }
+    if t == "BEGIN" && one_of(after, ["TRAN", "TRANSACTION", "DISTRIBUTED"]) { return .Some(("BEGIN TRANSACTION", .Transaction)) }
+    if one_of(t, ["CREATE", "ALTER", "DROP", "RESTORE"]) && after == "DATABASE" && word(ps, i + 2) != "SCOPED" { return .Some(("$t DATABASE", .Outside)) }
+    if one_of(t, ["RESTORE", "RECONFIGURE", "SHUTDOWN", "KILL"]) || (t == "BACKUP" && one_of(after, ["DATABASE", "LOG", "CERTIFICATE"])) { return .Some((t, .Outside)) }
+    if one_of(t, APART) { return .Some((t, .Elsewhere)) }
+    if one_of(t, ["NOEXEC", "PARSEONLY", "FMTONLY"]) || t.starts_with("SHOWPLAN_") { return .Some((t, .Blinds)) }
+    if t == "USE" && !one_of(after, ["HINT", "PLAN"]) && before != "OPTION" { return .Some((t, .Moves)) }
+    .None
+}
+
+priv fn barred_postgres(ps: Vec<Word>, i: u64) -> Option<(str, Bar)> {
+    let t = ps[i].t.clone()
+    let start = word(ps, 0)
+    if i > 0 { return if t == "CONCURRENTLY" && start != "REFRESH" { .Some(("$start $t", .Outside)) } else { .None } }
+    let what = word(ps, 1)
+    if one_of(t, ["BEGIN", "START", "COMMIT", "END", "ABORT", "ROLLBACK", "SAVEPOINT", "RELEASE"]) { return .Some((t, .Transaction)) }
+    if t == "PREPARE" && what == "TRANSACTION" { return .Some(("$t $what", .Transaction)) }
+    if one_of(t, ["CREATE", "ALTER", "DROP", "REINDEX"]) && one_of(what, ["DATABASE", "TABLESPACE", "SYSTEM"]) { return .Some(("$t $what", .Outside)) }
+    if t == "VACUUM" || (t == "DISCARD" && what == "ALL") { return .Some((t, .Outside)) }
+    .None
+}
+
+priv fn barred_mysql(ps: Vec<Word>, i: u64) -> Option<(str, Bar)> {
+    if i > 0 { return .None }
+    let t = ps[0].t.clone()
+    if one_of(t, ["BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "XA"]) { return .Some((t, .Transaction)) }
+    if t == "USE" { return .Some((t, .Moves)) }
+    if t == "SET" && !mysql_rolls_back(ps, 0) { return .Some((t, .Transaction)) }
+    if !mysql_rolls_back(ps, 0) { return .Some((t, .Instant)) }
+    .None
+}
+
+/// The first thing in a piece that isn't sent even when the tab can change data. What it misses, like the COMMIT of a procedure, is seen after running.
+pub fn barred(p: Piece, engine: Engine) -> Option<Barred> {
+    if engine == .MySql && p.sql.contains("/*!") { return .Some(Barred { word: "/*! */", line: p.line, why: .Blinds }) }
+    let ps = words(p.sql, p.line, engine)
+    // Creating a procedure stores its body, it doesn't run it.
+    if engine == .SqlServer && defines_routine(ps) { return .None }
+    for i in 0..ps.len() {
+        let x = match engine { .SqlServer => barred_sql_server(ps, i), .Postgres => barred_postgres(ps, i), .MySql => barred_mysql(ps, i) }
+        if x is .Some(r) { return .Some(Barred { word: r.0.clone(), line: ps[i].line, why: r.1 }) }
+    }
+    .None
+}
+
+/// No WHERE of its own: the one of a subquery, or of the statement that follows, isn't.
+priv fn takes_all(ps: Vec<Word>, start: u64) -> bool {
+    let level: i64 = 0
+    for i in start + 1..ps.len() {
+        let t = ps[i].t.clone()
+        if t == "(" { level += 1 } else if t == ")" { level -= 1; if level < 0 { return true } } else if level == 0 {
+            if t == "WHERE" { return false }
+            if t == ";" || t == "SELECT" || one_of(t, STARTERS) { return true }
+        }
+    }
+    true
+}
+
+/// The first thing in a piece that is only committed after seeing how many rows it touched: UPDATE, DELETE, TRUNCATE or DROP. Empty if there is none.
+pub fn risk(p: Piece, engine: Engine) -> str {
+    let ps = words(p.sql, p.line, engine)
+    if defines_routine(ps) || one_of(word(ps, 0), ["GRANT", "REVOKE", "DENY"]) { return "" }
+    for i in 0..ps.len() {
+        let t = ps[i].t.clone()
+        let before = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+        if one_of(before, ["ON", "FOR", "AFTER", "OF", "THEN", "DO", "OR", "BEFORE", "INSTEAD", "GRANT", "REVOKE", "DENY", "KEY", "NO"]) { continue }
+        if (t == "UPDATE" || t == "DELETE") && !one_of(word(ps, i + 1), ["STATISTICS", "(", ")", ";", ""]) && takes_all(ps, i) { return t }
+        // Called with parentheses it is the function that cuts decimals.
+        if (t == "TRUNCATE" && !one_of(word(ps, i + 1), ["(", ")", ""])) || (t == "DROP" && !one_of(word(ps, i + 1), ["(", ")", ""])) { return t }
+    }
+    ""
+}
+
+/// It runs code that isn't in the text: what it does with the transaction is only known afterwards.
+pub fn runs_code(p: Piece, engine: Engine) -> bool {
+    let ps = words(p.sql, p.line, engine)
+    if defines_routine(ps) { return false }
+    match engine {
+        .SqlServer => { for x in ps { if x.t == "EXEC" || x.t == "EXECUTE" { return true } }; refused_sql_server(ps, 0) == "EXEC" || !one_of(word(ps, 0), KNOWN) }
+        _ => one_of(word(ps, 0), ["CALL", "DO", "EXECUTE"])
+    }
+}
+
+/// How a batch of SQL Server can start. Any other name runs a procedure.
+const KNOWN: [str; 47] = ["SELECT", "WITH", "(", ";", "DECLARE", "SET", "IF", "WHILE", "BEGIN", "PRINT", "WAITFOR", "RAISERROR", "THROW", "RETURN", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "DENY", "ENABLE", "DISABLE", "BULK", "DBCC", "CHECKPOINT", "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "GOTO", "BREAK", "CONTINUE", "SEND", "RECEIVE", "GET", "MOVE", "REVERT", "ADD", "UPDATETEXT", "WRITETEXT", "READTEXT", "END"]
+
+/// Statements that mean the same sent on their own as inside a batch.
+priv fn stands_alone(ps: Vec<Word>) -> bool {
+    let t = word(ps, 0)
+    let first = one_of(t, ["SELECT", "WITH", "(", "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "DROP", "SET"]) || ((t == "CREATE" || t == "ALTER") && one_of(word(ps, 1), ["TABLE", "INDEX", "UNIQUE", "CLUSTERED", "NONCLUSTERED"]))
+    if !first { return false }
+    for p in ps { if p.t.contains("@") || one_of(p.t, ["SCOPE_IDENTITY", "ROWCOUNT_BIG", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "GOTO"]) { return false } }
+    true
+}
+
+/// The pieces of a text that can change data. SQL Server adds the rows of the triggers to those of a batch, without saying whose they are:
+/// sending each statement apart, its own are the last ones. If any depends on the others, the batch goes whole.
+pub fn change_pieces(s: str, engine: Engine) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in pieces(s, engine) {
+        let list = if engine == .SqlServer { cuts(p.sql, engine) } else { [] }
+        let apart = list.len() > 1
+        for c in list { if !stands_alone(words(p.sql[c.start..c.end], 1, engine)) { apart = false } }
+        if !apart { out.push(p.clone()); continue }
+        for c in list {
+            let start = c.start
+            while start < c.end && p.sql.byte(start) <= ' ' { start += 1 }
+            // MERGE needs its semicolon.
+            out.push(Piece { sql: "${p.sql[start..c.end].trim()};", start: p.start + start, end: p.start + c.after, line: p.line + count_lines(p.sql, 0, start), times: p.times, single: false })
+        }
+    }
+    out
+}
+
+/// `Exact` is what the statement itself changed. `Rough` adds what its triggers and procedures did, because the server doesn't tell them apart.
+@derive(Copy, Eq) pub enum Count { Nothing, Exact(u64), Rough(u64), Silent }
+
+const DATA: [str; 5] = ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]
+
+/// Rows that a piece changed. `counts` is what the server answered, in order, with -1 where it kept quiet; `returned`, the rows of each result.
+pub fn count_of(p: Piece, engine: Engine, counts: Vec<i64>, returned: Vec<u64>) -> Count {
+    let ps = words(p.sql, p.line, engine)
+    if defines_routine(ps) { return .Nothing }
+    let statements: u64 = 0
+    let into = false
+    let gives = false
+    for i in 0..ps.len() {
+        let t = ps[i].t.clone()
+        let before = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+        if one_of(t, DATA) && !one_of(before, ["ON", "FOR", "THEN", "DO", "KEY", "OF"]) && !one_of(word(ps, i + 1), ["(", ")", ""]) { statements += 1 }
+        if t == "OUTPUT" || t == "RETURNING" { gives = true }
+        if gives && t == "INTO" { into = true }
+    }
+    let sum: u64 = 0
+    let quiet = counts.len() == 0
+    for n in counts { if n > 0 { sum += n.to_u64() }; if n < 0 { quiet = true } }
+    if runs_code(p, engine) { return if sum > 0 { .Rough(sum) } else { .Silent } }
+    // TRUNCATE doesn't say how many it removed: some drivers answer 0.
+    if word(ps, 0) == "TRUNCATE" { return .Silent }
+    if statements == 0 { return if sum > 0 && engine != .SqlServer { .Exact(sum) } else { .Nothing } }
+    if statements > 1 && engine == .SqlServer { return if quiet && sum == 0 { .Silent } else { .Rough(sum) } }
+    if gives && !into && returned.len() == 1 && word(ps, 0) != "WITH" { return .Exact(returned[0]) }
+    if counts.len() == 0 { return .Silent }
+    let last = counts[counts.len() - 1]
+    if last < 0 { .Silent } else { .Exact(last.to_u64()) }
+}
+
+/// Rows of several pieces.
+pub fn Count.plus(a: Count, b: Count) -> Count {
+    if a == .Nothing { return b }
+    if b == .Nothing { return a }
+    if a == .Silent || b == .Silent { return .Silent }
+    let rough = a is .Rough(_) || b is .Rough(_)
+    let n = a.rows() + b.rows()
+    if rough { .Rough(n) } else { .Exact(n) }
+}
+
+pub fn Count.rows(c: Count) -> u64 { match c { .Exact(n) | .Rough(n) => n, _ => 0 } }
+
+/// It changes the structure: what was read of it is no longer good.
+pub fn changes_structure(s: str, engine: Engine) -> bool { any_of(s, engine, ["CREATE", "ALTER", "DROP", "INTO", "EXEC", "EXECUTE", "CALL", "DO"]) }
+
+/// A single query that returns rows, which can be asked for in part.
+pub fn one_query(p: Piece, engine: Engine) -> bool {
+    let ps = words(p.sql, p.line, engine)
+    // With fewer rows, SQL Server would build a document that looks whole and isn't.
+    for x in ps { if engine == .SqlServer && (x.t == "XML" || x.t == "JSON") { return false } }
+    one_of(word(ps, 0), ["SELECT", "WITH", "VALUES", "TABLE", "("]) && cuts(p.sql, engine).len() == 1
+}

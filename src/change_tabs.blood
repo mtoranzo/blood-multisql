@@ -1,0 +1,64 @@
+/// Drawing of what lets a query tab change data: its tools, the notice of what is pending and the button that leads back to it.
+namespace bmsql.window
+
+fn allow_text(lang: bmsql.lang.Lang) -> str { lang.tr("Allow changes", "Permitir cambios") }
+
+/// The box that allows changes and, only if they are, the kind of transactions.
+fn change_tools(s: State, t: Theme, mut v: ui.View<Msg>, q: Query) {
+    option(mut v, t, "allow", allow_text(t.lang), mark(q.writes), q.ticket == 0 && q.deal.state != .Committing && q.deal.state != .Undoing, .Query(.Allow(!q.writes)))
+    if !q.writes { return }
+    let names: Vec<str> = [t.lang.tr("Automatic transactions", "Transacciones automáticas"), t.lang.tr("Manual transactions", "Transacciones manuales")]
+    v.col("mode", ui.Box { w: fixed(MODE_W), h: fixed(30.0) }) { mut v =>
+        let over = v.hover_within(v.scope_id())
+        dropdown(mut v, s, t, "d", t.lang.tr("When changes are committed", "Cuándo se confirman los cambios"), .Transactions, MODE_W, q.ticket == 0, names, if q.manual { 1 } else { 0 }) { i => Msg.Query(.Manual(i == 1)) }
+        if over && s.menu == .NoneOpen { tip(mut v, t, t.lang.tr("Automatic: each run is committed if everything goes well. Manual: it stays pending until you commit it or roll it back.", "Automáticas: cada ejecución se confirma si todo sale bien. Manuales: queda pendiente hasta que la confirmes o vuelvas atrás.")) }
+    }
+}
+
+/// What the buttons of the notice take.
+priv fn notice_buttons(q: Query, w: f32) -> f32 { if q.refused.len() > 0 { if w < 640.0 { 200.0 } else { 370.0 } } else if q.pending() { 240.0 } else { 0.0 } }
+
+priv fn notice_text_w(q: Query, w: f32) -> f32 { std.num.max(w - 24.0 - notice_buttons(q, w), 80.0) }
+
+/// Height of the yellow notice, or 0. It doesn't depend on the clock, so that nothing moves while it counts.
+fn strip_height(s: State, q: Query, w: f32) -> f32 {
+    let .Some(x) = s.strip_text(q, q.deal.until) else { return 0.0 }
+    if x.1.len() == 0 { return 42.0 }
+    20.0 + wrap_text(x.1, (notice_text_w(q, w) / 6.4).to_u64()).len().to_f32() * 20.0 + 12.0
+}
+
+fn change_notice(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, title: str, rest: str, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.warnb), pad: ui.Insets.xy(12.0, 6.0) })
+    v.row("notice", ui.Box { h: fixed(strip_height(s, q, w)), align: .Center, gap: 8.0, style: st }) { mut v =>
+        let room = notice_text_w(q, w)
+        v.col("t", ui.Box { w: fixed(room), h: .Fill, justify: .Center }) { mut v =>
+            v.row("a", ui.Box { h: fixed(20.0), align: .Center }) { mut v => bold(mut v, "b", title, t.warn) }
+            v.describe_live_polite()
+            if rest.len() > 0 { paragraph(mut v, t.warn, "p", rest, room) }
+        }
+        v.space()
+        if q.refused.len() > 0 {
+            button(mut v, t, "allow", allow_text(t.lang), "", .Plain, q.db.len() > 0, .Query(.Allow(true)))
+            let many = t.lang.tr("Run on many databases…", "Ejecutar en varias bases…")
+            let ready = !s.running && q.db.len() > 0
+            if w < 640.0 { tool(mut v, s, t, "many", many, "", .Plain, ready, .Query(.Many)) { mut v => stacked(mut v, if ready { t.ink } else { t.dim }) } } else { button(mut v, t, "many", many, "", .Plain, ready, .Query(.Many)) }
+        } else if q.pending() {
+            let ready = q.ticket == 0
+            button(mut v, t, "back", t.lang.tr("Roll back", "Volver atrás"), "", .Plain, ready && (q.deal.state == .Open || q.deal.state == .Broken), .Query(.Settle(false)))
+            button(mut v, t, "commit", t.lang.tr("Commit", "Confirmar"), "", .Primary, ready && q.deal.state == .Open, .Query(.Settle(true)))
+        }
+    }
+}
+
+/// In the status bar of every space: what is pending in a tab that isn't being seen, with its clock. It leads to it.
+fn pending_button(s: State, t: Theme, mut v: ui.View<Msg>) {
+    let .Some((i, n)) = s.elsewhere() else { return }
+    let q = s.x.queries[i]
+    let left = bmsql.transaction.clock(bmsql.transaction.left_s(q.deal.until, std.perf.now_ns()))
+    let more = if n > 1 { " (+${n - 1})" } else { "" }
+    let name = q.title()
+    let label = "${if q.ticket != 0 { t.lang.tr("$name: not committed", "$name: sin confirmar") } else { t.lang.tr("$name: not committed, $left", "$name: sin confirmar, $left") }}$more"
+    let dot_c = v.style(ui.Style { bg: .Some(t.warn), radius: 4.0 })
+    v.rect("pending_dot", ui.Box { w: fixed(8.0), h: fixed(8.0), style: dot_c })
+    button_of(mut v, t, "pending", label, t.lang.tr("Go to the changes that aren't committed in $name", "Ir a los cambios sin confirmar de $name"), "", .Plain, s.dialog == .NoneOpen, 23.0, .Query(.Show(q.id)))
+}

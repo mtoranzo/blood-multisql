@@ -1,0 +1,358 @@
+/// Reads a plan from what each engine answers: XML in SQL Server and JSON in the others. Nothing here is recursive: a plan can be as deep as the server wants.
+/// What isn't understood is never guessed: the plan says that it couldn't be read.
+namespace bmsql.plan
+
+/// How deep the JSON can be. The reader that checks it doesn't use the stack.
+const DEEPEST: u64 = 20_000
+
+/// Every plan in an answer. `sql` and `line` are those of what was asked, for the engines that don't repeat it. There is always at least one.
+pub fn unpack(text: str, engine: bmsql.sql.Engine, real: bool, sql: str, line: u64, lang: bmsql.lang.Lang) -> Vec<Plan> {
+    let unread = lang.tr("The plan that the server sent couldn't be read.", "No se pudo leer el plan que envió el servidor.")
+    let read: Option<Vec<Plan>> = match engine { .SqlServer => from_xml(text), _ => from_json(text, engine, sql) }
+    let .Some(list) = read else { return [failed(sql, line, unread)] }
+    let out: Vec<Plan> = []
+    for x in move list {
+        let p = x.clone()
+        p.real = real
+        p.line = line
+        if p.problem == WITHOUT { p.problem = without_plan(lang) }
+        out.push(finish(move p, engine, lang))
+    }
+    if out.len() == 0 { out.push(failed(sql, line, lang.tr("It has no plan: it doesn't read any table.", "No tiene plan: no lee ninguna tabla."))) }
+    out
+}
+
+pub fn without_plan(lang: bmsql.lang.Lang) -> str { lang.tr("The server has no plan for this statement. Only queries and changes to data have one.", "El servidor no tiene un plan para esta sentencia. Solo lo tienen las consultas y los cambios de datos.") }
+
+/// Mark of a statement of SQL Server that comes without a plan, until it is known in which language to say it.
+const WITHOUT: str = "?"
+
+priv fn decimal(t: str) -> f64 { let x = try { std.num.parse_f64(t)? } catch { _ => 0.0 }; if std.f64.is_finite(x) { x } else { 0.0 } }
+
+// ---- XML
+
+/// `from..to` are the bytes of its attributes.
+priv enum Tag { Open { name: str, from: u64, to: u64, empty: bool }, Close(str), End, Bad }
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// The next tag from `i`, which moves past it.
+priv fn next_tag(s: str, mut i: u64) -> Tag {
+    while true {
+        let a = s.find_from("<", i) ?? s.len()
+        if a + 1 >= s.len() { i = s.len(); return if a == s.len() { .End } else { .Bad } }
+        let b = s.byte(a + 1)
+        if b == '?' || (b == '!' && a + 4 <= s.len() && s.byte(a + 2) == '-' && s.byte(a + 3) == '-') {
+            let end = s.find_from(if b == '?' { "?>" } else { "-->" }, a + 2) ?? s.len()
+            if end == s.len() { return .Bad }
+            i = end + 2
+            continue
+        }
+        if b == '!' { return .Bad }
+        let closes = b == '/'
+        let start = if closes { a + 2 } else { a + 1 }
+        let p = start
+        while p < s.len() && !blank(s.byte(p)) && s.byte(p) != '>' && s.byte(p) != '/' { p += 1 }
+        if p == start || p >= s.len() { return .Bad }
+        let name = s[start..p].clone()
+        let from = p
+        let quote: u8 = 0
+        while p < s.len() { let c = s.byte(p); if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { break }; p += 1 }
+        if p >= s.len() { return .Bad }
+        i = p + 1
+        if closes { return .Close(name) }
+        let empty = s.byte(p - 1) == '/'
+        return .Open { name, from, to: if empty { std.num.max(p - 1, from) } else { p }, empty }
+    }
+    .End
+}
+
+/// The value of an attribute, or empty.
+priv fn attribute(s: str, from: u64, to: u64, wanted: str) -> str {
+    let p = from
+    while p < to {
+        while p < to && blank(s.byte(p)) { p += 1 }
+        let start = p
+        while p < to && s.byte(p) != '=' && !blank(s.byte(p)) { p += 1 }
+        let end = p
+        while p < to && s.byte(p) != '"' && s.byte(p) != '\'' { p += 1 }
+        if p >= to { return "" }
+        let close = p + 1
+        while close < to && s.byte(close) != s.byte(p) { close += 1 }
+        if s[start..end] == wanted { return plain(s[p + 1..close].clone()) }
+        p = close + 1
+    }
+    ""
+}
+
+/// Puts back the letters that XML writes in another way.
+priv fn plain(t: str) -> str {
+    if !t.contains("&") { return t.clone() }
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let a = t.find_from("&", i) ?? t.len()
+        b.push_str(t[i..a])
+        if a == t.len() { break }
+        let end = t.find_from(";", a) ?? t.len()
+        if end == t.len() { b.push_str(t[a..end]); break }
+        let x = t[a + 1..end].clone()
+        b.push_str(match x { "lt" => "<", "gt" => ">", "amp" => "&", "quot" => "\"", "apos" => "'", "#xa" | "#xA" | "#10" => "\n", "#xd" | "#xD" | "#13" => "\r", "#x9" | "#9" => "\t", _ => "&$x;" })
+        i = end + 1
+    }
+    b.finish()
+}
+
+/// `[name]` without its brackets.
+priv fn bare(t: str) -> str { if t.len() > 1 && t.starts_with("[") && t.ends_with("]") { t[1..t.len() - 1].clone().replace("]]", "]") } else { t.clone() } }
+
+/// A tag that hasn't been closed, with the plan and the step it is in.
+priv struct Inside { name: str, plan: u64, step: u64 }
+
+priv fn sql_server_act(name: str, logical: str) -> Act {
+    if name.ends_with(" Insert") || name.ends_with(" Update") || name.ends_with(" Delete") || name.ends_with(" Merge") { return .Change }
+    if name.ends_with(" Spool") { return .Keep }
+    match name {
+        "Table Scan" | "Clustered Index Scan" | "Columnstore Index Scan" => .ReadAll
+        "Index Scan" => .ReadIndex
+        "Index Seek" | "Clustered Index Seek" => .Seek
+        "Key Lookup" | "RID Lookup" => .Fetch
+        "Nested Loops" => .Loops
+        "Merge Join" => .Merge
+        "Hash Match" => if logical.contains("Aggregate") || logical.contains("Distinct") { .Group } else if logical == "Union" { .Together } else { .Hash }
+        "Adaptive Join" => .Hash
+        "Sort" => .Sort
+        "Stream Aggregate" | "Window Aggregate" => .Group
+        "Compute Scalar" => .Compute
+        "Filter" => .Filter
+        "Top" => .First
+        "Concatenation" => .Together
+        "Parallelism" => .Share
+        "Constant Scan" => .Values
+        "Table-valued function" => .Function
+        _ => .Other
+    }
+}
+
+/// The statements of a batch, each one with its plan. None if it isn't a whole plan of SQL Server.
+priv fn from_xml(s: str) -> Option<Vec<Plan>> {
+    let out: Vec<Plan> = []
+    let kinds: Vec<str> = []
+    let open: Vec<Inside> = []
+    let begun = false
+    let extra = false
+    let i: u64 = 0
+    while true {
+        match next_tag(s, mut i) {
+            .Bad => return .None
+            .End => break
+            .Close(name) => {
+                if open.len() == 0 { return .None }
+                if open[open.len() - 1].name != name { return .None }
+                let _ = try open.pop()
+            }
+            .Open { name, from, to, empty } => {
+                if !begun { if name != "ShowPlanXML" { return .None }; begun = true } else if open.len() == 0 { return .None }
+                let here = Inside { name: name.clone(), plan: NONE, step: NONE }
+                if open.len() > 0 { let last = open[open.len() - 1]; here.plan = last.plan; here.step = last.step }
+                if name.starts_with("Stmt") {
+                    here.plan = out.len()
+                    here.step = NONE
+                    out.push(Plan { sql: attribute(s, from, to, "StatementText") })
+                    kinds.push(attribute(s, from, to, "StatementType"))
+                } else if here.plan != NONE {
+                    let k = here.plan
+                    let at = here.step
+                    match name {
+                        "RelOp" => {
+                            let kind = attribute(s, from, to, "PhysicalOp")
+                            if out[k].steps.len() == 0 { let _ = out[k].add(Step { act: .Return, name: "" }) }
+                            let again = 1.0 + decimal(attribute(s, from, to, "EstimateRebinds")) + decimal(attribute(s, from, to, "EstimateRewinds"))
+                            let held = attribute(s, from, to, "TableCardinality")
+                            let x = Step { act: sql_server_act(kind, attribute(s, from, to, "LogicalOp")), name: kind, up: if at == NONE { 0 } else { at }, rows: decimal(attribute(s, from, to, "EstimateRows")) * again, total: decimal(attribute(s, from, to, "EstimatedTotalSubtreeCost")) }
+                            if held.len() > 0 { x.held = .Some(decimal(held)) }
+                            // Past the limit, what is inside a step that wasn't kept isn't kept either.
+                            here.step = out[k].add(move x)
+                            if here.step == NONE { here.plan = NONE }
+                        }
+                        "Object" => if at != NONE { if out[k].steps[at].object.len() == 0 {
+                            out[k].steps[at].object = bmsql.catalog.short_name(.SqlServer, bare(attribute(s, from, to, "Schema")), "", bare(attribute(s, from, to, "Table")))
+                            out[k].steps[at].index = bare(attribute(s, from, to, "Index"))
+                        } }
+                        "IndexScan" => if at != NONE { let x = attribute(s, from, to, "Lookup"); if x == "1" || x == "true" { out[k].steps[at].act = .Fetch } }
+                        "RunTimeCountersPerThread" => if at != NONE { if decimal(attribute(s, from, to, "ActualExecutions")) > 0.0 { out[k].steps[at].real = .Some((out[k].steps[at].real ?? 0.0) + decimal(attribute(s, from, to, "ActualRows"))) } }
+                        "MissingIndexGroup" => out[k].missing.push(Missing { schema: "", table: "", gain: decimal(attribute(s, from, to, "Impact")) })
+                        "MissingIndex" => { let n = out[k].missing.len(); if n > 0 { out[k].missing[n - 1].schema = bare(attribute(s, from, to, "Schema")); out[k].missing[n - 1].table = bare(attribute(s, from, to, "Table")) } }
+                        "ColumnGroup" => extra = attribute(s, from, to, "Usage") == "INCLUDE"
+                        "Column" => { let n = out[k].missing.len(); let x = bare(attribute(s, from, to, "Name")); if n > 0 && x.len() > 0 { if extra { out[k].missing[n - 1].extra.push(x) } else { out[k].missing[n - 1].keys.push(x) } } }
+                        // The other conversions only change the estimate.
+                        "PlanAffectingConvert" => if attribute(s, from, to, "ConvertIssue") == "Seek Plan" { let x = attribute(s, from, to, "Expression"); if !out[k].conversions.contains(x) && out[k].conversions.len() < 3 { out[k].conversions.push(x) } }
+                        _ => {}
+                    }
+                }
+                if !empty { open.push(move here) }
+            }
+        }
+    }
+    if !begun || open.len() > 0 { return .None }
+    .Some(with_steps(out, kinds))
+}
+
+/// Leaves out the statements that have nothing to show, except for the ones that someone may be waiting for.
+priv fn with_steps(list: Vec<Plan>, kinds: Vec<str>) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    for i in 0..list.len() {
+        let p = list[i].clone()
+        // What is before is the end of the previous statement.
+        let a: u64 = 0
+        while a < p.sql.len() && (blank(p.sql.byte(a)) || p.sql.byte(a) == ';') { a += 1 }
+        p.sql = p.sql[a..p.sql.len()].trim().clone()
+        if p.steps.len() == 0 {
+            let k = kinds[i].clone()
+            // The statements of a procedure come after the EXECUTE that calls it.
+            let inside = k == "EXECUTE PROC" && i + 1 < list.len() && list[i + 1].steps.len() > 0
+            if inside || !(k.starts_with("CREATE") || k.starts_with("ALTER") || k.starts_with("DROP") || k.starts_with("TRUNCATE") || k.starts_with("EXECUTE")) { continue }
+            p.problem = WITHOUT
+        }
+        // Without a name for its table or its columns, it couldn't be created.
+        p.missing.retain { m => m.table.len() > 0 && m.keys.len() > 0 }
+        out.push(move p)
+    }
+    out
+}
+
+// ---- JSON
+
+/// An object or a list, in the order of the text. `up` is the one it is in, `key` its name there, and `keys` and `values` its simple values, as texts.
+priv struct Box { key: str, up: u64, list: bool, keys: Vec<str> = [], values: Vec<str> = [] }
+
+priv fn Box.text(b: Box, key: str) -> str { for i in 0..b.keys.len() { if b.keys[i] == key { return b.values[i].clone() } }; "" }
+
+priv fn Box.number(b: Box, key: str) -> f64 { decimal(b.text(key)) }
+
+/// Every object and list of a JSON text. The reader of `std` that gives them one by one stops at 128 levels, and PostgreSQL uses two for each step.
+priv fn boxes(text: str) -> Option<Vec<Box>> {
+    let _ = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: DEEPEST }) catch { _ => return .None }
+    let out: Vec<Box> = []
+    let open: Vec<u64> = []
+    let owned = std.bytes.of_str(text)
+    let bytes = owned.view_of()
+    let key = ""
+    let named = false
+    let i: u64 = 0
+    while true {
+        let start = i
+        let t = std.json.lex(bytes, mut i)
+        match t {
+            .End => break
+            .Open | .OpenList => { out.push(Box { key: key.clone(), up: if open.len() > 0 { open[open.len() - 1] } else { NONE }, list: t is .OpenList }); open.push(out.len() - 1); key = ""; named = false }
+            .Close | .CloseList => { let _ = try open.pop() }
+            .Colon => named = true
+            .Comma => { key = ""; named = false }
+            .Other | .Missing => return .None
+            _ => {
+                let value = if t is .Str { let p = start; std.json.get_str(bytes, mut p) catch { _ => return .None } } else { text[start..i].trim().clone() }
+                if open.len() == 0 { return .None }
+                let at = open[open.len() - 1]
+                if out[at].list { continue }
+                if named { out[at].keys.push(key.clone()); out[at].values.push(value) } else { key = value }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn from_json(text: str, engine: bmsql.sql.Engine, sql: str) -> Option<Vec<Plan>> {
+    let .Some(l) = boxes(text) else { return .None }
+    let p = Plan { sql: sql.trim().clone() }
+    let _ = p.add(Step { act: .Return, name: "" })
+    let whole = if engine == .Postgres { postgres(mut p, l) } else { mysql(mut p, l) }
+    if whole && p.steps.len() > 1 { .Some([p]) } else { .None }
+}
+
+priv fn postgres_act(n: Box, name: str) -> Act {
+    match name {
+        "ModifyTable" => .Change
+        "Seq Scan" | "Sample Scan" => .ReadAll
+        "Index Scan" | "Index Only Scan" => if n.text("Index Cond").len() == 0 { .ReadIndex } else { .Seek }
+        "Bitmap Index Scan" => .Seek
+        "Bitmap Heap Scan" | "Tid Scan" => .Fetch
+        "Nested Loop" => .Loops
+        "Merge Join" => .Merge
+        "Hash Join" => .Hash
+        "Sort" | "Incremental Sort" => .Sort
+        "Aggregate" | "Group" | "Unique" | "WindowAgg" | "SetOp" => .Group
+        "Limit" => .First
+        "Append" | "Merge Append" | "Recursive Union" => .Together
+        "Hash" | "Materialize" | "Memoize" => .Keep
+        "CTE Scan" | "WorkTable Scan" | "Named Tuplestore Scan" => .Kept
+        "Gather" | "Gather Merge" => .Share
+        "Result" | "Values Scan" => .Values
+        "Function Scan" => .Function
+        _ => .Other
+    }
+}
+
+priv fn postgres(mut p: Plan, l: Vec<Box>) -> bool {
+    // The step that each object belongs to.
+    let steps: Vec<u64> = []
+    for n in l {
+        let up = if n.up == NONE { 0 } else { steps[n.up] }
+        // Inside a step there are also objects that aren't steps, such as those of each worker.
+        let is_step = n.key == "Plan" || (!n.list && n.up != NONE && l[n.up].key == "Plans")
+        if !is_step || up == NONE { steps.push(up); continue }
+        let name = n.text("Node Type")
+        if name.len() == 0 { return false }
+        let act = postgres_act(n, name)
+        let object = n.text("Relation Name")
+        for k in ["CTE Name", "Function Name"] { if object.len() == 0 { object = n.text(k) } }
+        let x = Step { act, name, up, object, index: n.text("Index Name"), rows: n.number("Plan Rows"), total: n.number("Total Cost") }
+        // The second step of a pair is repeated for each row of the first, unless it keeps what it read.
+        let again = p.steps[up].act == .Loops && n.text("Parent Relationship") == "Inner" && act != .Keep
+        if again { x.times = NONE }
+        let loops = n.number("Actual Loops")
+        if loops > 0.0 {
+            x.rows = x.rows * loops
+            x.real = .Some(n.number("Actual Rows") * loops)
+            if again { x.times = std.f64.min(loops, 1.0e12).to_u64() }
+        }
+        steps.push(p.add(move x))
+    }
+    // The table is in the step that found the rows, and its index in the one below.
+    for i in 1..p.steps.len() {
+        if p.steps[i].name != "Bitmap Index Scan" || p.steps[i].object.len() > 0 { continue }
+        let k = p.steps[i].up
+        while k > 0 && p.steps[k].object.len() == 0 { k = p.steps[k].up }
+        p.steps[i].object = p.steps[k].object.clone()
+    }
+    true
+}
+
+/// The steps of MySQL are the names of the fields. Never tried against a real server: what it doesn't know, it goes through.
+priv fn mysql(mut p: Plan, l: Vec<Box>) -> bool {
+    let steps: Vec<u64> = []
+    for n in l {
+        let up = if n.up == NONE { 0 } else { steps[n.up] }
+        if up == NONE { steps.push(NONE); continue }
+        if n.key == "cost_info" && up > 0 { p.steps[up].total = n.number("read_cost") + n.number("eval_cost") }
+        let access = n.text("access_type")
+        let act: Option<Act> = match n.key {
+            "nested_loop" => .Some(.Loops)
+            "ordering_operation" => if n.text("using_filesort") == "true" { .Some(.Sort) } else { .None }
+            "grouping_operation" | "duplicates_removal" => .Some(.Group)
+            "buffer_result" | "materialized_from_subquery" => .Some(.Keep)
+            "union_result" => .Some(.Together)
+            "table" => {
+                let changes = false
+                for k in ["insert", "update", "delete", "replace"] { if n.text(k) == "true" { changes = true } }
+                .Some(if changes { .Change } else { match access { "ALL" => .ReadAll, "index" => .ReadIndex, "" => .Other, _ => .Seek } })
+            }
+            _ => .None
+        }
+        let .Some(a) = act else { steps.push(up); continue }
+        steps.push(p.add(Step { act: a, name: if access.len() > 0 { access } else { n.key.clone() }, up, object: n.text("table_name"), index: n.text("key"), rows: n.number("rows_examined_per_scan") }))
+    }
+    // Here each cost is only of its step: what is above adds those below.
+    for i in 0..p.steps.len() { let k = p.steps.len() - 1 - i; let up = p.steps[k].up; if up != NONE && up > 0 { p.steps[up].total += p.steps[k].total } }
+    true
+}

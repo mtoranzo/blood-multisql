@@ -1,0 +1,113 @@
+namespace bmsql.plan
+
+/// The tree as text: a line for each step, with its level, what it does, its part of the cost and its rows.
+priv fn drawn(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.steps { out.push("${x.level} ${x.text(.En)} ${percent(x.share, .En)} ${rows_text(x.rows, .En)}${if x.real is .Some(n) { "/${rows_text(n, .En)}" } else { "" }}") }
+    out
+}
+
+priv fn texts(p: Plan) -> Vec<str> { let out: Vec<str> = []; for n in p.notes { out.push(n.text.clone()) }; out }
+
+/// The samples are written with ' instead of ".
+priv fn json(t: str) -> str { t.replace("'", "\"") }
+
+priv fn read(t: str, engine: bmsql.sql.Engine, real: bool) -> Vec<Plan> { unpack(t, engine, real, "SELECT 1", 3, .En) }
+
+priv fn batch(statements: str) -> str { "<?xml version='1.0'?><!-- a > b --><ShowPlanXML xmlns='x' Version='1.5'><BatchSequence><Batch><Statements>$statements</Statements></Batch></BatchSequence></ShowPlanXML>" }
+
+priv fn scan(t: str) -> str { "<QueryPlan><RelOp PhysicalOp='Table Scan' LogicalOp='Table Scan' EstimateRows='5' EstimatedTotalSubtreeCost='1'><TableScan><Object Schema='[dbo]' Table='[$t]'/></TableScan></RelOp></QueryPlan>" }
+
+const ONE: str = "<StmtSimple StatementText=\"SELECT city FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status = N&apos;open&apos; AND 1 &lt; 2\" StatementType='SELECT'><QueryPlan><MissingIndexes><MissingIndexGroup Impact='98.6'><MissingIndex Database='[demo]' Schema='[dbo]' Table='[orders]'><ColumnGroup Usage='EQUALITY'><Column Name='[status]' ColumnId='4'/></ColumnGroup><ColumnGroup Usage='INCLUDE'><Column Name='[customer id]' ColumnId='2'/></ColumnGroup></MissingIndex></MissingIndexGroup></MissingIndexes><Warnings><PlanAffectingConvert ConvertIssue='Seek Plan' Expression='CONVERT_IMPLICIT(nvarchar(20),[o].[status],0)'/><PlanAffectingConvert ConvertIssue='Cardinality Estimate' Expression='other'/></Warnings><RelOp PhysicalOp='Nested Loops' LogicalOp='Inner Join' EstimateRows='400' EstimatedTotalSubtreeCost='1.0' EstimateRebinds='0' EstimateRewinds='0'><OutputList/><NestedLoops><RelOp PhysicalOp='Clustered Index Scan' LogicalOp='Clustered Index Scan' EstimateRows='400' EstimatedTotalSubtreeCost='0.8' TableCardinality='120000' EstimateRebinds='0' EstimateRewinds='0'><IndexScan Ordered='0'><Object Database='[demo]' Schema='[dbo]' Table='[orders]' Index='[PK_orders]'/><Predicate><ScalarOperator><Subquery/></ScalarOperator></Predicate></IndexScan></RelOp><RelOp PhysicalOp='Clustered Index Seek' LogicalOp='Clustered Index Seek' EstimateRows='1' EstimatedTotalSubtreeCost='0.15' TableCardinality='500' EstimateRebinds='399' EstimateRewinds='0'><IndexScan Lookup='1'><Object Database='[demo]' Schema='[sales]' Table='[customers]' Index='[PK_customers]'/></IndexScan></RelOp></NestedLoops></RelOp></QueryPlan></StmtSimple>"
+
+test "a plan of SQL Server is read with its costs, rows and warnings" {
+    let l = read(batch(ONE), .SqlServer, false)
+    assert l.len() == 1 && l[0].problem == "" && l[0].line == 3
+    assert l[0].sql == "SELECT city FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status = N'open' AND 1 < 2"
+    assert drawn(l[0]) == ["0 Return the result 0% 400", "1 Match row by row 5% 400", "2 Read all of orders 80% 400", "2 Bring from sales.customers the rows found 15% 400"]
+    assert l[0].worst == 2 && l[0].tables == "orders, sales.customers"
+    let t = texts(l[0])
+    assert t.len() == 3
+    assert t[0] == "The costliest step is \"Read all of orders\": 80% of the cost. The table has 120,000 rows."
+    assert t[1] == "The server suggests an index on orders (status). It estimates that the cost would drop by 99%."
+    assert l[0].notes[1].copy == "CREATE INDEX [ix_orders_status] ON [dbo].[orders] ([status]) INCLUDE ([customer id]);"
+    assert t[2] == "Converting a type may prevent an index from being used: CONVERT_IMPLICIT(nvarchar(20),[o].[status],0)"
+}
+
+test "the texts of a plan are in both languages" {
+    let l = unpack(batch(ONE), .SqlServer, false, "", 1, .Es)
+    let t = texts(l[0])
+    assert t[0] == "El paso más costoso es \"Recorrer orders completa\": 80 % del costo. La tabla tiene 120.000 filas."
+    assert t[1].starts_with("El servidor sugiere un índice en orders (status).")
+    for a in [Act.Return, .Change, .ReadAll, .ReadSome, .ReadIndex, .Seek, .Fetch, .Loops, .Merge, .Hash, .Sort, .Group, .Filter, .Compute, .First, .Together, .Keep, .Kept, .Share, .Values, .Function] {
+        let x = Step { act: a, name: "n", object: "t", index: "i" }
+        assert x.text(.En).len() > 0 && x.text(.En) != x.text(.Es)
+        // Without a table there is nothing to say about it.
+        let y = Step { act: a, name: "n" }
+        assert !y.text(.En).contains("  ") && !y.text(.En).ends_with(" ")
+    }
+}
+
+test "several statements of SQL Server, and those without a plan" {
+    let l = read(batch("<StmtSimple StatementText='DECLARE @a int' StatementType='ASSIGN'></StmtSimple><StmtSimple StatementText=';&#xA; SELECT * FROM a' StatementType='SELECT'>${scan("a")}</StmtSimple><StmtCond StatementText='IF 1=1' StatementType='COND'><Condition/><Then><Statements><StmtSimple StatementText='DELETE b' StatementType='DELETE'>${scan("b")}</StmtSimple></Statements></Then></StmtCond><StmtSimple StatementText='; CREATE TABLE c(x int)' StatementType='CREATE TABLE'/>"), .SqlServer, false)
+    assert l.len() == 3 && l[0].sql == "SELECT * FROM a" && l[0].tables == "a" && l[1].tables == "b"
+    assert l[2].sql == "CREATE TABLE c(x int)" && l[2].steps.len() == 0 && l[2].problem.contains("has no plan")
+    // SQL Server writes the line ends of a statement in either way.
+    assert read(batch("<StmtSimple StatementText='SELECT *&#xd;&#xa;FROM a' StatementType='SELECT'>${scan("a")}</StmtSimple>"), .SqlServer, false)[0].sql == "SELECT *\r\nFROM a"
+    // The statements of a procedure take the place of the one that calls it.
+    let called = read(batch("<StmtSimple StatementText='EXEC p' StatementType='EXECUTE PROC'><StoredProc ProcName='p'><Statements><StmtSimple StatementText='UPDATE b SET x=1' StatementType='UPDATE'>${scan("b")}</StmtSimple></Statements></StoredProc></StmtSimple>"), .SqlServer, false)
+    assert called.len() == 1 && called[0].sql == "UPDATE b SET x=1"
+    let none = read(batch("<StmtSimple StatementText='SELECT 1' StatementType='SELECT WITHOUT QUERY'/>"), .SqlServer, false)
+    assert none.len() == 1 && none[0].problem.contains("doesn't read any table") && none[0].sql == "SELECT 1"
+}
+
+test "the real rows add those of every processor, and a bad estimate is told" {
+    let l = read(batch("<StmtSimple StatementText='UPDATE orders SET amount=0' StatementType='UPDATE'><QueryPlan><RelOp PhysicalOp='Clustered Index Update' LogicalOp='Update' EstimateRows='10' EstimatedTotalSubtreeCost='1'><RunTimeInformation><RunTimeCountersPerThread Thread='0' ActualRows='90000' ActualExecutions='1'/></RunTimeInformation><Update><Object Schema='[dbo]' Table='[orders]'/><RelOp PhysicalOp='Index Seek' LogicalOp='Index Seek' EstimateRows='10' EstimatedTotalSubtreeCost='0.1'><RunTimeInformation><RunTimeCountersPerThread Thread='1' ActualRows='50000' ActualExecutions='1'/><RunTimeCountersPerThread Thread='2' ActualRows='40000' ActualExecutions='1'/><RunTimeCountersPerThread Thread='0' ActualRows='0' ActualExecutions='0'/></RunTimeInformation><IndexScan><Object Schema='[dbo]' Table='[orders]' Index='[ix_status]'/></IndexScan></RelOp></Update></RelOp></QueryPlan></StmtSimple>"), .SqlServer, true)
+    assert drawn(l[0]) == ["0 Apply the changes to orders 90% 10/90,000", "1 Search in orders by its index ix_status 10% 10/90,000"]
+    assert distance(l[0].steps[1]) == 9000.0 && l[0].returned() is .None
+    assert texts(l[0])[1] == "The estimate was far off in \"Apply the changes to orders\": it expected 10 rows and there were 90,000."
+}
+
+const JOIN: str = "[{'Plan':{'Node Type':'Limit','Total Cost':100.0,'Plan Rows':3,'Actual Rows':3,'Actual Loops':1,'Plans':[{'Node Type':'Nested Loop','Parent Relationship':'Outer','Total Cost':1000.0,'Plan Rows':50,'Actual Rows':3,'Actual Loops':1,'Workers':[{'Worker Number':0,'Actual Rows':9}],'Plans':[{'Node Type':'Seq Scan','Parent Relationship':'Outer','Relation Name':'orders','Total Cost':200.0,'Plan Rows':40000,'Actual Rows':10,'Actual Loops':1,'Filter':'(status = \\'open\\')'},{'Node Type':'Index Scan','Parent Relationship':'Inner','Relation Name':'customers','Index Name':'customers_pkey','Index Cond':'(id = 1)','Total Cost':8.0,'Plan Rows':1,'Actual Rows':1,'Actual Loops':10}]}]},'Planning Time':1.9,'Triggers':[]}]"
+
+test "a plan of PostgreSQL counts what is repeated, and doesn't blame what was stopped" {
+    let l = read(json(JOIN.replace("\\'", "")), .Postgres, true)
+    assert l.len() == 1 && l[0].problem == "" && l[0].sql == "SELECT 1"
+    assert drawn(l[0]) == ["0 Return the result 0% 3/3", "1 Take the first rows 0% 3/3", "2 Match row by row 72% 50/3", "3 Read orders until there are enough rows 20% 40,000/10", "3 Search in customers by its index customers_pkey 8% 10/10"]
+    // The table was expected to give 40,000 rows, but reading it was stopped once there were enough.
+    assert distance(l[0].steps[3]) == 0.0 && l[0].returned() == .Some(3)
+    let update = read(json("[{'Plan':{'Node Type':'ModifyTable','Operation':'Update','Relation Name':'orders','Total Cost':8.0,'Plan Rows':0,'Plans':[{'Node Type':'Bitmap Heap Scan','Relation Name':'orders','Total Cost':8.0,'Plan Rows':5,'Plans':[{'Node Type':'Bitmap Index Scan','Index Name':'ix','Total Cost':6.0,'Plan Rows':5}]}]}}]"), .Postgres, false)
+    assert drawn(update[0]) == ["0 Apply the changes to orders 0% 0", "1 Bring from orders the rows found 25% 5", "2 Search in orders by its index ix 75% 5"]
+}
+
+test "a plan of MySQL adds the cost of each table" {
+    let l = read(json("{'query_block':{'select_id':1,'cost_info':{'query_cost':'100.0'},'ordering_operation':{'using_filesort':true,'nested_loop':[{'table':{'table_name':'orders','access_type':'ALL','rows_examined_per_scan':120000,'cost_info':{'read_cost':'70.0','eval_cost':'10.0'}}},{'table':{'table_name':'customers','access_type':'eq_ref','key':'PRIMARY','rows_examined_per_scan':1,'cost_info':{'read_cost':'15.0','eval_cost':'5.0'}}}]}}}"), .MySql, false)
+    assert drawn(l[0]) == ["0 Return the result 0% 0", "1 Sort 0% 0", "2 Match row by row 0% 0", "3 Read all of orders 80% 120,000", "3 Search in customers by its index PRIMARY 20% 1"]
+}
+
+test "what can't be read says so" {
+    for t in ["", "x", "<", "<a", "<a/>", "<ShowPlanXML", "<ShowPlanXML>", "<ShowPlanXML><b></ShowPlanXML>", "<ShowPlanXML a='1></ShowPlanXML>", "<ShowPlanXML/><c/>", "</ShowPlanXML>", "<!DOCTYPE x><ShowPlanXML/>", "<ShowPlanXML><!--", "< >", "<ShowPlanXML>${ONE}"] {
+        let l = read(t, .SqlServer, false)
+        assert l.len() == 1 && l[0].problem == "The plan that the server sent couldn't be read." && l[0].steps.len() == 0
+    }
+    for engine in [bmsql.sql.Engine.Postgres, .MySql] {
+        for t in ["", "x", "[", "[]", "{}", "[{}]", "[1]", "3", "null", "\"a\"", "[{\"Plan\":3}]", "[{\"Plan\":{}}]", "[{\"Plan\":{\"Node Type\":\"Seq Scan\"}}", "{\"query_block\":[]}"] {
+            let l = read(t, engine, false)
+            assert l.len() == 1 && l[0].problem.len() > 0
+        }
+    }
+    // Numbers that aren't, or that are endless, don't break the calculations.
+    let odd = read(json("[{'Plan':{'Node Type':'Something new','Total Cost':'abc','Plan Rows':1e300,'Actual Rows':-5,'Actual Loops':1e300}}]"), .Postgres, true)
+    assert odd[0].problem == "" && odd[0].worst == NONE && odd[0].steps[1].text(.En) == "Something new"
+}
+
+test "a very deep plan is cut and says so" {
+    let n: u64 = 5000
+    let x = batch("<StmtSimple StatementText='s' StatementType='SELECT'><QueryPlan>${"<RelOp PhysicalOp='Filter' EstimateRows='1' EstimatedTotalSubtreeCost='1'>".repeat(n)}${"</RelOp>".repeat(n)}</QueryPlan></StmtSimple>")
+    let a = read(x, .SqlServer, false)
+    let b = read(json("[{'Plan':${"{'Node Type':'Sort','Total Cost':1,'Plans':[".repeat(n)}{'Node Type':'Result'}${"]}".repeat(n)}}]"), .Postgres, false)
+    for l in [a, b] {
+        assert l[0].steps.len() == MOST_STEPS && l[0].cut && l[0].steps[MOST_STEPS - 1].level == MOST_STEPS - 1
+        assert texts(l[0])[l[0].notes.len() - 1] == "The plan has more steps: only the first 2,000 are shown."
+    }
+}

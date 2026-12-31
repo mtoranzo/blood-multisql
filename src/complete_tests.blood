@@ -1,51 +1,257 @@
 namespace bmsql.sql
 
-priv fn structure() -> Vec<bmsql.schema.Item> {
-    let v: Vec<bmsql.schema.Item> = []
-    for t in ["customers", "Order lines"] { v.push(bmsql.schema.Item { kind: .Table, schema: "dbo", parent: "", name: t.clone(), detail: "" }) }
-    v.push(bmsql.schema.Item { kind: .Table, schema: "sales", parent: "", name: "invoices", detail: "" })
-    for c in [("customers", "id"), ("customers", "full_name"), ("Order lines", "id"), ("Order lines", "customer_id")] { v.push(bmsql.schema.Item { kind: .Column, schema: "dbo", parent: c.0.clone(), name: c.1.clone(), detail: "int null" }) }
-    v.push(bmsql.schema.Item { kind: .Column, schema: "sales", parent: "invoices", name: "total", detail: "money null" })
-    v.push(bmsql.schema.Item { kind: .Procedure, schema: "dbo", parent: "", name: "customer_report", detail: "" })
+priv fn of_table(schema: str, name: str, columns: Vec<str>) -> Vec<bmsql.schema.Item> {
+    let v: Vec<bmsql.schema.Item> = [bmsql.schema.Item { kind: .Table, schema: schema.clone(), parent: "", name: name.clone(), detail: "" }]
+    for c in columns { v.push(bmsql.schema.Item { kind: .Column, schema: schema.clone(), parent: name.clone(), name: c.clone(), detail: if c.ends_with("id") { "int not null" } else { "varchar(40) null" } }) }
     v
 }
 
-/// What is offered where the `|` is, separated by commas.
-priv fn offers(t: str, asked: bool) -> str {
-    let at = t.find("|") ?? 0
-    let c = complete(t.replace("|", ""), at, .SqlServer, structure(), asked, .En)
+/// A shop: orders of a customer, shipped to another; lines of a composite key; employees with a boss; and invoices in another schema.
+priv fn shop(schema: str) -> bmsql.names.Names {
+    let v: Vec<bmsql.schema.Item> = []
+    for x in [("customers", "id,full_name,city_id"), ("orders", "id,customer_id,ship_to_id,note"), ("Order lines", "order_id,line,product_id"), ("line_notes", "id,order_id,line,text"), ("employees", "id,boss_id,name"), ("cities", "id,name,order")] {
+        let columns: Vec<str> = []
+        for c in x.1.split(",") { columns.push(c.clone()) }
+        for i in of_table(schema, x.0, columns) { v.push(i.clone()) }
+    }
+    for i in of_table("sales", "invoices", ["id", "order_id", "total"]) { v.push(i.clone()) }
+    v.push(bmsql.schema.Item { kind: .Procedure, schema: schema.clone(), parent: "", name: "customer_report", detail: "" })
+    v.push(bmsql.schema.Item { kind: .Function, schema: schema.clone(), parent: "", name: "full_address(integer)", detail: "" })
+    let keys: Vec<Vec<str>> = []
+    for t in ["customers", "orders", "employees", "cities"] { keys.push([schema.clone(), t.clone(), "id"]) }
+    let links: Vec<Vec<str>> = []
+    for x in [("fk_order", "Order lines", "order_id", "orders", "id"), ("fk_city", "customers", "city_id", "cities", "id"), ("fk_boss", "employees", "boss_id", "employees", "id"), ("fk_line", "line_notes", "order_id", "Order lines", "order_id"), ("fk_line", "line_notes", "line", "Order lines", "line"),
+        ("fk_buyer", "orders", "customer_id", "customers", "id"), ("fk_ship", "orders", "ship_to_id", "customers", "id"), ("fk_invoice", "invoices", "order_id", "orders", "id")] {
+        links.push([x.0.clone(), if x.1 == "invoices" { "sales" } else { schema.clone() }, x.1.clone(), x.2.clone(), schema.clone(), x.3.clone(), x.4.clone()])
+    }
+    bmsql.names.build(v, keys, links, [[schema.clone(), "orders", "1500", "0", "0"]])
+}
+
+priv fn completion(t: str, asked: bool, engine: Engine) -> Completion {
+    let none: Map<str, u64> = Map.new()
+    complete(t.replace("|", ""), t.find("|") ?? 0, engine, shop(if engine == .Postgres { "public" } else { "dbo" }), none, asked, .En)
+}
+
+priv fn joined(c: Completion) -> str {
     let v: Vec<str> = []
     for x in c.list { v.push(x.insert.clone()) }
-    std.text.join(v, ",")
+    std.text.join(v, "; ")
 }
 
-test "tables after FROM and columns of the tables in the script" {
-    assert offers("SELECT * FROM cu|", false) == "customers"
-    assert offers("SELECT * FROM inv|", false) == "sales.invoices"
-    assert offers("SELECT * FROM or|", false) == "[Order lines]"
-    assert offers("SELECT fu| FROM customers", false) == "full_name,full,function"
-    assert offers("SELECT name| FROM customers", false) == "full_name"
+/// Cases, with the cursor in `|`, whose offer isn't the expected one. If that ends in `…`, only the beginning counts.
+priv fn wrong(cases: Vec<(str, str)>, asked: bool = false, engine: Engine = .SqlServer) -> str {
+    let out = ""
+    for c in cases {
+        let o = joined(completion(c.0, asked, engine))
+        let ok = if c.1.ends_with("…") { o.starts_with(c.1.replace("…", "")) } else { o == c.1 }
+        if !ok { out.push("\n${c.0}\n  -> $o") }
+    }
+    out
 }
 
-test "after a dot, only what belongs there" {
-    assert offers("SELECT c.| FROM customers c JOIN [Order lines] AS o ON 1 = 1", false) == "id,full_name"
-    assert offers("SELECT * FROM customers c JOIN [Order lines] AS o ON o.cu|", false) == "customer_id"
-    assert offers("SELECT * FROM sales.|", false) == "invoices"
-    assert offers("SELECT i.| FROM customers c, sales.invoices i", false) == "total"
-    assert offers("SELECT x.| FROM customers c", false) == ""
-    assert offers("SELECT a.| FROM customers a;\nSELECT a.id FROM sales.invoices a", false) == "id,full_name"
+test "tables, with an alias that nobody uses" {
+    assert wrong([
+        ("SELECT * FROM cu|", "customers c"),
+        ("SELECT * FROM inv|", "sales.invoices i"),
+        ("SELECT * FROM ol|", "[Order lines] ol"),
+        ("SELECT * FROM ln|", "line_notes ln"),
+        ("SELECT * FROM lines|", "[Order lines] ol"),
+        ("SELECT * FROM sales.|", "invoices i"),
+        ("SELECT * FROM sales.in|", "invoices i"),
+        ("SELECT * FROM [sales].|", "invoices i"),
+        ("SELECT * FROM nothing.|", ""),
+        ("SELECT * FROM other.dbo.|", ""),
+        ("SELECT * FROM sal|", "sales.invoices i"),
+        ("SELECT * FROM orders, |", "customers c; orders o; [Order lines] ol…"),
+        ("SELECT * FROM cities c, cu|", "customers cu"),
+        ("SELECT * FROM cities c, employees cu, cu|", "customers cus"),
+        // The alias is already there.
+        ("SELECT * FROM cu| c WHERE 1 = 1", "customers"),
+        ("SELECT * FROM cu| AS c", "customers"),
+        ("SELECT * FROM cu| WHERE id = 1", "customers c"),
+        ("UPDATE cu|", "customers"),
+        ("DELETE FROM cu|", "customers"),
+        ("INSERT INTO cu|", "customers"),
+        ("SELECT * FROM |", "customers c; orders o; [Order lines] ol; line_notes ln; employees e; cities c; sales.invoices i"),
+    ]) == ""
+}
+
+test "joins by foreign key first, in both directions" {
+    assert wrong([("SELECT * FROM orders o JOIN |", "customers c ON c.id = o.customer_id; customers c ON c.id = o.ship_to_id; [Order lines] ol ON ol.order_id = o.id; sales.invoices i ON i.order_id = o.id; customers c ON ; …")]) == ""
+    assert wrong([
+        ("SELECT * FROM orders o JOIN cu|", "customers c ON c.id = o.customer_id; customers c ON c.id = o.ship_to_id; customers c ON "),
+        ("SELECT * FROM orders o\nLEFT JOIN cu|\nWHERE o.id = 1", "customers c ON c.id = o.customer_id; customers c ON c.id = o.ship_to_id; customers c ON "),
+        ("SELECT * FROM orders JOIN cu|", "customers c ON c.id = orders.customer_id; customers c ON c.id = orders.ship_to_id; customers c ON "),
+        // Of all the tables already there.
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id JOIN cit|", "cities ci ON ci.id = c.city_id; cities ci ON "),
+        // One of the two keys is used: the other one, with another alias.
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id JOIN cu|", "customers cu ON cu.id = o.ship_to_id; customers cu ON "),
+        // Composite, and to itself.
+        ("SELECT * FROM [Order lines] ol JOIN li|", "line_notes ln ON ln.order_id = ol.order_id AND ln.line = ol.line; …"),
+        ("SELECT * FROM employees e JOIN em|", "employees em ON em.id = e.boss_id; employees em ON em.boss_id = e.id; employees em ON "),
+        ("SELECT * FROM orders o JOIN sales.|", "invoices i ON i.order_id = o.id; invoices i ON "),
+        // The condition is already there.
+        ("SELECT * FROM orders o JOIN cu| ON 1 = 1", "customers c"),
+        ("SELECT * FROM orders o JOIN cu| c ON 1 = 1", "customers"),
+        ("SELECT * FROM orders o CROSS JOIN cu|", "customers c"),
+        // Only the tables of this part of the text.
+        ("SELECT * FROM orders; SELECT * FROM cities c JOIN cu|", "customers cu ON cu.city_id = c.id; customers cu ON "),
+        ("SELECT * FROM cities c WHERE EXISTS (SELECT 1 FROM orders o JOIN cu|)", "customers cu ON cu.id = o.customer_id; customers cu ON cu.id = o.ship_to_id; customers cu ON "),
+    ]) == ""
+    assert wrong([("select * from orders o join cu|", "customers c ON c.id = o.customer_id; customers c ON c.id = o.ship_to_id; customers c ON ")], false, .Postgres) == ""
+}
+
+test "conditions after ON" {
+    assert wrong([
+        ("SELECT * FROM orders o JOIN customers c ON |", "c.id = o.customer_id; c.id = o.ship_to_id"),
+        ("SELECT * FROM customers c JOIN orders o ON |", "o.customer_id = c.id; o.ship_to_id = c.id"),
+        ("SELECT * FROM [Order lines] ol JOIN line_notes ln ON |", "ln.order_id = ol.order_id AND ln.line = ol.line"),
+        ("SELECT * FROM employees e JOIN employees b ON |", "b.boss_id = e.id; b.id = e.boss_id"),
+        ("SELECT * FROM cities c JOIN orders o ON |", ""),
+        ("SELECT * FROM orders o JOIN customers c ON c.|", "id; full_name; city_id"),
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.|", "id; customer_id; ship_to_id; note"),
+    ]) == ""
+}
+
+test "columns after a dot" {
+    assert wrong([
+        ("SELECT c.| FROM customers c JOIN [Order lines] AS ol ON 1 = 1", "id; full_name; city_id"),
+        ("SELECT * FROM customers c JOIN [Order lines] AS ol ON ol.or|", "order_id"),
+        ("SELECT * FROM orders WHERE cid| = 1", "customer_id"),
+        ("SELECT i.| FROM customers c, sales.invoices i", "id; order_id; total"),
+        ("SELECT invoices.| FROM sales.invoices", "id; order_id; total"),
+        ("SELECT c.| FROM cities c", "id; name; [order]"),
+        ("SELECT x.| FROM customers c", ""),
+        ("SELECT a.| FROM customers a;\nSELECT a.id FROM sales.invoices a", "id; full_name; city_id"),
+        ("SELECT a.id FROM customers a\nGO\nSELECT a.| FROM sales.invoices a", "id; order_id; total"),
+        ("SELECT * FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.|)", "id; full_name; city_id"),
+    ]) == ""
+}
+
+test "columns of this statement, with alias if there are several tables" {
+    assert wrong([
+        ("SELECT fu| FROM customers", "full_name; dbo.full_address(; …"),
+        ("SELECT * FROM customers WHERE city| = 1", "city_id"),
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id WHERE full_n|", "c.full_name"),
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY note|", ""),
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY not|", "o.note"),
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY no|", "o.note; not…"),
+        ("UPDATE customers SET ful|", "full_name"),
+        ("UPDATE c SET ful| FROM customers c JOIN cities x ON 1 = 1", "full_name"),
+        ("INSERT INTO customers (ful|", "full_name"),
+        ("INSERT INTO customers (id, ci|", "city_id"),
+        ("DELETE FROM customers WHERE ci|", "city_id"),
+        ("SELECT * FROM orders WHERE customer_id IN (SELECT ful| FROM customers)", "customers.full_name…"),
+    ]) == ""
+}
+
+test "subqueries and WITH" {
+    assert wrong([
+        ("SELECT x.| FROM (SELECT id, full_name AS name, 1 + 1 total, count(*) c FROM customers) x", "id; name; total; c"),
+        ("SELECT x.| FROM (SELECT * FROM cities) AS x", "id; name; [order]"),
+        ("SELECT x.| FROM (SELECT c.*, o.note FROM customers c JOIN orders o ON 1 = 1) x", "id; full_name; city_id; note"),
+        ("WITH a AS (SELECT id, note FROM orders) SELECT a.| FROM a", "id; note"),
+        ("WITH a (x, y) AS (SELECT id, note FROM orders) SELECT * FROM a t WHERE t.|", "x; y"),
+        ("WITH a AS (SELECT id FROM orders), b AS (SELECT * FROM a) SELECT b.| FROM b", "id"),
+        ("WITH recent AS (SELECT id FROM orders) SELECT * FROM re|", "recent r"),
+        // What can't be deduced isn't invented.
+        ("SELECT x.| FROM (SELECT 1 + 1 FROM orders) x", ""),
+        ("SELECT x.| FROM (SELECT id, 1 + 1 FROM orders) x", "id"),
+        ("SELECT x.| FROM somewhere x", ""),
+        ("SELECT x.| FROM (SELECT", ""),
+        ("WITH a AS (SELECT * FROM a) SELECT a.| FROM a", ""),
+        ("SELECT * FROM (SELECT o.| FROM orders o) x", "id; customer_id; ship_to_id; note"),
+    ]) == ""
+}
+
+test "the star is replaced with its columns" {
+    assert wrong([
+        ("SELECT *| FROM cities", "id, name, [order]"),
+        ("SELECT TOP 5 *| FROM cities", "id, name, [order]"),
+        ("SELECT c.*| FROM cities c, orders o", "c.id, c.name, c.[order]"),
+        ("SELECT o.id, c.*| FROM cities c, orders o", "c.id, c.name, c.[order]"),
+        ("SELECT *| FROM cities c JOIN employees e ON 1 = 1", "c.id, c.name, c.[order], e.id, e.boss_id, e.name"),
+        ("SELECT *| FROM (SELECT id, note n FROM orders) x", "id, n"),
+        ("SELECT *| FROM somewhere", ""),
+        ("SELECT *| FROM cities, somewhere", ""),
+        ("SELECT *|", ""),
+        ("SELECT count(*|) FROM cities", ""),
+        ("SELECT id *| FROM cities", ""),
+        ("SELECT 2 *| 3 FROM cities", ""),
+    ]) == ""
+    let c = completion("SELECT *| FROM cities", false, .SqlServer)
+    assert !c.sure && c.typed == 1 && c.list[0].text == "The 3 columns"
+    assert completion("SELECT c.*| FROM cities c", false, .SqlServer).typed == 3
 }
 
 test "stays quiet in comments, texts, numbers and finished words" {
-    for t in ["-- cu|", "SELECT 'cu|", "SELECT 'cu|' FROM customers", "/* cu|", "/* cu| */", "SELECT 12|", "SELECT @cu|", "SELECT c| FROM customers", "SELECT * FROM customers|", "SELECT|", "SELECT [cu|"] { assert offers(t, false) == "" }
-    assert offers("SELECT 'a' + cu| FROM customers", false).starts_with("customers")
-    assert offers("-- a\ncu|", false).starts_with("customers")
+    for t in ["-- cu|", "SELECT 'cu|", "SELECT 'cu|' FROM customers", "/* cu|", "/* cu| */", "SELECT 12|", "SELECT @cu|", "SELECT c| FROM customers", "SELECT * FROM customers|", "SELECT|", "SELECT [cu|", "SELECT |", "SELECT * FROM customers WHERE |", "|", "SELECT id AS fu| FROM customers", "SELECT * FROM customers WHERE id| = 1", "SELECT 1 -- FROM cu|", "SELECT 'it''s cu|", "SELECT * FROM customers |", "SELECT * FROM| customers"] { assert wrong([(t.clone(), "")]) == "" }
+    assert wrong([("SELECT 'a' + city| FROM customers", "city_id"), ("-- a\nsel|", "select"), ("SELECT 1 /* x */ FROM cu|", "customers c"), ("SELECT '--' FROM cu|", "customers c")]) == ""
+    assert wrong([("SELECT $$$$ cu| $$$$", ""), ("SELECT * FROM \"cu|", "")], false, .Postgres) == ""
+}
+
+test "broken text while typing" {
+    assert wrong([
+        ("SELECT c.| FROM customers c WHERE (id = 1", "id; full_name; city_id"),
+        ("SELECT c.id, c.| c.full_name FROM customers c", "id; full_name; city_id"),
+        ("SELECT , c.| FROM customers c JOIN", "id; full_name; city_id"),
+        ("SELECT * FROM customers c WHERE c.| AND", "id; full_name; city_id"),
+        ("SELECT * FROM orders o JOIN customers c ON JOIN cities x ON x.|", "id; name; [order]"),
+        ("SELECT * FROM (((( cu|", "customers c"),
+        (")))) SELECT * FROM cu|", "customers c"),
+        ("FROM cu|", "customers c"),
+        ("SELECT * FROM customers c WHERE c.id = 1 SELECT o.| FROM orders o", "id; customer_id; ship_to_id; note"),
+        ("ON |", ""),
+        (".|", ""),
+        ("..|", ""),
+        ("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id AND o.|\nWHERE o.id = 1", "id; customer_id; ship_to_id; note"),
+        ("SELECT CASE WHEN o.| FROM orders o", "id; customer_id; ship_to_id; note"),
+    ]) == ""
+    // Wherever the cursor is, it answers.
+    let t = "WITH a (x) AS (SELECT TOP (3) o.id FROM orders o) UPDATE c SET c.x = (SELECT [a b].* FROM a, (SELECT 'x' AS y) z) FROM customers c JOIN a ON a.x = c.id; EXEC p @x = 1"
+    for i in 0..=t.len() {
+        for cut in [t[0..i].clone(), t[i..t.len()].clone()] {
+            let none: Map<str, u64> = Map.new()
+            for at in [0u64, cut.len() / 2, cut.len()] { let _ = complete(cut, at, .SqlServer, shop("dbo"), none, true, .En) }
+        }
+    }
 }
 
 test "procedures, keywords and Ctrl+Space" {
-    assert offers("EXEC cu|", false) == "customer_report"
-    assert offers("sel|", false) == "select" && offers("SEL|", false) == "SELECT"
-    assert offers("SELECT * FROM |", false) == "" && offers("SELECT * FROM |", true) == "customers,[Order lines],sales.invoices"
+    assert wrong([
+        ("EXEC cu|", "customer_report"),
+        ("sel|", "select"),
+        ("SEL|", "SELECT"),
+        ("SELECT * FROM customers c WHE|", "WHERE; WHEN"),
+        ("SELECT * FROM customers c GROUP |", ""),
+        ("SELECT coun|, id FROM cities", "count(; …"),
+        ("SELECT COUN|(*) FROM cities", "COUNT; …"),
+    ]) == ""
+    assert wrong([("SELECT * FROM customers GROUP B|", "BETWEEN; BY; …"), ("SELECT | FROM cities", "id; name; [order]; …"), ("SELECT * FROM cities WHERE id| = 1", "id…")], true) == ""
+}
+
+test "Enter accepts by itself only where something is missing" {
+    // `customers cu` may be an alias, and the line may end there.
+    let c = completion("SELECT * FROM customers whe|", false, .SqlServer)
+    assert c.list.len() > 0 && !c.sure
+    assert completion("SELECT * FROM customers\nwhe|", false, .SqlServer).sure
+    assert completion("SELECT * FROM cu|", false, .SqlServer).sure
+    // A complete word offers nothing, unless it is asked for.
+    assert completion("SELECT * FROM orders|", false, .SqlServer).list.len() == 0
+    let a = completion("SELECT * FROM orders|", true, .SqlServer)
+    assert a.list.len() > 0 && !a.sure
+}
+
+test "first what starts with it, then its words, then what contains it; and before, what is used the most" {
+    let v: Vec<bmsql.schema.Item> = []
+    for t in ["reorder", "old_order", "orders", "order_types", "border"] { for i in of_table("dbo", t, ["id"]) { v.push(i.clone()) } }
+    let names = bmsql.names.build(v, [], [], [])
+    let used: Map<str, u64> = Map.new()
+    let t = "UPDATE ord"
+    assert joined(complete(t, t.len(), .SqlServer, names, used, false, .En)) == "orders; order_types; old_order; reorder; border"
+    used.insert("order_types", 2)
+    used.insert("border", 9)
+    assert joined(complete(t, t.len(), .SqlServer, names, used, false, .En)) == "order_types; orders; old_order; border; reorder"
 }
 
 test "names are quoted only when needed" {

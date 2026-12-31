@@ -1,0 +1,87 @@
+namespace bmsql.sql
+
+fn sqls(s: str, engine: Engine) -> Vec<str> { let out: Vec<str> = []; for p in pieces(s, engine) { out.push(p.sql.clone()) }; out }
+
+fn refused(s: str, engine: Engine) -> str { for p in pieces(s, engine) { if refusal(p, engine) is .Some(x) { return "${x.word}:${x.line}" } }; "" }
+
+test "queries are separated where they end" {
+    assert sqls("SELECT 1; SELECT 2;\n\nSELECT 3", .Postgres) == ["SELECT 1", "SELECT 2", "SELECT 3"]
+    let v = pieces("SELECT 1; -- one\n\n-- two\nSELECT 2", .Postgres)
+    assert v.len() == 2 && v[1].sql == "-- two\nSELECT 2" && v[1].line == 3 && v[0].single
+    assert sqls("SELECT ';' AS a; SELECT $$$$;$$$$; SELECT \";\" /* ; */", .Postgres).len() == 3
+    assert sqls("; ;\n-- nothing\n", .Postgres).len() == 0 && sqls("  ", .SqlServer).len() == 0
+    assert sqls("SELECT 5--1; SELECT 2", .MySql).len() == 2 && sqls("SELECT 1 # ; \n; SELECT `;`", .MySql).len() == 2
+}
+
+test "in SQL Server a SELECT can follow another without a semicolon" {
+    assert sqls("SELECT a FROM t\nSELECT b FROM u", .SqlServer) == ["SELECT a FROM t", "SELECT b FROM u"]
+    assert sqls("SELECT 1 UNION ALL\nSELECT 2 EXCEPT SELECT 3", .SqlServer).len() == 1
+    assert sqls("WITH x AS (SELECT 1 AS a)\nSELECT a FROM x WHERE a IN (\nSELECT 1)", .SqlServer).len() == 1
+    assert sqls("SELECT [a;b] FROM t -- first\n-- second\nSELECT 2", .SqlServer) == ["SELECT [a;b] FROM t -- first", "-- second\nSELECT 2"]
+    // In the others it would be an error, and it has to stay one.
+    assert sqls("SELECT 1\nSELECT 2", .Postgres).len() == 1
+}
+
+test "what shares variables goes whole, and GO always separates" {
+    let s = "DECLARE @n int = 1;\nSELECT @n;\nSELECT 2;\nGO\nSELECT 3; SELECT 4\nGO 2\n"
+    let v = pieces(s, .SqlServer)
+    assert v.len() == 3 && !v[0].single && v[0].line == 1 && v[0].sql.contains("SELECT 2")
+    assert v[1].sql == "SELECT 3" && v[1].line == 5 && v[1].times == 2 && v[2].sql == "SELECT 4" && s[v[2].start..v[2].end].trim() == "SELECT 4"
+    for x in ["IF 1 = 1 SELECT 1; SELECT 2", "SET NOCOUNT ON; SELECT 1; SELECT 2", "BEGIN SELECT 1; SELECT 2; END", "SELECT 1; SELECT @@ROWCOUNT"] { assert sqls(x, .SqlServer).len() == 1 }
+}
+
+test "the cursor chooses its query" {
+    let s = "SELECT 1;\nSELECT 2;\n\n"
+    let v = pieces(s, .Postgres)
+    assert piece_at(v, 0) == .Some(0) && piece_at(v, 9) == .Some(0) && piece_at(v, 10) == .Some(1) && piece_at(v, s.len()) == .Some(1)
+    assert piece_at([], 0) is .None
+}
+
+test "only what reads is sent to SQL Server" {
+    for x in ["SELECT 1", "WITH a AS (SELECT 1 AS n) SELECT * FROM a", "(SELECT 1)", "DECLARE @a int; SET @a = 1; WHILE @a < 3 BEGIN SELECT @a; SET @a += 1 END", "SELECT 'DELETE', [UPDATE] FROM t -- DROP\n/* EXEC /* x */ COMMIT */", "SELECT * FROM a INNER MERGE JOIN b ON a.x = b.x OPTION (USE HINT('X'))", "SELECT name AS updated FROM t WITH (NOLOCK)"] { assert refused(x, .SqlServer) == "" }
+    assert refused("SELECT 1;\nUPDATE t SET a = 1", .SqlServer) == "UPDATE:2"
+    assert refused("SELECT * INTO b FROM a", .SqlServer) == "INTO:1" && refused("WITH a AS (SELECT 1 AS n) DELETE FROM a", .SqlServer) == "DELETE:1"
+    assert refused("sp_executesql N'COMMIT'", .SqlServer) == "SP_EXECUTESQL:1" && refused("[sp_executesql] N'COMMIT'", .SqlServer) == "EXEC:1"
+    assert refused("SELECT 1\nEXEC('COMMIT')", .SqlServer) == "EXEC:2" && refused("SELECT 1; {call dbo.x}", .SqlServer) == "CALL:1"
+    assert refused("SET IMPLICIT_TRANSACTIONS OFF", .SqlServer) == "IMPLICIT_TRANSACTIONS:1" && refused("SET TRANSACTION ISOLATION LEVEL SNAPSHOT", .SqlServer) == "SET TRANSACTION:1"
+    assert refused("BEGIN TRAN", .SqlServer) == "BEGIN TRANSACTION:1" && refused("BEGIN\nCOMMIT\nEND", .SqlServer) == "COMMIT:2" && refused("USE master", .SqlServer) == "USE:1"
+    assert refused("SELECT NEXT VALUE FOR s", .SqlServer) == "NEXT VALUE FOR:1" && refused("SELECT * FROM OPENQUERY(x, 'DELETE')", .SqlServer) == "OPENQUERY:1" && refused("MERGE t USING u ON 1 = 1 WHEN MATCHED THEN DELETE", .SqlServer) == "MERGE:1"
+}
+
+test "only what reads is sent to PostgreSQL and MySQL" {
+    for x in ["SELECT delete, update FROM t", "WITH a AS (SELECT 1) SELECT * FROM a FOR UPDATE", "EXPLAIN ANALYZE SELECT 1", "SHOW all", "SET search_path = a", "VALUES (1)", "(SELECT 1) UNION (SELECT 2)", "SELECT 'x; DELETE' /* /* */ DROP */"] { assert refused(x, .Postgres) == "" }
+    assert refused("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", .Postgres) == "DELETE:1" && refused("WITH a AS (SELECT 1)\nUPDATE t SET x = 1", .Postgres) == "UPDATE:2"
+    assert refused("EXPLAIN ANALYZE DELETE FROM t", .Postgres) == "DELETE:1" && refused("SELECT 1 INTO x", .Postgres) == "INTO:1"
+    for x in [("DO $$$$ BEGIN COMMIT; END $$$$", "DO:1"), ("CALL x()", "CALL:1"), ("COMMIT", "COMMIT:1"), ("SELECT 1; END", "END:1"), ("COPY t FROM '/x'", "COPY:1"), ("SET TRANSACTION READ WRITE", "SET TRANSACTION:1"), ("SET transaction_read_only = off", "SET TRANSACTION_READ_ONLY:1")] { assert refused(x.0, .Postgres) == x.1 }
+    // What is a comment for the others isn't one in MySQL.
+    assert refused("SELECT 1 /* /* */; DELETE FROM t -- */", .MySql) == "DELETE:1" && refused("SELECT 1 /*! INTO OUTFILE 'x' */", .MySql) == "/*! */:1"
+    assert refused("SET GLOBAL x = 1", .MySql) == "SET GLOBAL:1" && refused("SET autocommit = 1", .MySql) == "SET AUTOCOMMIT:1" && refused("SELECT REPLACE(a, 'b', 'c') FROM t", .MySql) == "" && refused("REPLACE INTO t VALUES (1)", .MySql) == "REPLACE:1"
+}
+
+test "values left to fill in are found" {
+    assert hole("INSERT INTO t (\n  a\n)\nVALUES (\n  <a, nvarchar(10)>\n);", .SqlServer) == .Some(5) && hole("DELETE FROM t\nWHERE <condición de búsqueda>;", .SqlServer) == .Some(2) && hole("WHERE <search condition>", .MySql) == .Some(1)
+    for x in ["SELECT a<b, c>d FROM t", "SELECT a < b, c > d", "SELECT '<a, int>'", "SELECT 1 -- <a, int>", "SELECT a <> b, c > 1", "SELECT data #>> '{a}'"] { assert hole(x, .Postgres) is .None }
+}
+
+test "an error is placed in the line of the text" {
+    let p = pieces("SELECT 1;\n\nSELECT a,\n  nope\nFROM t", .Postgres)[1].clone()
+    assert error_line(p, "x", 2) == 4 && error_line(p, "ERROR: column \"nope\" does not exist;", 0) == 4 && error_line(p, "ERROR: column t.nope does not exist", 0) == 3
+    assert error_line(p, "ERROR: syntax error at or near \"FROM\"", 0) == 5 && error_line(p, "ERROR: division by zero", 0) == 3 && error_line(p, "near 'x' at line 3", 0) == 5
+    // It appears in two lines.
+    assert error_line(Piece { sql: "SELECT x,\nx", start: 0, end: 1, line: 7 }, "column \"x\" does not exist", 0) == 7
+}
+
+test "templates use the real columns" {
+    let l: Vec<Field> = [Field { name: "id", kind: "int", key: true, automatic: true }, Field { name: "full name", kind: "nvarchar(50)" }, Field { name: "total", kind: "money", automatic: true }, Field { name: "age", kind: "int" }]
+    let t = table_name(.SqlServer, "dbo", "customers")
+    assert template(.Select, .SqlServer, t, l, .En) == "SELECT id, [full name], total, age\nFROM customers;"
+    assert template(.Insert, .SqlServer, t, l, .En) == "INSERT INTO customers (\n  [full name],\n  age\n)\nVALUES (\n  <full name, nvarchar(50)>,\n  <age, int>\n);"
+    assert template(.Update, .SqlServer, t, l, .En) == "UPDATE customers\nSET [full name] = <full name, nvarchar(50)>,\n    age = <age, int>\nWHERE id = <id, int>;"
+    let free: Vec<Field> = [Field { name: "Name", kind: "text" }]
+    assert template(.Delete, .Postgres, table_name(.Postgres, "sales", "Orders"), free, .Es) == "DELETE FROM sales.\"Orders\"\nWHERE <condición de búsqueda>;"
+    for k in [Template.Insert, .Update, .Delete] { assert !(hole(template(k, .Postgres, "x", free, .En), .Postgres) is .None) }
+}
+
+test "a result is called like its tables" {
+    assert tables_of("SELECT * FROM dbo.customers c JOIN [orders] o ON 1 = 1 JOIN customers d ON 1 = 1", .SqlServer) == "customers, orders" && tables_of("SELECT 1", .Postgres) == ""
+}

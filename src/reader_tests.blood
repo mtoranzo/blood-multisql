@@ -1,0 +1,71 @@
+namespace bmsql.reader
+
+fn job(id: u64, server: u64) -> Job { Job { id, server, engine: .SqlServer, conn_str: "", what: .Server } }
+
+test "a slow server doesn't take the turn of the others" {
+    let jobs: Vec<Job> = [job(1, 1), job(2, 1), job(3, 2)]
+    let one: Vec<Busy> = [Busy { id: 8, server: 1 }]
+    let two: Vec<Busy> = [Busy { id: 8, server: 1 }, Busy { id: 9, server: 1 }]
+    assert next(jobs, [], 2) == 0 && next(jobs, one, 2) == 0
+    // The first server already has all it is allowed.
+    assert next(jobs, two, 2) == 2 && next(jobs, one, 1) == 2
+    assert lanes_for(1) == 2 && lanes_for(12) == 4 && lanes_for(64) == 8
+}
+
+test "dropping a job never touches the one that follows on its thread" {
+    let q = Queue { jobs: [job(1, 1), job(2, 1)] }
+    assert q.turn(8) is .Work(_)
+    // It isn't waiting any more, so it is marked where it is.
+    assert !q.drop(1) && q.running.len() == 1 && q.running[0].dropped && q.jobs.len() == 1
+    // Meanwhile it ends, and the same thread takes the next one: its statement isn't of the dropped job.
+    assert q.finish(1, .None) is .None && q.turn(8) is .Work(_)
+    let active: Vec<bmsql.odbc.Active> = [bmsql.odbc.Active { stmt: 77, until: 0, job: 2 }]
+    assert bmsql.odbc.of_job(active, 1).len() == 0 && bmsql.odbc.of_job(active, 2) == [77]
+    assert !q.drop(1) && !q.running[0].dropped
+    // The checks of the application have no number, and nobody cancels them.
+    assert bmsql.odbc.of_job([bmsql.odbc.Active { stmt: 5, until: 0 }], 0).len() == 0
+}
+
+test "a job that hasn't started leaves the queue" {
+    let q = Queue { jobs: [job(1, 1), job(2, 1)] }
+    assert q.drop(2) && q.jobs.len() == 1 && !q.drop(2) && q.running.len() == 0
+}
+
+fn waiting(tab: u64, until: u64, seen: u64) -> Held { Held { tab, conn_str: "", conn: bmsql.odbc.nowhere(), writes: true, open: .Some(bmsql.changer.Open { state: .Open, mark: "", session: "", until }), seen } }
+
+fn decide(id: u64, tab: u64) -> Job { Job { id, server: 1, engine: .SqlServer, conn_str: "", what: .Settle { tab, commits: true } } }
+
+test "a pending transaction is looked at from time to time, and rolled back at its time" {
+    let s: u64 = 1_000_000_000
+    let q = Queue { jobs: [], held: [waiting(5, 300 * s, 0)] }
+    assert q.due(2 * s) is .None
+    let first = q.due(LOOK_S * s)
+    assert !(first is .None) && q.held.len() == 0
+    // Still there: it goes back, and the next look is counted from now.
+    assert q.tended(5, .Some(waiting(5, 300 * s, 299 * s))) is .None && q.held.len() == 1 && q.tending.len() == 0
+    assert q.due(299 * s) is .None && !(q.due(300 * s) is .None)
+}
+
+test "what the user decided goes before the countdown and before other jobs" {
+    let q = Queue { jobs: [job(1, 1), decide(2, 5)], held: [waiting(5, 10, 0)] }
+    assert q.due(1000) is .None
+    if q.turn(8) is .Work(j) { assert j.id == 2 } else { assert false }
+}
+
+test "while a transaction is looked at, nothing else uses its connection" {
+    let q = Queue { jobs: [], held: [waiting(5, 10, 0)] }
+    let _ = q.due(1000)
+    q.jobs.push(decide(2, 5))
+    q.jobs.push(job(3, 1))
+    if q.turn(8) is .Work(j) { assert j.id == 3 } else { assert false }
+    assert q.turn(8) is .Nothing
+    let _ = q.tended(5, .None)
+    assert q.turn(8) is .Work(_)
+}
+
+test "the connection of a tab closed while it was being looked at isn't kept" {
+    let q = Queue { jobs: [], held: [waiting(5, 10, 0)] }
+    let _ = q.due(1000)
+    q.tending[0].leaves = true
+    assert !(q.tended(5, .Some(waiting(5, 10, 0))) is .None) && q.held.len() == 0
+}

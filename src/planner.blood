@@ -1,0 +1,86 @@
+/// Asks for the plans. The estimated ones go on a connection of their own, which can't write and is closed afterwards: the one of the tab isn't touched.
+/// In SQL Server the text itself is sent, so before each one it is checked that the server answers with plans instead of running.
+namespace bmsql.planner
+
+pub struct Asked { pub job: u64, pub engine: bmsql.sql.Engine, pub conn_str: str, pub pieces: Vec<bmsql.sql.Piece>, pub limit_s: u64 }
+
+/// Letters of a plan that are read.
+const MOST_TEXT: u64 = 20_000_000
+
+/// SQL Server sent rows to a question that had to be answered with a plan.
+priv enum Off { NotOn }
+
+pub fn too_large(lang: bmsql.lang.Lang) -> str { lang.tr("The plan is too large to be shown.", "El plan es demasiado grande para mostrarlo.") }
+
+/// Whether a result is the plan that was asked for, and not one of the query.
+pub fn is_plan(t: bmsql.odbc.Table, engine: bmsql.sql.Engine) -> bool { t.columns.len() == 1 && t.rows.len() > 0 && t.columns[0] == (if engine == .SqlServer { "Microsoft SQL Server 2005 XML Showplan" } else { "QUERY PLAN" }) }
+
+/// Reads the plan of a statement that ran.
+pub fn measured(t: bmsql.odbc.Table, engine: bmsql.sql.Engine, p: bmsql.sql.Piece, lang: bmsql.lang.Lang) -> Vec<bmsql.plan.Plan> {
+    if t.rows[0][0].len() >= bmsql.querier.MOST_CELL { return [bmsql.plan.failed(p.sql, p.line, too_large(lang))] }
+    bmsql.plan.unpack(t.rows[0][0], engine, true, p.sql, p.line, lang)
+}
+
+/// The missing permission, in words. What the server says about anything else stays as it is.
+pub fn explained(msg: str, lang: bmsql.lang.Lang) -> str {
+    if msg.contains("SHOWPLAN") { lang.tr("Your user can't see plans in this database: it needs the SHOWPLAN permission.", "Tu usuario no puede ver planes en esta base: necesita el permiso SHOWPLAN.") } else { lang.odbc(msg) }
+}
+
+/// Turns the plans on, and makes sure of it with a query that touches nothing.
+priv fn turn_on(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error, Off } {
+    let _ = c.run("SET SHOWPLAN_XML ON", active)?
+    if !c.scalar("SELECT 'bmsql'", active)?.starts_with("<ShowPlanXML") { fail Off.NotOn }
+}
+
+/// The answer of the server for a piece.
+priv fn ask(c: bmsql.odbc.Conn, p: bmsql.sql.Piece, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error, Off } {
+    let sql = p.sql.clone()
+    if engine == .SqlServer { turn_on(c, active)? } else { sql = bmsql.sql.estimate_sql(p, engine) }
+    let s = c.run_whole(sql, active, 1)?
+    if engine == .Postgres { s = c.run_whole("SELECT current_setting('bmsql.plan')", active, 1)? }
+    for t in s.tables { if t.rows.len() > 0 { return t.rows[0][0].clone() } }
+    ""
+}
+
+/// Hands over the estimated plan of each piece. The one that has none says why, and the following ones go on.
+pub fn estimate(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: bmsql.lang.Lang, tell: (move Vec<bmsql.plan.Plan>) -> (), stopped: () -> bool) -> bmsql.querier.Ending needs { bmsql.odbc.Api } {
+    let t0 = std.perf.now_ns()
+    let until = t0 + q.limit_s * 1_000_000_000
+    let e = bmsql.querier.Ending {}
+    let late = { let t = bmsql.runner.limit_text(q.limit_s, lang); lang.tr("It took more than $t and was canceled.", "Tardó más de $t y se canceló.") }
+    let c = bmsql.catalog.open(q.conn_str, q.engine, active, until, q.job) catch { bmsql.odbc.Error.Sql { msg, .. } => {
+        e.stopped = stopped()
+        e.error = if std.perf.now_ns() >= until { late } else { bmsql.config.with_hint(lang.odbc(msg), q.conn_str, lang) }
+        return e
+    } }
+    defer c.close()
+    let given: u64 = 0
+    for p in q.pieces {
+        if stopped() { e.stopped = true; break }
+        if given >= bmsql.plan.MOST_PLANS { break }
+        let list: Vec<bmsql.plan.Plan> = []
+        if bmsql.sql.handles_plans(p, q.engine) { list.push(bmsql.plan.failed(p.sql, p.line, lang.tr("SHOWPLAN can't be used here: the application turns it on by itself.", "No se puede usar SHOWPLAN acá: la aplicación lo activa por su cuenta."))) }
+        else if !bmsql.sql.has_plan(p, q.engine) { list.push(bmsql.plan.failed(p.sql, p.line, bmsql.plan.without_plan(lang))) }
+        else {
+            try {
+                let x = ask(c, p, q.engine, active)?
+                list = if x.len() > MOST_TEXT { [bmsql.plan.failed(p.sql, p.line, too_large(lang))] } else { bmsql.plan.unpack(x, q.engine, false, p.sql, p.line, lang) }
+            } catch {
+                bmsql.odbc.Error.Sql { msg, line, state, code, .. } => {
+                    if stopped() { e.stopped = true; break }
+                    if std.perf.now_ns() >= until { e.error = late; break }
+                    if bmsql.odbc.is_lost(state) { e.error = lang.odbc(msg); break }
+                    let why = if bmsql.odbc.is_lock(state, code) { lang.tr("Another transaction has this locked. Try again when it ends.", "Otra transacción tiene esto bloqueado. Probá de nuevo cuando termine.") } else { explained(msg, lang) }
+                    list.push(bmsql.plan.failed(p.sql, bmsql.sql.error_line(p, msg, line), why))
+                    // In PostgreSQL, after an error the transaction accepts nothing else.
+                    let _ = try c.rollback()
+                }
+                Off.NotOn => { e.error = lang.tr("The server didn't turn the plans on, so the query wasn't sent.", "El servidor no activó los planes, así que la consulta no se envió."); break }
+            }
+        }
+        given += list.len()
+        tell(move list)
+    }
+    e.ms = (std.perf.now_ns() - t0) / 1_000_000
+    e
+}

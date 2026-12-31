@@ -1,0 +1,78 @@
+/// The plan of a query tab: asking for the estimated one, which has nothing to do with the last run, and showing it.
+namespace bmsql.window
+
+/// What is wanted of a text: to run it, to know its plan without running it, or to run it and know its real plan.
+@derive(Copy, Eq) pub enum Want { Run, Estimate, Real }
+
+/// How long the estimated plans can take, all of them.
+const PLAN_S: u64 = 30
+
+/// Asks for the plan of the selection, or of all the text, as F5 runs it.
+fn State.estimate(mut s: State, m: bmsql.worker.Desk, q: u64) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let deal = s.x.queries[q].deal.state
+    if s.x.queries[q].ticket != 0 || deal == .Committing || deal == .Undoing { return }
+    s.forget_plan(m, q)
+    s.show_output(q, 2)
+    let engine = s.engine_of(s.x.queries[q].server)
+    let e = s.x.queries[q].text.editor
+    let ran = e.selection()
+    let first: u64 = 0
+    if ran.trim().len() == 0 { ran = std.text.join(e.lines, "\n") } else { let (a, _) = e.range(); first = a.row }
+    if !(bmsql.sql.lead(ran, engine) is .Nothing) { s.run_moving(m, q, Move { ran: move ran, first, want: .Estimate }, false); return }
+    if s.not_run(q, ran, first, engine, .Estimate) { return }
+    let ps = bmsql.sql.pieces(ran, engine)
+    for i in 0..ps.len() { ps[i].line += first }
+    s.send_estimate(m, q, move ps)
+}
+
+/// Asks for it on another connection: neither the last run nor what the tab has pending changes.
+fn State.send_estimate(mut s: State, m: bmsql.worker.Desk, q: u64, move ps: Vec<bmsql.sql.Piece>) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.forget_plan(m, q)
+    s.show_output(q, 2)
+    let engine = s.engine_of(s.x.queries[q].server)
+    if ps.len() == 0 { s.x.queries[q].plan_error = s.lang.tr("Write a query to see its plan.", "Escribí una consulta para ver su plan."); return }
+    for p in ps { if bmsql.sql.hole(p.sql, engine) is .Some(_) { s.x.queries[q].plan_error = s.lang.tr("Fill in the values between < > to see the plan.", "Completá los valores entre < > para ver el plan."); return } }
+    let spot = s.x.queries[q].spot()
+    if spot.db.len() == 0 { s.x.queries[q].plan_error = s.lang.tr("Choose a database for the query.", "Elegí una base para la consulta."); return }
+    let .Some(srv) = s.cfg.server(spot.server) else { s.x.queries[q].plan_error = s.server_name(spot.server); return }
+    let (conn_str, bad) = s.connection(srv, spot.db)
+    if bad.len() > 0 { s.x.queries[q].plan_error = bad; return }
+    s.x.tickets += 1
+    m.queries.ask(bmsql.reader.Job { id: s.x.tickets, server: srv.id, engine, conn_str, what: .Estimate { pieces: move ps }, limit_s: PLAN_S })
+    s.x.queries[q].plan_ticket = s.x.tickets
+}
+
+/// The plan that was seen is no longer of what the tab has. If it was being asked for, nobody waits for it.
+fn State.forget_plan(mut s: State, m: bmsql.worker.Desk, q: u64) needs { bmsql.odbc.Api } {
+    let _ = m.queries.drop(s.x.queries[q].plan_ticket)
+    s.x.queries[q].plan_ticket = 0
+    s.x.queries[q].plans = []
+    s.x.queries[q].plan_error = ""
+    s.x.queries[q].real = false
+    if s.query() == .Some(q) && s.x.queries[q].output == 2 { s.scroll[R_PAGE] = 0.0 }
+}
+
+fn State.stop_estimate(mut s: State, m: bmsql.worker.Desk, q: u64) needs { bmsql.odbc.Api } {
+    if s.x.queries[q].plan_ticket == 0 { return }
+    let plans = s.x.queries[q].plans.clone()
+    s.forget_plan(m, q)
+    s.x.queries[q].plans = move plans
+    s.x.queries[q].plan_error = s.lang.tr("Stopped.", "Se detuvo.")
+}
+
+fn State.add_plans(mut s: State, q: u64, move l: Vec<bmsql.plan.Plan>) { for p in move l { if s.x.queries[q].plans.len() < bmsql.plan.MOST_PLANS { s.x.queries[q].plans.push(p.clone()) } } }
+
+/// Results, messages or plan. Each one is seen from its start.
+fn State.show_output(mut s: State, q: u64, k: u64) {
+    if s.x.queries[q].output == k { return }
+    s.x.queries[q].output = k
+    if s.query() == .Some(q) { s.scroll[R_PAGE] = 0.0 }
+}
+
+/// Puts the SQL of a suggested index in the clipboard. Running it is up to the user.
+fn State.copy_index(mut s: State, q: u64, plan: u64, note: u64) needs { bmsql.system.Api } {
+    let x = s.x.queries[q]
+    if plan >= x.plans.len() { return }
+    if note >= x.plans[plan].notes.len() { return }
+    if bmsql.system.copy_text(x.plans[plan].notes[note].copy) { s.x.queries[q].note = s.lang.tr("Index copied: it wasn't created", "Índice copiado: no se creó") }
+}

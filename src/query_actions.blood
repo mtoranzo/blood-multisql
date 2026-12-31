@@ -1,0 +1,709 @@
+/// Tabs where the user writes queries. They only read, unless the user allows changes: `bmsql.sql.refusal` says what isn't sent, and `bmsql.querier` guarantees it.
+/// What can change data is in `change_actions.blood`.
+namespace bmsql.window
+
+/// Rows of each result: the choices of the toolbar. 0 is all, up to MOST_ROWS.
+pub const ROW_LIMITS: [u64; 3] = [100, 1000, 0]
+const GRID_ROW: f32 = 24.0
+
+pub enum Ask {
+    /// New tab on that database; on a table or a view, with its SELECT.
+    New(bmsql.explore.Spot)
+    Make { pub spot: bmsql.explore.Spot, pub kind: bmsql.sql.Template }
+    Open
+    /// With `true`, always asks where.
+    Save(bool)
+    Use(bmsql.explore.Spot)
+    /// With `true`, only the statement where the cursor is.
+    Run(bool)
+    Stop
+    /// The plan without running it, stopping it, and the run that shows its real rows.
+    Estimate
+    StopPlan
+    RunReal
+    CopyIndex { pub plan: u64, pub note: u64 }
+    Limit(u64)
+    /// Takes the SQL to "Run on many databases".
+    Many
+    /// Results, messages or plan.
+    Output(u64)
+    Export
+    /// `col` NONE is the whole row.
+    Cell { pub result: u64, pub row: u64, pub col: u64, pub clicks: u32 }
+    Step { pub down: i64, pub right: i64 }
+    Copy
+    View
+    ErrorLine
+    /// Answer to what to do with unsaved changes when closing: save them or not.
+    Leave(bool)
+    /// Lets the query change data, or stops letting it.
+    Allow(bool)
+    /// The user confirmed it in production.
+    AllowYes
+    /// Manual transactions: each run waits for the user.
+    Manual(bool)
+    /// Commits what is pending, or rolls it back.
+    Settle(bool)
+    /// The same, as an answer to what was going to be done with the tab.
+    Decide(bool)
+    /// Goes to the tab with that `id`.
+    Show(u64)
+}
+
+/// A result, as it is seen. `title` are the tables it comes from.
+pub struct Shown { pub title: str, pub ms: u64, pub table: bmsql.odbc.Table, pub widths: Vec<u64> }
+
+@derive(Copy, Eq) pub struct CellAt { pub result: u64, pub row: u64, pub col: u64 }
+
+pub struct Query {
+    pub id: u64
+    pub name: str
+    pub server: u64
+    pub db: str
+    pub text: Script
+    /// File it was opened from or saved to; `text.on_disk` is what it had.
+    pub path: str = ""
+    /// The user wrote something: what is generated can be lost.
+    pub typed: bool = false
+    /// It can change data. It is allowed each time: it isn't saved with the tab.
+    pub writes: bool = false
+    pub manual: bool = false
+    /// How its transaction is.
+    pub deal: bmsql.querier.Change = bmsql.querier.Change { state: .None }
+    /// Template to write when the columns arrive.
+    pub template: Option<(bmsql.sql.Template, bmsql.explore.Spot)> = .None
+
+    // Last run
+    pub ticket: u64 = 0
+    pub t0: u64 = 0
+    pub stopping: bool = false
+    pub sent: Vec<bmsql.sql.Piece> = []
+    /// The text it was, for the history.
+    pub ran: str = ""
+    pub shown: Vec<Shown> = []
+    pub messages: Vec<str> = []
+    pub end: Option<bmsql.querier.Ending> = .None
+    /// Why it wasn't sent, and the word that isn't for reading.
+    pub problem: str = ""
+    pub refused: str = ""
+    /// Where to look: the line of the error, or of the word.
+    pub line: u64 = 0
+    /// Run that waits to know which databases the server has.
+    pub awaited: Option<Move> = .None
+    pub note: str = ""
+
+    /// Plans, and the request for the estimated ones, which goes apart from the runs. `real`: they are of the last run.
+    pub plans: Vec<bmsql.plan.Plan> = []
+    pub plan_ticket: u64 = 0
+    pub plan_error: str = ""
+    pub real: bool = false
+
+    pub output: u64 = 0
+    pub cell: Option<CellAt> = .None
+    /// Scroll positions, while another tab is seen.
+    pub places: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+pub fn Query.unsaved(q: Query) -> bool { if q.path.len() == 0 { q.typed && q.text.sql.trim().len() > 0 } else { q.text.fingerprint != q.text.on_disk } }
+
+pub fn Query.title(q: Query) -> str { if q.path.len() > 0 { bmsql.file.name(q.path) } else { q.name.clone() } }
+
+pub fn Query.spot(q: Query) -> bmsql.explore.Spot { bmsql.explore.Spot { server: q.server, db: q.db.clone() } }
+
+/// Each result has its title: there are several, or something went wrong after the first one.
+pub fn Query.several(q: Query) -> bool { q.shown.len() > 1 || q.sent.len() > 1 }
+
+pub fn Query.rows(q: Query) -> u64 { let n: u64 = 0; for x in q.shown { n += x.table.rows.len() }; n }
+
+/// Lines of the results: rows and, from the second result on, a gap, its title and its header. Those of the first result are always seen.
+pub fn Query.lines(q: Query) -> u64 { if q.shown.len() == 0 { 0 } else { q.rows() + (q.shown.len() - 1) * 3 } }
+
+@derive(Copy, Eq) pub enum LineAt { Gap, Title(u64), Header(u64), Row { result: u64, row: u64 } }
+
+/// What is in a line of the results.
+pub fn line_at(sizes: Vec<u64>, line: u64) -> LineAt {
+    let k = line
+    for i in 0..sizes.len() {
+        if i > 0 {
+            if k == 0 { return .Gap }
+            if k == 1 { return .Title(i) }
+            if k == 2 { return .Header(i) }
+            k -= 3
+        }
+        if k < sizes[i] { return .Row { result: i, row: k } }
+        k -= sizes[i]
+    }
+    .Gap
+}
+
+/// Line of the first row of a result.
+pub fn first_line(sizes: Vec<u64>, result: u64) -> u64 { let n: u64 = 0; for i in 0..result { n += sizes[i] + 3 }; n }
+
+pub fn Query.sizes(q: Query) -> Vec<u64> { let out: Vec<u64> = []; for x in q.shown { out.push(x.table.rows.len()) }; out }
+
+/// Position of the query being seen in the explorer.
+pub fn State.query(s: State) -> Option<u64> {
+    if s.cfg.space != .Explore || s.x.page >= s.x.pages.len() { return .None }
+    s.query_of(s.x.pages[s.x.page])
+}
+
+pub fn State.query_of(s: State, p: Page) -> Option<u64> {
+    if p.kind != .Query { return .None }
+    for i in 0..s.x.queries.len() { if s.x.queries[i].id == p.query { return .Some(i) } }
+    .None
+}
+
+/// The text that receives what is typed: a query, or the chosen script.
+fn State.writing(s: State) -> Option<view Script> {
+    if s.query() is .Some(q) { .Some(s.x.queries[q].text) } else if s.sel < s.scripts.len() { .Some(s.scripts[s.sel]) } else { .None }
+}
+
+fn State.sql_area(s: State) -> u64 { if s.query() is .Some(_) { R_QUERY } else { R_SQL } }
+
+/// Changes the editor that receives what is typed.
+fn State.edit(mut s: State, body: (mut bmsql.editor.Editor) -> ()) {
+    if s.query() is .Some(q) { body(mut s.x.queries[q].text.editor) } else if s.sel < s.scripts.len() { body(mut s.scripts[s.sel].editor) }
+}
+
+priv fn sheet_of(sql: str, engine: bmsql.sql.Engine) -> Script {
+    Script { error: "", lines: bmsql.sql.colorize(sql, engine), warnings: [], blockers: [], fingerprint: bmsql.ledger.fingerprint(sql), editor: bmsql.editor.Editor.of(sql), sql: sql.clone() }
+}
+
+/// Replaces the text of a query.
+priv fn State.put_text(mut s: State, q: u64, sql: str) { s.x.queries[q].text = sheet_of(sql, s.engine_of(s.x.queries[q].server)) }
+
+fn State.settle_query(mut s: State, q: u64) {
+    let t = s.x.queries[q].text.editor.text()
+    if t == s.x.queries[q].text.sql { return }
+    s.x.queries[q].text.fingerprint = bmsql.ledger.fingerprint(t)
+    s.x.queries[q].text.lines = bmsql.sql.colorize(t, s.engine_of(s.x.queries[q].server))
+    s.x.queries[q].text.sql = move t
+}
+
+// ---- Tabs
+
+/// Database for a new query: the one being seen, or the one chosen in the tree.
+fn State.current_db(s: State) -> bmsql.explore.Spot {
+    if s.x.page < s.x.pages.len() { let p = s.x.pages[s.x.page]; if s.query_of(p) is .Some(q) { return s.x.queries[q].spot() }; if p.spot.db.len() > 0 { return bmsql.explore.Spot { server: p.spot.server, db: p.spot.db.clone() } } }
+    bmsql.explore.Spot { server: s.x.chosen.server, db: s.x.chosen.db.clone() }
+}
+
+/// Adds a tab, without going to it.
+fn State.add_query(mut s: State, spot: bmsql.explore.Spot, name: str, sql: str) -> u64 {
+    s.x.tickets += 1
+    let id = s.x.tickets
+    s.x.queries.push(Query { id, name: name.clone(), server: spot.server, db: spot.db.clone(), text: sheet_of(sql, s.engine_of(spot.server)) })
+    s.x.pages.push(Page { kind: .Query, spot: bmsql.explore.Spot {}, query: id })
+    s.x.queries.len() - 1
+}
+
+fn State.next_name(s: State) -> str {
+    let n = s.x.queries.len() + 1
+    loop {
+        let name = s.lang.tr("Query $n", "Consulta $n")
+        let there = false
+        for q in s.x.queries { if q.name == name { there = true } }
+        if !there { return name }
+        n += 1
+    }
+}
+
+/// The scroll of each tab is its own.
+fn State.leave_query(mut s: State) { if s.query() is .Some(q) { s.x.queries[q].places = [s.scroll[R_QUERY], s.side[R_QUERY], s.scroll[R_RESULTS], s.side[R_RESULTS]] } }
+
+fn State.arrive_query(mut s: State) {
+    let at = s.query()
+    if at is .Some(q) {
+        let p = s.x.queries[q].places
+        s.scroll[R_QUERY] = p[0]
+        s.side[R_QUERY] = p[1]
+        s.scroll[R_RESULTS] = p[2]
+        s.side[R_RESULTS] = p[3]
+    }
+}
+
+priv fn State.new_query(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot, kind: Option<bmsql.sql.Template>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let name = s.next_name()
+    if kind is .Some(k) { if spot.item is .Some(x) { name = "${k.word()} ${x.name}" } }
+    let q = s.add_query(spot, name, "")
+    if kind is .Some(k) { s.x.queries[q].template = .Some((k, spot.clone())); s.read_detail(m, spot, false) }
+    s.view_page(m, s.x.pages.len() - 1)
+    s.fill_templates()
+    cmds.focus(editor_id())
+    s.save()
+}
+
+/// Writes the templates whose columns have already arrived.
+fn State.fill_templates(mut s: State) {
+    for q in 0..s.x.queries.len() {
+        let wanted = s.x.queries[q].template.clone()
+        let .Some((k, spot)) = wanted else { continue }
+        let sql = ""
+        let problem = ""
+        if s.detail_of(spot) is .Some(d) {
+            if d.ticket != 0 { continue }
+            problem = d.error.clone()
+            if d.detail is .Some(x) { problem = ""; sql = s.template_text(k, spot, x); if sql.len() == 0 { problem = s.lang.tr("The columns couldn't be read with this user.", "No se pudieron leer las columnas con este usuario.") } }
+        }
+        s.x.queries[q].template = .None
+        s.x.queries[q].problem = problem
+        // What the user wrote in the meantime stays.
+        if s.x.queries[q].text.editor.text().len() == 0 { s.put_text(q, sql) }
+    }
+}
+
+priv fn State.template_text(s: State, k: bmsql.sql.Template, spot: bmsql.explore.Spot, d: bmsql.catalog.Detail) -> str {
+    let .Some(x) = spot.item else { return "" }
+    if k == .Create {
+        let lines: Vec<str> = []
+        for l in d.lines { let t = ""; for p in l { t.push(p.text) }; lines.push(move t) }
+        return std.text.join(lines, "\n")
+    }
+    let fields: Vec<bmsql.sql.Field> = []
+    for c in d.columns {
+        let key = false
+        if d.indexes is .Some(l) { for i in l { if i.primary { for n in i.columns { if n == c.name { key = true } } } } }
+        fields.push(bmsql.sql.Field { name: c.name.clone(), kind: c.kind.clone(), key, automatic: c.automatic })
+    }
+    if fields.len() == 0 { return "" }
+    let engine = s.engine_of(spot.server)
+    bmsql.sql.template(k, engine, bmsql.sql.table_name(engine, x.schema, x.name), fields, s.lang)
+}
+
+/// Frees a query. If it was running, it is canceled.
+fn State.drop_query(mut s: State, m: bmsql.worker.Desk, id: u64) needs { bmsql.odbc.Api, std.sys.Clock } {
+    for i in 0..s.x.queries.len() {
+        if s.x.queries[i].id != id { continue }
+        if s.x.queries[i].ticket != 0 { s.note_query(m, i, bmsql.querier.Ending { stopped: true, ms: (std.perf.now_ns() - s.x.queries[i].t0) / 1_000_000 }) }
+        let _ = m.queries.drop(s.x.queries[i].plan_ticket)
+        m.queries.leave(id, s.x.queries[i].ticket)
+        let _ = try s.x.queries.remove(i)
+        // The memory of a large result goes back to Windows now, not when it is needed again.
+        let _ = std.mem.trim_heap()
+        return
+    }
+}
+
+// ---- Saved tabs
+
+/// The tabs as they are saved. The text of a file without changes isn't: it is read again.
+fn State.saved_tabs(s: State) -> (Vec<bmsql.config.Tab>, u64) {
+    let out: Vec<bmsql.config.Tab> = []
+    let current = NONE
+    for i in 0..s.x.pages.len() {
+        let .Some(k) = s.query_of(s.x.pages[i]) else { continue }
+        let q = s.x.queries[k]
+        if i == s.x.page { current = out.len() }
+        out.push(bmsql.config.Tab { name: q.name.clone(), server: q.server, db: q.db.clone(), path: q.path.clone(), text: if q.path.len() > 0 && !q.unsaved() { "" } else { q.text.sql.clone() }, on_disk: if q.path.len() > 0 && q.unsaved() { q.text.on_disk.clone() } else { "" }, typed: q.typed, manual: q.manual })
+    }
+    (out, current)
+}
+
+fn State.restore_tabs(mut s: State) needs { std.sys.Fs } {
+    for x in s.cfg.queries.clone() {
+        let sql = x.text.clone()
+        let problem = ""
+        // `on_disk` is only there if the text has changes that the file doesn't.
+        if x.path.len() > 0 && x.on_disk.len() == 0 { sql = bmsql.file.read(x.path, s.lang) catch { bmsql.file.Error.Failed { reason } => { problem = reason; "" } } }
+        let q = s.add_query(bmsql.explore.Spot { server: x.server, db: x.db.clone() }, x.name, sql)
+        s.x.queries[q].path = x.path.clone()
+        s.x.queries[q].typed = x.typed
+        s.x.queries[q].manual = x.manual
+        s.x.queries[q].problem = problem
+        s.x.queries[q].text.on_disk = if x.on_disk.len() > 0 { x.on_disk.clone() } else { s.x.queries[q].text.fingerprint.clone() }
+    }
+    if s.cfg.query < s.x.pages.len() { s.x.page = s.cfg.query }
+}
+
+// ---- Files
+
+/// One tab for each file. The ones already open aren't read again.
+fn State.open_paths(mut s: State, m: bmsql.worker.Desk, paths: Vec<str>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let usual = s.current_db()
+    let bad: Vec<str> = []
+    let last = s.x.page
+    for x in paths {
+        let there: Option<u64> = .None
+        for i in 0..s.x.pages.len() { if s.query_of(s.x.pages[i]) is .Some(q) { if std.text.eq_ignore_ascii_case(s.x.queries[q].path, x) { there = .Some(i) } } }
+        if there is .Some(i) { last = i; if s.query_of(s.x.pages[i]) is .Some(q) { let spot = s.x.queries[q].spot(); s.note_file(x, spot) }; continue }
+        let sql = bmsql.file.read(x, s.lang) catch { bmsql.file.Error.Failed { reason } => { bad.push(reason); continue } }
+        let spot = s.remembered(x) ?? usual.clone()
+        let q = s.add_query(spot, bmsql.file.name(x), sql)
+        s.x.queries[q].path = x.clone()
+        s.x.queries[q].text.on_disk = s.x.queries[q].text.fingerprint.clone()
+        last = s.x.pages.len() - 1
+        s.note_file(x, spot)
+    }
+    if s.x.pages.len() > 0 && paths.len() > 0 { s.view_page(m, last) }
+    if bad.len() > 0 { s.notify(s.lang.tr("Open .sql files", "Abrir archivos .sql"), bad) }
+    s.save()
+}
+
+/// Writes a query to its file. False if it wasn't saved: it was canceled, it failed or it has to ask first.
+fn State.save_query(mut s: State, q: u64, elsewhere: bool, overwrite: bool) -> bool needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api } {
+    let title = s.lang.tr("Save query", "Guardar consulta")
+    let old = s.x.queries[q].path.clone()
+    let path = old.clone()
+    if elsewhere || path.len() == 0 {
+        path = bmsql.system.select(.SaveScript, if path.len() > 0 { path } else { "${s.x.queries[q].name}.sql" }) catch { bmsql.system.Error.Failed => { s.notify(title, [s.lang.tr("Windows couldn't open the file dialog.", "Windows no pudo abrir el cuadro de archivos.")]); return false } }
+        if path.len() == 0 { return false }
+    } else if !overwrite && s.changed_on_disk(q) { s.dialog = .Overwrite; return false }
+    let sql = s.x.queries[q].text.sql.clone()
+    try { bmsql.file.save_like(path, sql, if old.len() > 0 { old } else { path }, s.lang)? } catch { bmsql.file.Error.Failed { reason } => { s.notify(title, [reason]); return false } }
+    let spot = s.x.queries[q].spot()
+    s.note_file(path, spot)
+    s.x.queries[q].path = path
+    s.x.queries[q].text.on_disk = s.x.queries[q].text.fingerprint.clone()
+    s.x.queries[q].note = ""
+    s.save()
+    true
+}
+
+/// Another program changed the file after it was opened.
+fn State.changed_on_disk(s: State, q: u64) -> bool needs { std.sys.Fs } {
+    let x = s.x.queries[q]
+    let exists = std.sys.Fs.exists(x.path) catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let now = try { bmsql.ledger.fingerprint(bmsql.file.read(x.path, s.lang)?) } catch { bmsql.file.Error.Failed { .. } => "" }
+    now != x.text.on_disk && now != x.text.fingerprint
+}
+
+/// Queries with changes that no file has.
+pub fn State.unsaved_queries(s: State) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..s.x.queries.len() { if s.x.queries[i].unsaved() { out.push(i) } }; out }
+
+/// Closes a tab, or the application, after asking about the changes. True if it can go on.
+priv fn State.leave(mut s: State, m: bmsql.worker.Desk, save: bool) -> bool needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.dialog = .NoneOpen
+    let list = s.unsaved_queries()
+    if s.x.closing != NONE { list = []; if s.x.closing < s.x.pages.len() { if s.query_of(s.x.pages[s.x.closing]) is .Some(q) { list.push(q) } } }
+    if save {
+        for q in list {
+            // It goes to the tab, so that what is asked is about what is seen.
+            for i in 0..s.x.pages.len() { if s.x.pages[i].query == s.x.queries[q].id { s.view_page(m, i) } }
+            if !s.save_query(q, false, false) { return false }
+        }
+    }
+    true
+}
+
+// ---- Runs
+
+/// Sends the text, the selection or the statement at the cursor, if they only read or the tab can change data.
+priv fn State.run_query(mut s: State, m: bmsql.worker.Desk, q: u64, one: bool, want: Want) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let writes = s.x.queries[q].writes
+    let deal = s.x.queries[q].deal.state
+    if s.x.queries[q].ticket != 0 || deal == .Committing || deal == .Undoing { return }
+    let engine = s.engine_of(s.x.queries[q].server)
+    let e = s.x.queries[q].text.editor
+    let picked = e.selection()
+    let whole = picked.trim().len() == 0
+    let ran = if whole { std.text.join(e.lines, "\n") } else { picked }
+    let first: u64 = 0
+    let times: u64 = 1
+    let ps = if writes { bmsql.sql.change_pieces(ran, engine) } else { bmsql.sql.pieces(ran, engine) }
+    if whole && one {
+        let (_, at) = e.text_to_cursor()
+        if bmsql.sql.piece_at(ps, at) is .Some(k) { ps = [ps[k].clone()]; ran = ps[0].sql.clone(); first = ps[0].line - 1; times = ps[0].times }
+    }
+    if !whole { let (a, _) = e.range(); first = a.row; for i in 0..ps.len() { ps[i].line += a.row } }
+    if !(bmsql.sql.lead(ran, engine) is .Nothing) { s.run_moving(m, q, Move { ran: move ran, first, times, want }, false); return }
+    if s.not_run(q, ran, first, engine, want) { return }
+    s.send_pieces(m, q, move ps, ran, want == .Real)
+}
+
+/// Sends what has to be run to the database of the tab, unless it does what the tab can't. With `real`, its plan is wanted too.
+fn State.send_pieces(mut s: State, m: bmsql.worker.Desk, q: u64, move ps: Vec<bmsql.sql.Piece>, ran: str, real: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let writes = s.x.queries[q].writes
+    let deal = s.x.queries[q].deal.state
+    let engine = s.engine_of(s.x.queries[q].server)
+    s.clear_run(q)
+    s.forget_plan(m, q)
+    s.show_output(q, 0)
+    if ps.len() == 0 { s.x.queries[q].problem = s.lang.tr("Write a query to run.", "Escribí una consulta para ejecutar."); return }
+    for p in ps {
+        if bmsql.sql.hole(p.sql, engine) is .Some(l) {
+            s.x.queries[q].problem = s.lang.tr("Fill in the values between < > before running.", "Completá los valores entre < > antes de ejecutar.")
+            s.x.queries[q].line = p.line + l - 1
+            return
+        }
+    }
+    if deal == .Broken { s.x.queries[q].problem = s.lang.tr("Not run. After the error, the server only accepts rolling back.", "No se ejecutó. Después del error, el servidor solo acepta volver atrás."); return }
+    if writes { for p in ps { if bmsql.sql.barred(p, engine) is .Some(b) { s.x.queries[q].problem = s.barred_text(b); s.x.queries[q].line = b.line; return } } }
+    else { for p in ps { if bmsql.sql.refusal(p, engine) is .Some(r) { s.x.queries[q].refused = r.word.clone(); s.x.queries[q].line = r.line; return } } }
+    let not_run = s.lang.tr("The query wasn't run.", "La consulta no se ejecutó.")
+    let spot = s.x.queries[q].spot()
+    if spot.db.len() == 0 { s.x.queries[q].problem = s.lang.tr("Choose a database for the query.", "Elegí una base para la consulta."); return }
+    let .Some(srv) = s.cfg.server(spot.server) else { s.x.queries[q].problem = "${s.server_name(spot.server)}. $not_run"; return }
+    let (conn_str, bad) = s.connection(srv, spot.db)
+    if bad.len() > 0 { s.x.queries[q].problem = "$bad $not_run"; return }
+    s.x.tickets += 1
+    let limit = if s.cfg.row_limit == 0 { MOST_ROWS } else { s.cfg.row_limit }
+    let tab = s.x.queries[q].id
+    let what: bmsql.reader.What = if writes { .Change { tab, pieces: ps.clone(), limit, manual: s.x.queries[q].manual, joins: deal == .Open, wait_s: bmsql.transaction.WAIT_S, real } } else { .Queries { tab, pieces: ps.clone(), limit, real } }
+    m.queries.ask(bmsql.reader.Job { id: s.x.tickets, server: srv.id, engine, conn_str, what: move what, limit_s: 0 })
+    if writes {
+        s.x.queries[q].deal.state = deal.on(.Started)
+        // What is told about the previous one is no longer of this one.
+        if deal != .Open { s.x.queries[q].deal = bmsql.querier.Change { state: .Running } }
+    }
+    s.x.queries[q].ticket = s.x.tickets
+    s.x.queries[q].t0 = std.perf.now_ns()
+    s.x.queries[q].sent = move ps
+    s.x.queries[q].ran = ran.clone()
+    if real { s.x.queries[q].real = true; s.show_output(q, 2) }
+}
+
+/// Cancels the run of a tab.
+fn State.stop_query(mut s: State, m: bmsql.worker.Desk, q: u64) needs { std.sys.Clock, bmsql.odbc.Api } {
+    if s.x.queries[q].ticket == 0 { return }
+    s.x.queries[q].stopping = true
+    // If it hadn't started, no thread will say that it ended.
+    if !m.queries.drop(s.x.queries[q].ticket) { return }
+    s.x.queries[q].ticket = 0
+    let e = bmsql.querier.Ending { stopped: true }
+    s.note_query(m, q, e)
+    s.x.queries[q].end = .Some(e)
+    // What was pending goes on as it was.
+    if s.x.queries[q].writes { s.x.queries[q].deal.state = s.x.queries[q].deal.state.on(if s.x.queries[q].deal.state == .Adding { .RunUndone } else { .Read }) }
+}
+
+/// Forgets the last run, and frees its results.
+fn State.clear_run(mut s: State, q: u64) {
+    let large = s.x.queries[q].rows() > 5000
+    s.x.queries[q].sent = []
+    s.x.queries[q].ran = ""
+    s.x.queries[q].shown = []
+    s.x.queries[q].messages = []
+    s.x.queries[q].end = .None
+    s.x.queries[q].problem = ""
+    s.x.queries[q].refused = ""
+    s.x.queries[q].line = 0
+    s.x.queries[q].note = ""
+    s.x.queries[q].awaited = .None
+    s.x.queries[q].cell = .None
+    s.x.queries[q].stopping = false
+    if s.query() == .Some(q) { s.scroll[R_RESULTS] = 0.0; s.side[R_RESULTS] = 0.0 } else { s.x.queries[q].places[2] = 0.0; s.x.queries[q].places[3] = 0.0 }
+    if large { let _ = std.mem.trim_heap() }
+}
+
+/// Puts what the queries returned in their tabs. What was asked by a closed one finds none.
+fn State.take_parts(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let answers = m.queries.take()
+    if answers.len() > 0 {
+        let h = time_of_day()[0..5].clone()
+        for a in move answers {
+            let bmsql.reader.Answer { id, found } = move a
+            if found is .Settled { tab, change, error } { let at = s.query_by(tab); if at is .Some(q) { s.settled(m, q, change.clone(), error.clone(), h) }; continue }
+            let q = s.x.queries.len()
+            for i in 0..s.x.queries.len() { if s.x.queries[i].ticket == id || s.x.queries[i].plan_ticket == id { q = i } }
+            if q == s.x.queries.len() { continue }
+            match move found {
+                .Part(p) => {
+                    let bmsql.querier.Part { piece, ms, table, messages, plans } = move p
+                    s.add_plans(q, move plans)
+                    for x in messages { s.x.queries[q].messages.push("$h ${bmsql.run.flat(s.lang.odbc(x))}") }
+                    if move table is .Some(t) {
+                        // A batch with several results doesn't say which one each table is of.
+                        let title = if piece < s.x.queries[q].sent.len() && s.x.queries[q].sent[piece].single { bmsql.sql.tables_of(s.x.queries[q].sent[piece].sql, s.engine_of(s.x.queries[q].server)) } else { "" }
+                        let n = s.x.queries[q].shown.len() + 1
+                        s.x.queries[q].messages.push("$h ${s.lang.tr("Result", "Resultado")} $n: ${s.table_text(t)}, ${seconds_fine(ms, s.lang)}")
+                        s.x.queries[q].shown.push(Shown { title, ms, widths: widths(t), table: move t })
+                    }
+                }
+                .Ended(e) => {
+                    if s.x.queries[q].plan_ticket == id { s.x.queries[q].plan_ticket = 0; s.x.queries[q].plan_error = e.error.clone(); continue }
+                    s.x.queries[q].ticket = 0
+                    s.x.queries[q].line = e.line
+                    if e.error.len() > 0 { s.x.queries[q].messages.push("$h ${s.error_text(s.x.queries[q].sent.len(), e)}") }
+                    if e.stopped { s.x.queries[q].messages.push("$h ${s.lang.tr("Stopped.", "Se detuvo.")}") }
+                    s.note_query(m, q, e)
+                    s.ended_change(m, q, e, h)
+                    // Why it ended is told with the results.
+                    if s.x.queries[q].real && (e.stopped || e.error.len() > 0) { s.show_output(q, 0) }
+                    s.x.queries[q].end = .Some(move e)
+                }
+                _ => {}
+            }
+        }
+    }
+    let saved = m.saved.with { mut v => std.mem.take(mut v) }
+    for x in saved {
+        if x.id == 0 { s.stored(x); continue }
+        s.x.exporting = false
+        if !x.ok { s.notify(s.lang.tr("Export to Excel", "Exportar a Excel"), [s.lang.tr("Couldn't save ${x.path}. It may be open in another program.", "No se pudo guardar ${x.path}. Puede estar abierto en otro programa.")]); continue }
+        for q in 0..s.x.queries.len() { if s.x.queries[q].id == x.id { s.x.queries[q].note = s.lang.tr("Exported to ${bmsql.file.name(x.path)}", "Exportado a ${bmsql.file.name(x.path)}") } }
+    }
+}
+
+/// Rows of a result, and whether there are more.
+pub fn State.table_text(s: State, t: bmsql.odbc.Table) -> str {
+    let n = if t.rows.len() == 1 { s.lang.tr("1 row", "1 fila") } else { let x = bmsql.explore.thousands(t.rows.len(), s.lang); s.lang.tr("$x rows", "$x filas") }
+    if t.truncated { s.lang.tr("$n (there are more)", "$n (hay más)") } else { n }
+}
+
+/// With hundredths: most queries take less than a tenth of a second.
+pub fn seconds_fine(ms: u64, lang: bmsql.lang.Lang) -> str { let c = (ms % 1000) / 10; let d = "${if c < 10 { "0" } else { "" }}$c"; lang.tr("${ms / 1000}.$d s", "${ms / 1000},$d s") }
+
+/// What failed, which query it was and what happened to the following ones.
+pub fn State.error_text(s: State, sent: u64, e: bmsql.querier.Ending) -> str {
+    let error = bmsql.run.flat(e.error).trim().clone()
+    let t = if sent > 1 && e.piece < sent { s.lang.tr("Query ${e.piece + 1}: $error", "Consulta ${e.piece + 1}: $error") } else { error }
+    if !t.ends_with(".") { t.push(".") }
+    if e.piece + 1 < sent { t.push(s.lang.tr(" The following queries weren't run.", " Las consultas siguientes no se ejecutaron.")) }
+    t
+}
+
+/// Takes the selection, or all the text, to "Run on many databases" as a new script, with that database chosen.
+priv fn State.run_on_many(mut s: State, m: bmsql.worker.Desk, q: u64) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.running || s.x.queries[q].db.len() == 0 || s.x.queries[q].changing() { return }
+    let picked = s.x.queries[q].text.editor.selection()
+    let sql = if picked.trim().len() > 0 { picked } else { s.x.queries[q].text.sql.clone() }
+    let n = s.cfg.files.len() + 1
+    let name = ""
+    while name.len() == 0 {
+        name = "${"0".repeat(3 - std.num.min("$n".len(), 3))}$n ${s.lang.tr("from Explore", "desde Explorar")}.sql"
+        for a in s.cfg.files { if std.text.eq_ignore_ascii_case(bmsql.file.name(a.path), name) { name = ""; break } }
+        n += 1
+    }
+    for i in 0..s.cfg.files.len() { s.cfg.files[i].include = false }
+    s.cfg.files.push(bmsql.config.File { path: move name, include: true, only: 0, copied: true, copy: sql, edited: true })
+    s.reread(false)
+    s.select(s.cfg.files.len() - 1)
+    let spot = s.x.queries[q].spot()
+    s.run_on(m, spot)
+}
+
+// ---- Results
+
+priv fn value_of(q: Query, c: CellAt) -> str { q.shown[c.result].table.rows[c.row][c.col].clone() }
+
+/// The chosen cell, or the row with its values separated by tabs, as Excel expects them.
+pub fn Query.copied(q: Query) -> str {
+    let .Some(c) = q.cell else { return "" }
+    if c.col != NONE { return value_of(q, c) }
+    let out: Vec<str> = []
+    for x in q.shown[c.result].table.rows[c.row] { out.push(bmsql.run.flat(x)) }
+    std.text.join(out, "\t")
+}
+
+/// Position `d` places from `x`, among `n`.
+priv fn moved(x: u64, d: i64, n: u64) -> u64 { std.num.min(std.num.max(x.to_i64() + d, 0).to_u64(), n - 1) }
+
+/// Moves the chosen cell, without leaving its result.
+fn State.step_cell(mut s: State, q: u64, down: i64, right: i64) {
+    let .Some(c) = s.x.queries[q].cell else { return }
+    let t = s.x.queries[q].shown[c.result].table
+    let to = c
+    to.row = moved(c.row, down, t.rows.len())
+    if c.col != NONE { to.col = moved(c.col, right, t.columns.len()) }
+    s.x.queries[q].cell = .Some(to)
+    let sizes = s.x.queries[q].sizes()
+    let line = first_line(sizes, c.result) + to.row
+    let y = into_view(s.scroll[R_RESULTS], line.to_f32() * GRID_ROW, (line + 1).to_f32() * GRID_ROW, results_height(s))
+    // The first row is always drawn whole: without this the last one would be cut.
+    s.scroll[R_RESULTS] = (y / GRID_ROW + 0.99).to_u64().to_f32() * GRID_ROW
+    if to.col != NONE {
+        let x: f32 = 0.0
+        for i in 0..to.col { x += result_column(s.x.queries[q].shown[c.result].widths[i]) }
+        s.side[R_RESULTS] = into_view(s.side[R_RESULTS], x, x + result_column(s.x.queries[q].shown[c.result].widths[to.col]), results_width(s))
+    }
+}
+
+/// Shows a whole value, or a row with a column on each line.
+priv fn State.view_value(mut s: State, q: u64) {
+    let .Some(c) = s.x.queries[q].cell else { return }
+    let t = s.x.queries[q].shown[c.result].table
+    let text = if c.col != NONE { value_of(s.x.queries[q], c) } else { let l: Vec<str> = []; for i in 0..t.columns.len() { l.push("${t.columns[i]}: ${t.rows[c.row][i]}") }; std.text.join(l, "\n") }
+    s.notice_title = if c.col != NONE { t.columns[c.col].clone() } else { s.lang.tr("Row ${c.row + 1}", "Fila ${c.row + 1}") }
+    s.set_sheet("")
+    s.sheet = []
+    for l in text.split("\n") {
+        let x = l.replace("\r", "").replace("\t", "    ")
+        for p in wrap_text(x, 90) { s.sheet.push(Line { kind: .Code, text: x[p.0..p.1].clone() }) }
+    }
+    s.sheet_text = text
+    s.dialog = .Value
+}
+
+/// The file is written on another thread: with many rows it takes seconds.
+priv fn State.export_query(mut s: State, m: bmsql.worker.Desk, q: u64) needs { bmsql.system.Api } {
+    if s.x.queries[q].shown.len() == 0 || s.x.exporting { return }
+    let title = s.x.queries[q].title()
+    let name = if title.ends_with(".sql") { title[0..title.len() - 4].clone() } else { title }
+    let path = bmsql.system.select(.Workbook, "$name.xlsx") catch { bmsql.system.Error.Failed => { s.notify(s.lang.tr("Export to Excel", "Exportar a Excel"), [s.lang.tr("Windows couldn't open the file dialog.", "Windows no pudo abrir el cuadro de archivos.")]); return } }
+    if path.len() == 0 { return }
+    let tables: Vec<(str, bmsql.odbc.Table)> = []
+    for i in 0..s.x.queries[q].shown.len() { let x = s.x.queries[q].shown[i]; tables.push(("${i + 1}${if x.title.len() > 0 { " ${x.title}" } else { "" }}", x.table.clone())) }
+    s.x.exporting = true
+    s.x.queries[q].note = s.lang.tr("Exporting…", "Exportando…")
+    m.ask(.SaveBook { id: s.x.queries[q].id, path, tables: move tables })
+}
+
+/// Messages of the query tabs.
+fn State.asked(mut s: State, m: bmsql.worker.Desk, move msg: Ask, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api, bmsql.system.Api } {
+    match move msg {
+        .New(spot) => { s.new_query(m, spot, if spot.item is .None { .None } else { .Some(.Select) }, mut cmds); return }
+        .Make { spot, kind } => { s.new_query(m, spot, .Some(kind), mut cmds); return }
+        .Open => { s.choose_files(m, false, mut cmds); return }
+        .Limit(n) => { s.cfg.row_limit = n; s.save(); return }
+        .Decide(commits) => { s.decide(m, commits, mut cmds); return }
+        .Show(id) => { s.show_query(m, id); return }
+        .Leave(save) => {
+            let all = s.x.closing == NONE
+            if !s.leave(m, save) { return }
+            if !all { let i = s.x.closing; s.close_page(m, i); s.save() } else if s.running { s.dialog = .Closing } else { cmds.quit() }
+            return
+        }
+        other => {
+            let at = s.query()
+            let .Some(q) = at else { return }
+            match move other {
+                .Save(elsewhere) => { let _ = s.save_query(q, elsewhere, false) }
+                .Use(spot) => {
+                    if spot == s.x.queries[q].spot() || s.hold(m, q, .Use(spot.clone())) || s.x.queries[q].ticket != 0 { return }
+                    s.use_db(m, q, spot)
+                }
+                .Run(one) => s.run_query(m, q, one, .Run)
+                .RunReal => { if s.engine_of(s.x.queries[q].server) != .MySql { s.run_query(m, q, false, .Real) } }
+                .Estimate => s.estimate(m, q)
+                .StopPlan => s.stop_estimate(m, q)
+                .CopyIndex { plan, note } => s.copy_index(q, plan, note)
+                .Stop => s.stop_query(m, q)
+                .Many => s.run_on_many(m, q)
+                .Allow(yes) => {
+                    if !yes { if !s.hold(m, q, .ReadOnly) { s.x.queries[q].writes = false }; return }
+                    if s.x.queries[q].db.len() == 0 { s.clear_run(q); s.x.queries[q].problem = s.lang.tr("Choose a database for the query.", "Elegí una base para la consulta."); return }
+                    if s.environment_of(s.x.queries[q].server) == .Production { s.dialog = .Allow } else { s.allow(q) }
+                }
+                .AllowYes => { s.dialog = .NoneOpen; s.allow(q) }
+                .Manual(yes) => { if yes != s.x.queries[q].manual && !s.hold(m, q, .Manual(yes)) { s.x.queries[q].manual = yes; s.save() } }
+                .Settle(commits) => s.settle_tab(m, q, commits)
+                .Output(k) => s.show_output(q, k)
+                .Export => s.export_query(m, q)
+                .Cell { result, row, col, clicks } => {
+                    // The keyboard goes from the editor to the results.
+                    cmds.focus(ui.Id.none())
+                    s.x.queries[q].cell = .Some(CellAt { result, row, col })
+                    if clicks == 2 { s.view_value(q) }
+                }
+                .Step { down, right } => s.step_cell(q, down, right)
+                .Copy => { let t = s.x.queries[q].copied(); if t.len() > 0 { let _ = bmsql.system.copy_text(t) } }
+                .View => s.view_value(q)
+                .ErrorLine => {
+                    let line = s.x.queries[q].line
+                    if line == 0 { return }
+                    select_line(mut s.x.queries[q].text.editor, line)
+                    s.scroll[R_QUERY] = std.num.max((line.to_f32() - 3.0) * LINE_H, 0.0)
+                    s.side[R_QUERY] = 0.0
+                    cmds.focus(editor_id())
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn select_line(mut e: bmsql.editor.Editor, line: u64) {
+    e.go_to(bmsql.editor.Pos { row: line - 1, col: 0 }, false)
+    e.go_to(bmsql.editor.Pos { row: line - 1, col: 1_000_000 }, true)
+}

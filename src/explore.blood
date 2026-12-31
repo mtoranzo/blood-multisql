@@ -1,0 +1,234 @@
+/// What the explorer knows of the servers and how it is ordered in the tree. Without queries or drawing.
+namespace bmsql.explore
+
+pub const NONE: u64 = bmsql.runner.NONE
+
+/// Folders of a database, in the order they are shown.
+pub const FOLDERS: [bmsql.schema.Kind; 5] = [.Table, .View, .Procedure, .Function, .Trigger]
+
+/// Without a backup for longer than this, it is pointed out.
+pub const BACKUP_HOURS: u64 = 48
+
+/// A database. `ticket` is the request in progress, or 0. `absent`: a list has it, but its server didn't mention it.
+pub struct Place {
+    pub name: str
+    pub kb: Option<u64> = .None
+    pub log_kb: Option<u64> = .None
+    pub backup: bmsql.catalog.Backup = .Unknown
+    pub contents: Option<bmsql.catalog.Contents> = .None
+    /// Positions of its objects, ordered by name and by size.
+    pub by_name: Vec<u64> = []
+    pub by_size: Vec<u64> = []
+    /// KB of its largest table.
+    pub largest: u64 = 0
+    pub error: str = ""
+    pub ticket: u64 = 0
+    pub open: bool = false
+    pub folders: Vec<bool> = [true, false, false, false, false]
+    pub absent: bool = false
+}
+
+/// A server. With `read`, its databases were read at least once in this session.
+/// `closed` are the databases that can't be used.
+pub struct Host { pub id: u64, pub version: str = "", pub places: Vec<Place> = [], pub closed: Vec<bmsql.catalog.Closed> = [], pub read: bool = false, pub error: str = "", pub ticket: u64 = 0 }
+
+/// Row of the tree, as positions in the servers. `Note` says why there is nothing below: of a database, or of the server if `db` is NONE.
+@derive(Copy, Eq) pub enum Row {
+    Server { host: u64 }
+    Db { host: u64, db: u64 }
+    Folder { host: u64, db: u64, folder: u64, count: u64 }
+    Object { host: u64, db: u64, entry: u64 }
+    Note { host: u64, db: u64 }
+}
+
+/// Which databases of a server are shown: all, or only those of a list.
+pub struct Scope { pub host: u64, pub names: Option<Vec<str>> }
+
+/// Identifies an object inside its database.
+@derive(Eq) pub struct Item { pub kind: bmsql.schema.Kind, pub schema: str, pub parent: str, pub name: str }
+
+/// Identifies what is chosen, whatever its position: a server (`db` empty), a database, a folder or an object.
+@derive(Eq) pub struct Spot { pub server: u64 = 0, pub db: str = "", pub folder: u64 = NONE, pub item: Option<Item> = .None }
+
+/// Space of an object: its data and its indexes. None if it has none of its own or it isn't known.
+pub fn space(e: bmsql.catalog.Entry) -> Option<u64> { if e.data_kb is .Some(d) { .Some(d + (e.index_kb ?? 0)) } else { .None } }
+
+/// Replaces what is known of a server with what it just answered. What was open stays open.
+pub fn Host.update(mut h: Host, s: bmsql.catalog.Server) {
+    let old = std.mem.take(mut h.places)
+    let at: Map<str, u64> = Map.new()
+    for i in 0..old.len() { at.insert(old[i].name.clone(), i) }
+    let kept = Vec.filled<bool>(old.len(), false)
+    for d in s.dbs {
+        let p = if at.lookup(d.name) is .Some(i) { kept[i] = true; old[i].clone() } else { Place { name: d.name.clone() } }
+        p.kb = d.kb
+        p.log_kb = d.log_kb
+        p.backup = d.backup
+        p.absent = false
+        h.places.push(move p)
+    }
+    // Those of a list stay, so that they aren't missed without a word.
+    for i in 0..old.len() { if !kept[i] && old[i].absent { h.places.push(old[i].clone()) } }
+    h.version = s.version.clone()
+    h.closed = s.closed.clone()
+    h.read = true
+    h.error = ""
+}
+
+/// Position of a database, which is added if it wasn't there.
+pub fn Host.ensure(mut h: Host, name: str) -> u64 {
+    for i in 0..h.places.len() { if h.places[i].name == name { return i } }
+    h.places.push(Place { name: name.clone(), absent: true })
+    h.places.len() - 1
+}
+
+pub fn Place.update(mut p: Place, move c: bmsql.catalog.Contents) {
+    let names: Vec<(str, u64)> = []
+    let sizes: Vec<(u64, u64)> = []
+    p.largest = 0
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        let schema = if e.schema == "dbo" || e.schema == "public" { "" } else { e.schema.clone() }
+        names.push((std.text.lower(bmsql.schema.full_name(schema, e.parent, e.name)), i))
+        p.largest = std.num.max(p.largest, space(e) ?? 0)
+    }
+    names.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    p.by_name = []
+    for x in names { p.by_name.push(x.1) }
+    for k in 0..p.by_name.len() { sizes.push((space(c.entries[p.by_name[k]]) ?? 0, k)) }
+    // Those of the same size stay in order of name.
+    sizes.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    p.by_size = []
+    for x in sizes { p.by_size.push(p.by_name[x.1]) }
+    // This is more recent than what the server said.
+    if !(c.kb is .None) { p.kb = c.kb }
+    if !(c.log_kb is .None) { p.log_kb = c.log_kb }
+    p.contents = .Some(move c)
+    p.error = ""
+}
+
+/// Databases that are shown of a server, in order.
+priv fn shown(h: Host, names: Option<Vec<str>>, by_size: bool) -> Vec<u64> {
+    let wanted: Map<str, bool> = Map.new()
+    if names is .Some(l) { for n in l { wanted.insert(n.clone(), true) } }
+    let v: Vec<(u64, str, u64)> = []
+    for i in 0..h.places.len() {
+        let p = h.places[i]
+        if if names is .None { p.absent } else { !wanted.contains(p.name) } { continue }
+        v.push((if by_size { p.kb ?? 0 } else { 0 }, std.text.lower(p.name), i))
+    }
+    v.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else { std.text.cmp(a.1, b.1) } }
+    let out: Vec<u64> = []
+    for x in v { out.push(x.2) }
+    out
+}
+
+/// Rows of the tree. A database passes the search by its name or, if it was opened, by those of its objects.
+pub fn rows(hosts: Vec<Host>, scopes: Vec<Scope>, grouped: bool, search: str, by_size: bool) -> Vec<Row> {
+    let f = std.text.lower(search.trim())
+    let out: Vec<Row> = []
+    for sc in scopes {
+        let host = sc.host
+        let h = hosts[host]
+        if grouped { out.push(.Server { host }) }
+        // What was read before stays in view, with a notice of its own.
+        if h.places.len() == 0 && (h.ticket != 0 || h.error.len() > 0) { out.push(.Note { host, db: NONE }) }
+        for db in shown(h, sc.names, by_size) {
+            let p = h.places[db]
+            let objects: Vec<Vec<u64>> = [[], [], [], [], []]
+            let found = false
+            if p.open || f.len() > 0 { if p.contents is .Some(c) {
+                for i in if by_size { p.by_size } else { p.by_name } {
+                    let e = c.entries[i]
+                    if f.len() > 0 && !std.text.lower(bmsql.schema.full_name(e.schema, e.parent, e.name)).contains(f) { continue }
+                    for k in 0..FOLDERS.len() { if FOLDERS[k] == e.kind { objects[k].push(i); found = true } }
+                }
+            } }
+            if f.len() > 0 && !(p.open && found) && !std.text.lower(p.name).contains(f) { continue }
+            out.push(.Db { host, db })
+            if !p.open { continue }
+            if p.contents is .None { out.push(.Note { host, db }); continue }
+            for folder in 0..FOLDERS.len() {
+                let count = objects[folder].len()
+                // Not every engine has them all: triggers only take a place if there are any.
+                if count == 0 && (f.len() > 0 || FOLDERS[folder] == .Trigger) { continue }
+                out.push(.Folder { host, db, folder, count })
+                if p.folders[folder] || f.len() > 0 { for entry in objects[folder] { out.push(.Object { host, db, entry }) } }
+            }
+        }
+    }
+    out
+}
+
+/// What a row is, to find it again after the tree changes.
+pub fn spot(hosts: Vec<Host>, r: Row) -> Spot {
+    match r {
+        .Server { host } => Spot { server: hosts[host].id }
+        .Db { host, db } => Spot { server: hosts[host].id, db: hosts[host].places[db].name.clone() }
+        .Folder { host, db, folder, .. } => Spot { server: hosts[host].id, db: hosts[host].places[db].name.clone(), folder }
+        .Object { host, db, entry } => {
+            let p = hosts[host].places[db]
+            let out = Spot { server: hosts[host].id, db: p.name.clone() }
+            if p.contents is .Some(c) { let e = c.entries[entry]; out.item = .Some(Item { kind: e.kind, schema: e.schema.clone(), parent: e.parent.clone(), name: e.name.clone() }) }
+            out
+        }
+        .Note { host, db } => if db == NONE { Spot { server: hosts[host].id } } else { Spot { server: hosts[host].id, db: hosts[host].places[db].name.clone() } }
+    }
+}
+
+/// Database of a spot, as positions.
+pub fn find(hosts: Vec<Host>, s: Spot) -> Option<(u64, u64)> {
+    if s.db.len() == 0 { return .None }
+    for h in 0..hosts.len() { if hosts[h].id == s.server { for i in 0..hosts[h].places.len() { if hosts[h].places[i].name == s.db { return .Some((h, i)) } } } }
+    .None
+}
+
+/// Position of an object in the contents of its database.
+pub fn entry(p: Place, x: Item) -> Option<u64> {
+    if p.contents is .Some(c) { for i in 0..c.entries.len() { let e = c.entries[i]; if e.name == x.name && e.kind == x.kind && e.schema == x.schema && e.parent == x.parent { return .Some(i) } } }
+    .None
+}
+
+/// The backup is old, or there is none. What isn't known isn't a warning.
+pub fn stale(b: bmsql.catalog.Backup) -> bool { match b { .Never => true, .Ago { hours } => hours > BACKUP_HOURS, .Unknown => false } }
+
+/// Databases, KB they take and how many have no recent backup, which is only known on some engines.
+pub fn totals(h: Host) -> (u64, u64, Option<u64>) {
+    let n: u64 = 0
+    let kb: u64 = 0
+    let old: u64 = 0
+    let known = false
+    for p in h.places {
+        if p.absent { continue }
+        n += 1
+        kb += p.kb ?? 0
+        if stale(p.backup) { old += 1 }
+        if p.backup != .Unknown { known = true }
+    }
+    (n, kb, if known { .Some(old) } else { .None })
+}
+
+// ---- Texts
+
+pub fn kb_text(kb: u64, lang: bmsql.lang.Lang) -> str {
+    if kb < 1024 { return "$kb KB" }
+    if kb < 1024 * 1024 { return "${kb / 1024} MB" }
+    let (unit, name): (u64, str) = if kb < 1024 * 1024 * 1024 { (1024 * 1024, "GB") } else { (1024 * 1024 * 1024, "TB") }
+    let d = kb * 10 / unit
+    lang.tr("${d / 10}.${d % 10} $name", "${d / 10},${d % 10} $name")
+}
+
+/// Number with its thousands apart.
+pub fn thousands(n: u64, lang: bmsql.lang.Lang) -> str {
+    let t = "$n"
+    let out = ""
+    for i in 0..t.len() {
+        if i > 0 && (t.len() - i) % 3 == 0 { out.push(lang.tr(",", ".")) }
+        out.push(t[i..i + 1])
+    }
+    out
+}
+
+pub fn backup_text(b: bmsql.catalog.Backup, lang: bmsql.lang.Lang) -> str {
+    match b { .Never => bmsql.runner.ago("", lang), .Ago { hours } => bmsql.runner.ago("$hours", lang), .Unknown => lang.tr("not available", "no disponible") }
+}

@@ -1,0 +1,24 @@
+namespace bmsql.window
+
+test "a file opens on its last database, if the server is still there" {
+    let s = state()
+    s.cfg.servers.push(bmsql.config.Server { id: 3, name: "sql-server-1", host: "sql-server-1" })
+    s.cfg.scripts = [bmsql.recent.File { path: "C:\\a.sql", server: 3, db: "sales" }, bmsql.recent.File { path: "C:\\b.sql", server: 4, db: "sales" }, bmsql.recent.File { path: "C:\\c.sql" }]
+    assert s.remembered("c:\\A.sql") == .Some(bmsql.explore.Spot { server: 3, db: "sales" })
+    assert s.remembered("C:\\b.sql") is .None && s.remembered("C:\\c.sql") is .None && s.remembered("C:\\d.sql") is .None
+}
+
+test "opening the saved tabs isn't using their files" {
+    provide { std.sys.MemFs } {
+        let s = state()
+        s.cfg.queries.push(bmsql.config.Tab { name: "a.sql", server: 1, db: "sales", path: "C:\\a.sql", text: "SELECT 1" })
+        s.restore_tabs()
+        assert s.x.queries.len() == 1 && s.cfg.scripts.len() == 0
+    }
+}
+
+test "a file that isn't there can't be opened" {
+    let s = state()
+    s.picker.looks = [("C:\\a.sql", .There), ("C:\\b.sql", .Gone)]
+    assert openable(s.look_of("c:\\A.SQL")) && !openable(s.look_of("C:\\b.sql")) && s.look_of("C:\\c.sql") == .Asking && !openable(.Away)
+}

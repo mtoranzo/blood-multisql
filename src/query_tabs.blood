@@ -1,0 +1,322 @@
+/// Drawing of the query tabs: tools, editor and results.
+namespace bmsql.window
+
+const TOOLS_H: f32 = 42.0
+/// Second line of tools, for what lets the query change data. With room, it is in the first one.
+const CHANGE_H: f32 = 36.0
+const ONE_LINE_W: f32 = 880.0
+const MODE_W: f32 = 206.0
+/// Column with the number of each row; a click on it chooses the row.
+const NUMBER_W: f32 = 56.0
+
+/// Where the keyboard goes when a query is opened. It is the path of `editor` in the window.
+fn editor_id() -> ui.Id { ui.Id.root().child("root").child("body").child("explorer").child("pages").child("query").child("editor_and_list").child("editor") }
+
+fn result_column(letters: u64) -> f32 { column_width(letters, 7.2) + 8.0 }
+
+/// Width of the tabs of the explorer.
+fn pages_width(s: State) -> f32 { s.width - MARGIN * 2.0 - SIDE_W - GAP - (if s.with_properties() { SIDE_W + GAP } else { 0.0 }) - 2.0 }
+
+/// Heights of the editor and of what is below its tabs.
+fn query_heights(s: State, q: Query) -> (f32, f32) {
+    let w = pages_width(s)
+    let notice = strip_height(s, q, w)
+    let free = s.height - NAV_H - FOOT_H - STRIP - 3.0 - TOOLS_H - (if w < ONE_LINE_W { CHANGE_H } else { 0.0 }) - STRIP - 3.0 - (if notice > 0.0 { notice + 1.0 } else { 0.0 })
+    let editor = std.num.max(free * 0.45, 110.0)
+    (editor, free - editor)
+}
+
+/// What went wrong, below the results: they stay. The last value is whether it has a line to go to.
+fn State.notes_of(s: State, q: Query) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if q.problem.len() > 0 { out.push((q.problem.clone(), q.line > 0)) }
+    if q.end is .Some(e) {
+        if e.unsure { out.push((s.lang.tr("Something committed the transaction while it was running: check manually whether it changed anything.", "Algo confirmó la transacción durante la ejecución: revisá a mano si cambió algo."), false)) }
+        // It is of the last run while nothing else happened to its transaction.
+        if q.deal.state == .Unknown { out.push((s.doubt_text(), false)) }
+        let undone = if e.change is .Some(c) { s.undone_text(c.state) } else { "" }
+        if e.error.len() > 0 { out.push(("${s.error_text(q.sent.len(), e)}${if undone.len() > 0 && q.deal.state != .Unknown { " $undone" } else { "" }}", q.line > 0)) }
+        if e.crowded && !(e.change is .None) { out.push((s.lang.tr("There are more results: only the first ${bmsql.querier.MOST_RESULTS} are shown.", "Hay más resultados: se muestran los primeros ${bmsql.querier.MOST_RESULTS}."), false)) }
+        else if e.crowded { out.push((s.lang.tr("There are more results: only the first ${bmsql.querier.MOST_RESULTS} are shown, and the rest wasn't run.", "Hay más resultados: se muestran los primeros ${bmsql.querier.MOST_RESULTS}, y el resto no se ejecutó."), false)) }
+    }
+    out
+}
+
+const LINE_BUTTON_W: f32 = 130.0
+
+priv fn note_lines(text: str, with_button: bool, w: f32) -> f32 { std.num.min(wrap_text(text, std.num.max((w - 24.0 - (if with_button { LINE_BUTTON_W } else { 0.0 })) / 6.6, 12.0).to_u64()).len(), 5).to_f32() * 20.0 + 12.0 }
+
+priv fn notes_height(s: State, q: Query, w: f32) -> f32 { let h: f32 = 0.0; for x in s.notes_of(q) { h += note_lines(x.0, x.1, w) }; h }
+
+priv fn result_width(x: Shown) -> f32 { let w = NUMBER_W + 14.0; for n in x.widths { w += result_column(n) }; w }
+
+priv fn widest(q: Query) -> f32 { let w: f32 = 0.0; for x in q.shown { w = std.num.max(w, result_width(x)) }; w }
+
+/// Height and width where the rows are seen.
+fn results_height(s: State) -> f32 {
+    let at = s.query()
+    let .Some(k) = at else { return 0.0 }
+    let q = s.x.queries[k]
+    let w = pages_width(s)
+    std.num.max(query_heights(s, q).1 - (if q.several() { GRID_ROW } else { 0.0 }) - 27.0 - notes_height(s, q, w) - (if widest(q) > w { 12.0 } else { 0.0 }), GRID_ROW)
+}
+fn results_width(s: State) -> f32 { pages_width(s) - NUMBER_W - 14.0 }
+
+/// Names what is under the mouse, for the buttons that only have an icon.
+priv fn tip(mut v: ui.View<Msg>, t: Theme, name: str) {
+    let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let w = std.num.min(v.measure_text(name, f) + 24.0, 290.0)
+    let st = v.style(ui.Style { bg: .Some(t.pane), radius: 4.0, border_w: 1.0, border: .Some(t.line), pad: ui.Insets.xy(8.0, 4.0), overlay: true, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.2 })
+    v.col("tip", ui.Box { w: fixed(w), style: st }) { mut v => v.decorative(); paragraph(mut v, t.ink, "p", name, if w < 290.0 { 2000.0 } else { 274.0 }) }
+}
+
+/// Button of the toolbar with an icon, which says its name under the mouse.
+priv fn tool(mut v: ui.View<Msg>, s: State, t: Theme, key: str, name: str, icon: str, kind: ButtonKind, enabled: bool, move msg: Msg, draw: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { w: fixed(30.0), h: fixed(30.0) }) { mut v =>
+        let over = v.hover_within(v.scope_id())
+        v.stack("s", ui.Box { w: fixed(30.0), h: fixed(30.0) }) { mut v =>
+            button_of(mut v, t, "b", "", name, icon, kind, enabled, 30.0, move msg)
+            v.row("i", ui.Box { w: fixed(30.0), h: fixed(30.0), align: .Center, justify: .Center }) { mut v => v.decorative(); draw(mut v) }
+        }
+        if over && s.menu == .NoneOpen { tip(mut v, t, name) }
+    }
+}
+
+/// The disk of "Save", with a plus sign for "Save as".
+priv fn disk(mut v: ui.View<Msg>, t: Theme, more: bool) {
+    let ink = t.ink
+    v.canvas_static("d", ui.Size.new(16.0, 16.0)) { mut c =>
+        path(mut c, if more { [(8.0, 13.5), (2.0, 13.5), (2.0, 2.0), (11.0, 2.0), (13.5, 4.5), (13.5, 8.0)] } else { [(2.0, 2.0), (11.0, 2.0), (13.5, 4.5), (13.5, 13.5), (2.0, 13.5), (2.0, 2.0)] }, ink)
+        path(mut c, [(5.0, 2.0), (5.0, 5.5), (10.0, 5.5), (10.0, 2.0)], ink)
+        if more { path(mut c, [(12.5, 10.0), (12.5, 15.0)], ink); path(mut c, [(10.0, 12.5), (15.0, 12.5)], ink) } else { path(mut c, [(4.5, 13.5), (4.5, 9.0), (11.0, 9.0), (11.0, 13.5)], ink) }
+    }
+}
+
+/// Several databases, one behind the other.
+priv fn stacked(mut v: ui.View<Msg>, ink: ui.Color) {
+    v.canvas_static("m", ui.Size.new(16.0, 16.0)) { mut c =>
+        for y in [2.5f32, 6.5, 10.5] { path(mut c, [(8.0, y - 1.5), (14.0, y + 1.0), (8.0, y + 3.5), (2.0, y + 1.0), (8.0, y - 1.5)], ink) }
+    }
+}
+
+priv fn query_page(s: State, t: Theme, mut v: ui.View<Msg>, k: u64, w: f32) {
+    let q = s.x.queries[k]
+    let (editor_h, body) = query_heights(s, q)
+    v.col("query", ui.Box { w: fixed(w), h: .Fill }) { mut v =>
+        query_tools(s, t, mut v, q, w)
+        if w < ONE_LINE_W { v.row("changes", ui.Box { h: fixed(CHANGE_H), align: .Center, gap: 12.0 }) { mut v => v.spacer("s", fixed(0.0), fixed(1.0)); change_tools(s, t, mut v, q) } }
+        rule(mut v, t, "r1")
+        editor(s, t, mut v, q.text, R_QUERY, w, editor_h)
+        if s.strip_text(q, std.perf.now_ns()) is .Some(x) { rule(mut v, t, "r2"); change_notice(s, t, mut v, q, x.0, x.1, w) }
+        rule(mut v, t, "r3")
+        strip(mut v, t, "outputs", STRIP) { mut v =>
+            tab_button(mut v, t, 0, t.lang.tr("Results", "Resultados"), q.output == 0, 24.0, .Query(.Output(0)))
+            tab_button(mut v, t, 1, t.lang.tr("Messages", "Mensajes"), q.output == 1, 24.0, .Query(.Output(1)))
+            tab_button(mut v, t, 2, t.lang.tr("Execution plan", "Plan de ejecución"), q.output == 2, 24.0, .Query(.Output(2)))
+            v.space()
+            if q.shown.len() > 0 { button(mut v, t, "export", t.lang.tr("Export to Excel…", "Exportar a Excel…"), "", .Flat, q.ticket == 0 && !s.x.exporting, .Query(.Export)) }
+        }
+        rule(mut v, t, "r4")
+        if q.output == 1 { query_messages(s, t, mut v, q, w, body) } else if q.output == 2 { query_plan(s, t, mut v, q, w, body) } else { query_results(s, t, mut v, q, w, body) }
+    }
+}
+
+priv fn query_tools(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, w: f32) {
+    let e = s.environment_of(q.server)
+    let running = q.ticket != 0
+    // In the smallest window with the panel open, every button still has to fit.
+    let gap: f32 = if w > 520.0 { 7.0 } else { 4.0 }
+    v.row("tools", ui.Box { h: fixed(TOOLS_H), align: .Center, gap }) { mut v =>
+        let rail = v.style(ui.Style { bg: .Some(if q.db.len() > 0 { environment_color(t, e) } else { t.line }) })
+        v.rect("rail", ui.Box { w: fixed(3.0), h: fixed(TOOLS_H), style: rail })
+        tool(mut v, s, t, "save", t.lang.tr("Save (Ctrl+S)", "Guardar (Ctrl+S)"), "", .Flat, true, .Query(.Save(false))) { mut v => disk(mut v, t, false) }
+        tool(mut v, s, t, "save_as", t.lang.tr("Save as…", "Guardar como…"), "", .Flat, true, .Query(.Save(true))) { mut v => disk(mut v, t, true) }
+        let many = t.lang.tr("Run on many databases…", "Ejecutar en varias bases…")
+        let pill_w = if q.db.len() > 0 { v.measure_text(e.name(t.lang), ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 27.0 } else { 0.0 }
+        // What the rest leaves for the database and for this button. First the database is narrowed; then the button is only its icon.
+        let limit_w: f32 = if w > 520.0 { 112.0 } else { 92.0 }
+        let one_line = w >= ONE_LINE_W
+        let changes = if one_line { v.measure_text(allow_text(t.lang), ui.Font.sized(13.0, ui.FACE_REGULAR)) + 31.0 + (if q.writes { MODE_W + 7.0 } else { 0.0 }) } else { 0.0 }
+        let free = w - changes - 3.0 - 120.0 - limit_w - pill_w - gap * 10.0 - 1.0
+        let whole = button_width(mut v, many) - 23.0
+        let named = free - whole >= 150.0
+        database_picker(mut v, s, t, "db", t.lang.tr("Database of the query", "Base de la consulta"), .QueryDb, clamp(free - (if named { whole } else { 30.0 }), 76.0, 250.0))
+        if q.db.len() > 0 { pill(mut v, t, "p", e) }
+        if running { tool(mut v, s, t, "stop", t.lang.tr("Stop", "Detener"), "stop.fill", .Plain, !q.stopping, .Query(.Stop)) { mut v => v.spacer("n", fixed(0.0), fixed(0.0)) } }
+        else { tool(mut v, s, t, "run", t.lang.tr("Run: F5, everything or the selection. Ctrl+Enter, the query at the cursor", "Ejecutar: F5, todo o lo seleccionado. Ctrl+Enter, la consulta del cursor"), "play.fill", if q.pending() { .Plain } else { .Primary }, !(q.deal.state == .Committing || q.deal.state == .Undoing), .Query(.Run(false))) { mut v => v.spacer("n", fixed(0.0), fixed(0.0)) } }
+        let asks = !running && !(q.deal.state == .Committing || q.deal.state == .Undoing)
+        tool(mut v, s, t, "plan", t.lang.tr("Estimated execution plan, without running (Ctrl+L)", "Plan de ejecución estimado, sin ejecutar (Ctrl+L)"), "", .Plain, asks, .Query(.Estimate)) { mut v => branches(mut v, if asks { t.ink } else { t.dim }) }
+        let names: Vec<str> = []
+        let current: u64 = 0
+        for i in 0..ROW_LIMITS.len() { names.push(if ROW_LIMITS[i] == 0 { t.lang.tr("All", "Todas") } else { let n = bmsql.explore.thousands(ROW_LIMITS[i], t.lang); t.lang.tr("$n rows", "$n filas") }); if ROW_LIMITS[i] == s.cfg.row_limit { current = i } }
+        dropdown(mut v, s, t, "limit", t.lang.tr("Row limit", "Límite de filas"), .RowLimit, limit_w, true, names, current) { i => Msg.Query(.Limit(ROW_LIMITS[i])) }
+        if one_line { change_tools(s, t, mut v, q) }
+        v.space()
+        // What is pending would hold up that run.
+        let ready = !s.running && q.db.len() > 0 && !q.changing()
+        if named { button_of(mut v, t, "many", many, "", "", .Plain, ready, 30.0, .Query(.Many)) } else { tool(mut v, s, t, "many", many, "", .Plain, ready, .Query(.Many)) { mut v => stacked(mut v, if ready { t.ink } else { t.dim }) } }
+        v.spacer("e", fixed(1.0), fixed(1.0))
+    }
+}
+
+/// Red notes, with a button to go to their line.
+priv fn query_notes(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, w: f32) {
+    let notes = s.notes_of(q)
+    for i in 0..notes.len() {
+        let x = notes[i]
+        let height = note_lines(x.0, x.1, w)
+        let st = v.style(ui.Style { bg: .Some(t.errb), pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
+        v.row_at("note", i, ui.Box { h: fixed(height), style: st }) { mut v =>
+            v.col("t", ui.Box { w: fixed(w - 24.0 - (if x.1 { LINE_BUTTON_W } else { 0.0 })), h: .Fill }) { mut v => paragraph(mut v, t.err, "p", x.0, w - 24.0 - (if x.1 { LINE_BUTTON_W } else { 0.0 })); v.describe_live_polite() }
+            v.space()
+            if x.1 { button_of(mut v, t, "line", t.lang.tr("Go to line ${q.line}", "Ir a la línea ${q.line}"), "", "", .Plain, true, height - 12.0 - (if height > 40.0 { height - 38.0 } else { 0.0 }), .Query(.ErrorLine)) }
+        }
+    }
+}
+
+fn State.empty_query(s: State, q: Query) -> str {
+    if q.ticket != 0 { return if q.stopping { s.lang.tr("Stopping…", "Deteniendo…") } else { s.lang.tr("Running…", "Ejecutando…") } }
+    if !(q.template is .None) { return s.lang.tr("Reading the columns…", "Leyendo las columnas…") }
+    if q.end is .Some(e) {
+        if e.change is .Some(c) {
+            if e.stopped { let t = s.undone_text(c.state); return if q.deal.state == .Unknown { "" } else { "${s.lang.tr("Stopped.", "Se detuvo.")} $t" } }
+            let news = s.good_news(q)
+            if e.error.len() == 0 && news.len() > 0 { return "$news." }
+            if q.pending() || q.deal.state == .Unknown || q.deal.state == .Lost || q.deal.state == .Expired || q.problem.len() > 0 { return "" }
+        }
+        return if e.stopped { s.lang.tr("Stopped.", "Se detuvo.") } else if e.error.len() > 0 { "" } else if q.real && s.engine_of(q.server) == .Postgres { s.lang.tr("PostgreSQL answers with the plan instead of the rows.", "PostgreSQL responde con el plan en lugar de las filas.") } else { s.lang.tr("It returned no results.", "No devolvió resultados.") }
+    }
+    if q.problem.len() > 0 || q.refused.len() > 0 { return "" }
+    s.lang.tr("F5 runs everything, or the selection. Ctrl+Enter runs the query where the cursor is.", "F5 ejecuta todo, o lo seleccionado. Ctrl+Enter ejecuta la consulta donde está el cursor.")
+}
+
+priv fn result_title(s: State, x: Shown, i: u64) -> str {
+    let n = i + 1
+    let name = if x.title.len() > 0 { s.lang.tr("Result $n: ${x.title}", "Resultado $n: ${x.title}") } else { s.lang.tr("Result $n", "Resultado $n") }
+    "$name  ·  ${s.table_text(x.table)}, ${seconds_fine(x.ms, s.lang)}"
+}
+
+priv fn query_results(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, w: f32, height: f32) {
+    if q.shown.len() == 0 {
+        let text = s.empty_query(q)
+        if text.len() > 0 { empty_state(mut v, t, text, w) }
+        query_notes(s, t, mut v, q, w)
+        return
+    }
+    let grids: Vec<(Vec<Column>, u64)> = []
+    for x in q.shown {
+        let columns: Vec<Column> = []
+        for c in 0..x.table.columns.len() { columns.push(Column { title: if x.table.columns[c].len() == 0 { t.lang.tr("(no name)", "(sin nombre)") } else { x.table.columns[c].clone() }, w: result_column(x.widths[c]), right: c < x.table.numeric.len() && x.table.numeric[c] }) }
+        let start = first_column(columns, s.side[R_RESULTS], w - NUMBER_W)
+        grids.push((move columns, start))
+    }
+    let sizes = q.sizes()
+    let n = q.lines()
+    let rows_h = results_height(s)
+    // The header of the result being seen stays in place while its rows move.
+    let top = (std.num.min(s.scroll[R_RESULTS], std.num.max(n.to_f32() * GRID_ROW - rows_h, 0.0)) / GRID_ROW).to_u64()
+    let seen: u64 = 0
+    for i in 0..sizes.len() { if first_line(sizes, i) <= top { seen = i } }
+    if q.several() { result_head(s, t, mut v, "title", q.shown[seen], seen, w) }
+    titles(mut v, t, "header", grids[seen].0, grids[seen].1, w)
+    rule(mut v, t, "rh")
+    scroller(mut v, t, "rows", s, R_RESULTS, n, rows_h, GRID_ROW) { mut v, i =>
+        match line_at(sizes, i) {
+            .Gap => v.spacer("g$i", fixed(1.0), fixed(GRID_ROW))
+            .Title(k) => result_head(s, t, mut v, "t$i", q.shown[k], k, w)
+            .Header(k) => titles(mut v, t, "h$i", grids[k].0, grids[k].1, w)
+            .Row { result, row } => result_row(t, mut v, i, q, result, row, grids[result].0, grids[result].1, w)
+        }
+    }
+    if widest(q) > w { hbar(mut v, t, s, R_RESULTS, widest(q), w) }
+    query_notes(s, t, mut v, q, w)
+}
+
+priv fn result_head(s: State, t: Theme, mut v: ui.View<Msg>, key: str, x: Shown, i: u64, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { h: fixed(GRID_ROW), align: .Center, style: st }) { mut v => cell(mut v, "t", result_title(s, x, i), w - 34.0, t.ink, ui.FACE_SEMIBOLD, false) }
+}
+
+priv fn titles(mut v: ui.View<Msg>, t: Theme, key: str, columns: Vec<Column>, start: u64, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.sub) })
+    v.row(key, ui.Box { h: fixed(if key == "header" { 26.0 } else { GRID_ROW }), align: .Center, style: st }) { mut v =>
+        v.spacer("n", fixed(NUMBER_W), fixed(1.0))
+        grid_line(mut v, t, columns, start, w - NUMBER_W, .None) { _i, _k => ("", false) }
+    }
+}
+
+/// What fits in a cell: a value can have a million letters.
+priv fn glimpse(x: str) -> str { bmsql.run.flat(x[0..x.floor_char_boundary(std.num.min(x.len(), 300))].clone()).clone() }
+
+priv fn result_row(t: Theme, mut v: ui.View<Msg>, i: u64, q: Query, result: u64, row: u64, columns: Vec<Column>, start: u64, w: f32) {
+    let x = q.shown[result].table.rows[row]
+    let chosen: Option<u64> = if q.cell is .Some(c) { if c.result == result && c.row == row { .Some(c.col) } else { .None } } else { .None }
+    let whole = chosen == .Some(NONE)
+    let st = v.style(ui.Style { bg: .Some(if whole { t.sel } else { t.pane }), hover_bg: .Some(if whole { t.sel } else { t.hov }) })
+    v.col_at("f", i, ui.Box { h: fixed(GRID_ROW), style: st }) { mut v =>
+        v.row("c", ui.Box { h: fixed(GRID_ROW - 1.0), align: .Center }) { mut v =>
+            let number = v.style(ui.Style { bg: .Some(if whole { t.sel } else { t.sub }), pad: ui.Insets { left: 4.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+            v.row("n", ui.Box { w: fixed(NUMBER_W), h: fixed(GRID_ROW - 1.0), align: .Center, style: number }) { mut v => cell(mut v, "t", "${row + 1}", NUMBER_W - 12.0, t.dim, ui.FACE_REGULAR, true) }
+            v.describe_label(t.lang.tr("Row ${row + 1}", "Fila ${row + 1}"))
+            v.on_input { move e => chosen_cell(e, result, row, NONE) }
+            let used: f32 = 0.0
+            for k in start..columns.len() {
+                if used > w - NUMBER_W { break }
+                let c = columns[k]
+                let mine = chosen == .Some(k)
+                let null = x[k] == "NULL"
+                let pad = v.style(ui.Style { bg: .Some(if mine { t.mark } else { ui.Color.clear() }), pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+                v.row_at("v", k, ui.Box { w: fixed(c.w), h: fixed(GRID_ROW - 1.0), align: .Center, style: pad }) { mut v =>
+                    cell(mut v, "t", glimpse(x[k]), c.w - 17.0, if null { t.dim } else { t.ink }, ui.FACE_REGULAR, c.right)
+                    v.space()
+                    edge(mut v, t, "r", GRID_ROW - 1.0)
+                }
+                v.on_input { move e => chosen_cell(e, result, row, k) }
+                used += c.w
+            }
+        }
+        rule(mut v, t, "r")
+    }
+}
+
+priv fn chosen_cell(e: ui.InputEvent, result: u64, row: u64, col: u64) -> ui.Reply<Msg> { match e.kind { .Down { button, clicks } => if button == .Left { .Send(.Query(.Cell { result, row, col, clicks })) } else { .Pass }, _ => .Pass } }
+
+priv fn query_messages(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, w: f32, height: f32) {
+    if q.messages.len() == 0 { empty_state(mut v, t, t.lang.tr("There are no messages.", "No hay mensajes."), w); return }
+    let lines: Vec<(u64, u64, u64)> = []
+    for i in 0..q.messages.len() { for r in wrap_text(q.messages[i], std.num.max((w - 38.0) / 6.8, 20.0).to_u64()) { lines.push((i, r.0, r.1)) } }
+    scroller(mut v, t, "messages", s, R_PAGE, lines.len(), height, 22.0) { mut v, i =>
+        let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+        v.row_ix(i, ui.Box { h: fixed(22.0), align: .Center, style: st }) { mut v => text(mut v, "t", q.messages[lines[i].0][lines[i].1..lines[i].2], t.ink) }
+    }
+}
+
+/// Database, file, results and place of the cursor.
+priv fn query_status(s: State, t: Theme, mut v: ui.View<Msg>, q: Query) {
+    if q.db.len() > 0 {
+        dot(mut v, t, s.environment_of(q.server))
+        text(mut v, "n", s.full_name(q.spot()), t.ink)
+        text(mut v, "e", s.environment_of(q.server).name(t.lang), t.dim)
+    } else { text(mut v, "n", t.lang.tr("No database", "Sin base"), t.warn) }
+    v.spacer("s1", fixed(8.0), fixed(1.0))
+    let changed = q.unsaved()
+    if q.path.len() > 0 || changed { text(mut v, "f", if q.path.len() == 0 { t.lang.tr("not saved to a file", "sin guardar en un archivo") } else { "${bmsql.file.name(q.path)}, ${if changed { t.lang.tr("unsaved changes", "cambios sin guardar") } else { t.lang.tr("saved", "guardado") }}" }, if changed { t.warn } else { t.dim }) }
+    if q.pending() { text(mut v, "ro", t.lang.tr("transaction open", "transacción abierta"), t.warn) } else if q.writes { text(mut v, "ro", t.lang.tr("changes allowed", "permite cambios"), t.warn) } else { text(mut v, "ro", t.lang.tr("read-only", "solo lectura"), t.dim) }
+    v.spacer("s2", fixed(8.0), fixed(1.0))
+    if q.ticket != 0 { text(mut v, "r", "${if q.stopping { t.lang.tr("Stopping…", "Deteniendo…") } else { t.lang.tr("Running…", "Ejecutando…") }} ${seconds((std.perf.now_ns() - q.t0) / 1_000_000, t.lang)}", t.accent) }
+    else if q.end is .Some(e) {
+        let more = false
+        for x in q.shown { if x.table.truncated { more = true } }
+        let rows = bmsql.explore.thousands(q.rows(), t.lang)
+        let n = if q.shown.len() > 1 { t.lang.tr("${q.shown.len()} results, ", "${q.shown.len()} resultados, ") } else { "" }
+        if q.shown.len() > 0 { text(mut v, "r", "$n${if q.rows() == 1 { t.lang.tr("1 row", "1 fila") } else { t.lang.tr("$rows rows", "$rows filas") }}${if more { t.lang.tr(" (there are more)", " (hay más)") } else { "" }}", t.dim) }
+        text(mut v, "s", seconds_fine(e.ms, t.lang), t.dim)
+    }
+    if s.cfg.row_limit == 0 { let hit = false; for x in q.shown { if x.table.truncated { hit = true } }; if hit { let n = bmsql.explore.thousands(MOST_ROWS, t.lang); text(mut v, "top", t.lang.tr("up to $n per result", "hasta $n por resultado"), t.warn) } }
+    if q.note.len() > 0 { text(mut v, "x", q.note, t.ok); v.describe_live_polite() }
+    v.space()
+    pending_button(s, t, mut v)
+    let c = q.text.editor.cursor
+    let col = bmsql.editor.cells(q.text.editor.lines[c.row], c.col) + 1
+    text(mut v, "c", t.lang.tr("Line ${c.row + 1}, column $col", "Línea ${c.row + 1}, columna $col"), t.dim)
+}

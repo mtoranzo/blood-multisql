@@ -1,0 +1,498 @@
+/// What happens in the explorer. It only reads, and asks for each thing when it is going to be seen.
+namespace bmsql.window
+
+/// Rows of a table that are shown at first, and at most.
+const FIRST_ROWS: u64 = 50
+pub const MOST_ROWS: u64 = 50_000
+/// Loading every row may take a while.
+const ALL_ROWS_S: u64 = 120
+/// Objects whose columns, indexes and SQL are kept at once.
+const KEPT: u64 = 20
+
+/// Kind of tab.
+@derive(Copy, Eq) pub enum PageKind { Server, Database, Object, Query }
+
+/// Tab of the explorer. The rows are its own; the rest is in `Explorer.hosts`, `Explorer.details` and `Explorer.queries`.
+pub struct Page {
+    pub kind: PageKind
+    pub spot: bmsql.explore.Spot
+    /// Position in `sections`.
+    pub section: u64 = 0
+    pub all: bool = false
+    pub table: Option<bmsql.odbc.Table> = .None
+    /// Letters of the widest cell of each column.
+    pub widths: Vec<u64> = []
+    /// Those of its server, and the time when they were read.
+    pub sessions: Option<bmsql.sessions.Reading> = .None
+    pub at: str = ""
+    pub ticket: u64 = 0
+    pub error: str = ""
+    /// `id` of the query it shows.
+    pub query: u64 = 0
+}
+
+/// Columns, indexes, relations and SQL of an object, for its tab and for Properties.
+pub struct Studied { pub spot: bmsql.explore.Spot, pub detail: Option<bmsql.catalog.Detail> = .None, pub ticket: u64 = 0, pub error: str = "" }
+
+pub struct Explorer {
+    pub hosts: Vec<bmsql.explore.Host> = []
+    /// The server being looked at, or the list.
+    pub server: u64 = 0
+    pub list: Option<u64> = .None
+    pub by_size: bool = false
+    pub rows: Vec<bmsql.explore.Row> = []
+    /// KB of the largest database in the tree.
+    pub largest: u64 = 0
+    pub chosen: bmsql.explore.Spot = bmsql.explore.Spot {}
+    pub pages: Vec<Page> = []
+    pub page: u64 = 0
+    pub details: Vec<Studied> = []
+    pub queries: Vec<Query> = []
+    /// Tab waiting for the answer about its changes; NONE is the application.
+    pub closing: u64 = NONE
+    /// What was about to be done in a tab with something pending.
+    pub leaving: Option<Leaving> = .None
+    /// An Excel file is being written.
+    pub exporting: bool = false
+    /// Last request made.
+    pub tickets: u64 = 0
+    /// The panel next to the tabs is open; until the user says so, it depends on the width.
+    pub properties: Option<bool> = .None
+    /// Where the menu of the tree opens.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Parts of the detail of each object, in the order of its tabs.
+@derive(Copy, Eq) pub enum Section { Data, Columns, Indexes, Relations, Definition }
+
+pub fn sections(k: bmsql.schema.Kind) -> Vec<Section> {
+    match k { .Table => [.Data, .Columns, .Indexes, .Relations, .Definition], .View => [.Data, .Columns, .Definition], _ => [.Definition] }
+}
+
+/// The part of the detail that a tab shows.
+pub fn Page.shows(p: Page) -> Option<Section> { if p.spot.item is .Some(x) { let v = sections(x.kind); .Some(v[std.num.min(p.section, v.len() - 1)]) } else { .None } }
+
+pub fn State.with_properties(s: State) -> bool { s.x.properties ?? (s.width > 1150.0) }
+
+/// Position of a server in the explorer.
+pub fn State.host(s: State, id: u64) -> Option<u64> { for i in 0..s.x.hosts.len() { if s.x.hosts[i].id == id { return .Some(i) } }; .None }
+
+pub fn State.place(s: State, spot: bmsql.explore.Spot) -> Option<view bmsql.explore.Place> {
+    if bmsql.explore.find(s.x.hosts, spot) is .Some(k) { .Some(s.x.hosts[k.0].places[k.1]) } else { .None }
+}
+
+pub fn State.detail_of(s: State, spot: bmsql.explore.Spot) -> Option<view Studied> { for i in 0..s.x.details.len() { if s.x.details[i].spot == spot { return .Some(s.x.details[i]) } }; .None }
+
+/// Something of the explorer hasn't arrived yet.
+fn State.exploring(s: State) -> bool {
+    for h in s.x.hosts { if h.ticket != 0 { return true }; for p in h.places { if p.ticket != 0 { return true } } }
+    for d in s.x.details { if d.ticket != 0 { return true } }
+    for p in s.x.pages { if p.ticket != 0 { return true } }
+    for q in s.x.queries { if q.ticket != 0 || q.plan_ticket != 0 { return true } }
+    s.x.exporting || s.aside.storing > 0 || s.picker.asked.len() > 0
+}
+
+/// Asks for something, and returns the number of the request; 0 and the reason if it can't be asked.
+fn State.request(mut s: State, m: bmsql.worker.Desk, server: u64, db: str, what: bmsql.reader.What, limit_s: u64) -> (u64, str) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let .Some(srv) = s.cfg.server(server) else { return (0, s.server_name(server)) }
+    let (conn_str, bad) = s.connection(srv, if db.len() > 0 { db } else { srv.initial_db() })
+    if bad.len() > 0 { return (0, bad) }
+    s.x.tickets += 1
+    m.reader.ask(bmsql.reader.Job { id: s.x.tickets, server, engine: srv.engine, conn_str, what: what.clone(), limit_s })
+    (s.x.tickets, "")
+}
+
+/// Servers saved, in their order. What was read of the ones that stay is kept.
+fn State.sync_hosts(mut s: State) {
+    let old = std.mem.take(mut s.x.hosts)
+    for x in s.cfg.servers {
+        let h = bmsql.explore.Host { id: x.id }
+        for o in old { if o.id == x.id { h = o.clone() } }
+        s.x.hosts.push(move h)
+    }
+    if s.cfg.server(s.x.server) is .None { s.x.server = 0 }
+    if s.x.list is .Some(i) { if i >= s.cfg.lists.len() { s.x.list = .None } }
+    if s.x.list is .Some(i) { for b in s.cfg.lists[i].dbs { if s.host(b.server) is .Some(h) { let _ = s.x.hosts[h].ensure(b.name) } } }
+    // The tabs of a deleted server go with it, except for the queries: their text is of the user.
+    let k: u64 = 0
+    while k < s.x.pages.len() { if s.x.pages[k].kind != .Query && s.cfg.server(s.x.pages[k].spot.server) is .None { let _ = try s.x.pages.remove(k); if s.x.page > k { s.x.page -= 1 } } else { k += 1 } }
+    s.x.page = std.num.min(s.x.page, std.num.max(s.x.pages.len(), 1) - 1)
+}
+
+/// Servers whose databases are shown, and which ones.
+fn State.scopes(s: State) -> Vec<bmsql.explore.Scope> {
+    let out: Vec<bmsql.explore.Scope> = []
+    if s.x.list is .Some(i) {
+        for h in 0..s.x.hosts.len() {
+            let names: Vec<str> = []
+            for b in s.cfg.lists[i].dbs { if b.server == s.x.hosts[h].id { names.push(b.name.clone()) } }
+            if names.len() > 0 { out.push(bmsql.explore.Scope { host: h, names: .Some(move names) }) }
+        }
+    } else if s.host(s.x.server) is .Some(h) { out.push(bmsql.explore.Scope { host: h, names: .None }) }
+    out
+}
+
+/// Builds the tree again.
+fn State.arrange(mut s: State) {
+    s.x.rows = bmsql.explore.rows(s.x.hosts, s.scopes(), !(s.x.list is .None), s.fields[C_EXPLORE].value, s.x.by_size)
+    s.x.largest = 0
+    for r in s.x.rows { if r is .Db { host, db } { s.x.largest = std.num.max(s.x.largest, s.x.hosts[host].places[db].kb ?? 0) } }
+}
+
+/// Reads the servers being looked at that weren't read yet; with `again`, all of them.
+fn State.look(mut s: State, m: bmsql.worker.Desk, again: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    for sc in s.scopes() { s.read_server(m, sc.host, again) }
+    s.arrange()
+}
+
+fn State.read_server(mut s: State, m: bmsql.worker.Desk, h: u64, again: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.x.hosts[h].ticket != 0 || (!again && (s.x.hosts[h].read || s.x.hosts[h].error.len() > 0)) { return }
+    let id = s.x.hosts[h].id
+    let (ticket, bad) = s.request(m, id, "", .Server, 30)
+    s.x.hosts[h].ticket = ticket
+    s.x.hosts[h].error = bad
+}
+
+fn State.read_db(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot, again: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let .Some((h, d)) = bmsql.explore.find(s.x.hosts, spot) else { return }
+    let p = s.x.hosts[h].places[d]
+    if p.ticket != 0 || (!again && (!(p.contents is .None) || p.error.len() > 0)) { return }
+    let (ticket, bad) = s.request(m, spot.server, spot.db, .Contents, 30)
+    s.x.hosts[h].places[d].ticket = ticket
+    s.x.hosts[h].places[d].error = bad
+}
+
+/// Columns, indexes, relations and SQL of an object.
+fn State.read_detail(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot, again: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let .Some(x) = spot.item else { return }
+    let k = s.x.details.len()
+    for i in 0..s.x.details.len() { if s.x.details[i].spot == spot { k = i } }
+    if k < s.x.details.len() { if s.x.details[k].ticket != 0 || !again { return } }
+    if k == s.x.details.len() {
+        // The oldest one that isn't in a tab gives its place.
+        if k >= KEPT { for i in 0..k { if !s.is_open(s.x.details[i].spot) { m.reader.drop(s.x.details[i].ticket); let _ = try s.x.details.remove(i); break } } }
+        k = s.x.details.len()
+        s.x.details.push(Studied { spot: spot.clone() })
+    }
+    let (ticket, bad) = s.request(m, spot.server, spot.db, .Detail { kind: x.kind, schema: x.schema.clone(), parent: x.parent.clone(), name: x.name.clone() }, 30)
+    s.x.details[k].ticket = ticket
+    s.x.details[k].error = bad
+}
+
+fn State.is_open(s: State, spot: bmsql.explore.Spot) -> bool { for p in s.x.pages { if p.kind != .Query && p.spot == spot { return true } }; false }
+
+fn State.read_rows(mut s: State, m: bmsql.worker.Desk, i: u64) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let spot = s.x.pages[i].spot.clone()
+    let .Some(x) = spot.item else { return }
+    m.reader.drop(s.x.pages[i].ticket)
+    let all = s.x.pages[i].all
+    let (ticket, bad) = s.request(m, spot.server, spot.db, .Rows { schema: x.schema.clone(), name: x.name.clone(), limit: if all { MOST_ROWS } else { FIRST_ROWS } }, if all { ALL_ROWS_S } else { 30 })
+    s.x.pages[i].ticket = ticket
+    s.x.pages[i].error = bad
+}
+
+/// Who is connected to the server of a tab. Only when it is opened or refreshed: looking has a cost for the server too.
+fn State.read_sessions(mut s: State, m: bmsql.worker.Desk, i: u64) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.x.pages[i].ticket != 0 { return }
+    let (ticket, bad) = s.request(m, s.x.pages[i].spot.server, "", .Sessions, 30)
+    s.x.pages[i].ticket = ticket
+    s.x.pages[i].error = bad
+}
+
+/// Puts each answer in its place, and says whether there was any. One that nobody waits for any more finds none.
+fn State.take_answers(mut s: State, m: bmsql.worker.Desk) -> bool needs { std.sys.Clock } {
+    let answers = m.reader.take()
+    if answers.len() == 0 { return false }
+    for a in move answers {
+        let bmsql.reader.Answer { id, found } = move a
+        match move found {
+            .Server(x) => for i in 0..s.x.hosts.len() { if s.x.hosts[i].ticket == id { s.x.hosts[i].ticket = 0; s.x.hosts[i].update(x) } }
+            .Contents(x) => for i in 0..s.x.hosts.len() { for k in 0..s.x.hosts[i].places.len() { if s.x.hosts[i].places[k].ticket == id { s.x.hosts[i].places[k].ticket = 0; s.x.hosts[i].places[k].update(x.clone()) } } }
+            .Detail(x) => for i in 0..s.x.details.len() { if s.x.details[i].ticket == id { s.x.details[i].ticket = 0; s.x.details[i].error = ""; s.x.details[i].detail = .Some(x.clone()) } }
+            .Rows(x) => for i in 0..s.x.pages.len() { if s.x.pages[i].ticket == id {
+                s.x.pages[i].ticket = 0
+                s.x.pages[i].error = ""
+                s.x.pages[i].widths = widths(x)
+                s.x.pages[i].table = .Some(x.clone())
+            } }
+            .Sessions(x) => for i in 0..s.x.pages.len() { if s.x.pages[i].ticket == id {
+                s.x.pages[i].ticket = 0
+                s.x.pages[i].error = ""
+                s.x.pages[i].at = time_of_day()
+                s.x.pages[i].sessions = .Some(x.clone())
+            } }
+            .Failed(e) => {
+                for i in 0..s.x.hosts.len() {
+                    if s.x.hosts[i].ticket == id { s.x.hosts[i].ticket = 0; s.x.hosts[i].error = e.clone() }
+                    for k in 0..s.x.hosts[i].places.len() { if s.x.hosts[i].places[k].ticket == id { s.x.hosts[i].places[k].ticket = 0; s.x.hosts[i].places[k].error = e.clone() } }
+                }
+                for i in 0..s.x.details.len() { if s.x.details[i].ticket == id { s.x.details[i].ticket = 0; s.x.details[i].error = e.clone() } }
+                for i in 0..s.x.pages.len() { if s.x.pages[i].ticket == id { s.x.pages[i].ticket = 0; s.x.pages[i].error = e.clone() } }
+                for i in 0..s.known.len() { if s.known[i].ticket == id { s.known[i].ticket = 0; s.known[i].error = e.clone() } }
+            }
+            .Names(x) => {
+                let k = s.known.len()
+                for i in 0..s.known.len() { if s.known[i].ticket == id { k = i } }
+                if k < s.known.len() { s.known[k].ticket = 0; s.known[k].error = ""; s.known[k].names = move x }
+            }
+            // They are of the other threads: `take_parts`.
+            .Part(_) | .Ended(_) | .Settled { .. } => {}
+        }
+    }
+    s.fill_templates()
+    s.arrange()
+    true
+}
+
+/// Letters of the widest cell of each column, with its title. With many rows, the first ones are enough.
+priv fn widths(t: bmsql.odbc.Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..t.columns.len() {
+        let n = if t.columns[c].len() == 0 { 13 } else { std.num.max(some_letters(t.columns[c]), 4) }
+        for r in 0..std.num.min(t.rows.len(), 500) { n = std.num.max(n, some_letters(t.rows[r][c])) }
+        out.push(n)
+    }
+    out
+}
+
+/// No column is as wide as these letters: the rest of a long value isn't counted.
+priv fn some_letters(t: str) -> u64 { bmsql.run.letters(t[0..t.floor_char_boundary(std.num.min(t.len(), 300))]) }
+
+/// Position in the tree of what is chosen. The number of rows if it isn't there.
+pub fn State.chosen_row(s: State) -> u64 { for i in 0..s.x.rows.len() { if s.is_chosen(s.x.rows[i]) { return i } }; s.x.rows.len() }
+
+/// Compares without building the name of every row.
+pub fn State.is_chosen(s: State, r: bmsql.explore.Row) -> bool {
+    let c = s.x.chosen
+    match r {
+        .Server { host } => c.db.len() == 0 && s.x.hosts[host].id == c.server
+        .Db { host, db } => c.folder == NONE && c.item is .None && s.x.hosts[host].id == c.server && s.x.hosts[host].places[db].name == c.db
+        .Folder { host, db, folder, .. } => c.folder == folder && s.x.hosts[host].id == c.server && s.x.hosts[host].places[db].name == c.db
+        .Object { host, db, entry } => if c.item is .Some(x) { if s.x.hosts[host].id != c.server || s.x.hosts[host].places[db].name != c.db { false } else if s.x.hosts[host].places[db].contents is .Some(k) { let e = k.entries[entry]; e.name == x.name && e.kind == x.kind && e.schema == x.schema && e.parent == x.parent } else { false } } else { false }
+        .Note { .. } => false
+    }
+}
+
+/// Chooses a row, and reads what Properties says about it.
+fn State.choose(mut s: State, m: bmsql.worker.Desk, r: bmsql.explore.Row) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.x.chosen = bmsql.explore.spot(s.x.hosts, r)
+    s.read_chosen(m)
+}
+
+fn State.read_chosen(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if !s.with_properties() || s.aside.panel != .Properties { return }
+    let c = s.x.chosen.clone()
+    if !(c.item is .None) { s.read_detail(m, c, false) } else if c.db.len() > 0 { s.read_db(m, c, false) }
+}
+
+/// Opens or closes a database or a folder.
+fn State.fold(mut s: State, m: bmsql.worker.Desk, r: bmsql.explore.Row, open: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    match r {
+        .Db { host, db } => {
+            s.x.hosts[host].places[db].open = open
+            if open { let x = bmsql.explore.spot(s.x.hosts, r); s.read_db(m, x, !(s.x.hosts[host].places[db].error.len() == 0)) }
+        }
+        .Folder { host, db, folder, .. } => s.x.hosts[host].places[db].folders[folder] = open
+        _ => {}
+    }
+    s.arrange()
+}
+
+pub fn State.is_unfolded(s: State, r: bmsql.explore.Row) -> bool {
+    match r {
+        .Db { host, db } => s.x.hosts[host].places[db].open
+        .Folder { host, db, folder, .. } => s.x.hosts[host].places[db].folders[folder] || s.fields[C_EXPLORE].value.trim().len() > 0
+        _ => false
+    }
+}
+
+/// Moves the choice in the tree, and shows it.
+fn State.move_choice(mut s: State, m: bmsql.worker.Desk, down: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let n = s.x.rows.len()
+    if n == 0 { return }
+    let i = s.chosen_row()
+    i = if i == n { 0 } else if down { std.num.min(i + 1, n - 1) } else if i > 0 { i - 1 } else { 0 }
+    // Notices can't be chosen.
+    if s.x.rows[i] is .Note { .. } { if down && i + 1 < n { i += 1 } else if !down && i > 0 { i -= 1 } else { return } }
+    s.choose(m, s.x.rows[i])
+    s.scroll[R_EXPLORE] = into_view(s.scroll[R_EXPLORE], i.to_f32() * TREE_ROW, (i + 1).to_f32() * TREE_ROW, tree_height(s))
+}
+
+/// Opens the tab of a server, a database or an object, or goes to it if it was open.
+fn State.open_page(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let to = bmsql.explore.Spot { server: spot.server, db: spot.db.clone(), item: spot.item.clone() }
+    if s.host(to.server) is .None { return }
+    let k = s.x.pages.len()
+    for i in 0..s.x.pages.len() { if s.x.pages[i].kind != .Query && s.x.pages[i].spot == to { k = i } }
+    if k == s.x.pages.len() { s.x.pages.push(Page { kind: if !(to.item is .None) { .Object } else if to.db.len() > 0 { .Database } else { .Server }, spot: to }) }
+    s.view_page(m, k)
+}
+
+fn State.view_page(mut s: State, m: bmsql.worker.Desk, i: u64) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if i >= s.x.pages.len() { return }
+    s.leave_query()
+    s.x.page = i
+    s.back_to_page_top()
+    s.arrive_query()
+    let spot = s.x.pages[i].spot.clone()
+    if spot.db.len() > 0 { s.x.chosen = spot.clone() }
+    match s.x.pages[i].kind {
+        .Query => {}
+        .Server => {
+            if s.host(spot.server) is .Some(h) { s.read_server(m, h, false) }
+            if s.x.pages[i].sessions is .None && s.x.pages[i].error.len() == 0 { s.read_sessions(m, i) }
+        }
+        .Database => s.read_db(m, spot, false)
+        .Object => {
+            // The size and the rows are in the contents of the database.
+            s.read_db(m, spot, false)
+            s.read_detail(m, spot, false)
+            if s.x.pages[i].shows() == .Some(.Data) && s.x.pages[i].table is .None && s.x.pages[i].ticket == 0 && s.x.pages[i].error.len() == 0 { s.read_rows(m, i) }
+        }
+    }
+}
+
+fn State.back_to_page_top(mut s: State) { s.scroll[R_PAGE] = 0.0; s.side[R_PAGE] = 0.0; s.scroll[R_PAGE_SQL] = 0.0; s.side[R_PAGE_SQL] = 0.0 }
+
+fn State.close_page(mut s: State, m: bmsql.worker.Desk, i: u64) needs { bmsql.odbc.Api, std.sys.Clock } {
+    if i >= s.x.pages.len() { return }
+    m.reader.drop(s.x.pages[i].ticket)
+    s.leave_query()
+    let (kind, query) = (s.x.pages[i].kind, s.x.pages[i].query)
+    let _ = try s.x.pages.remove(i)
+    if kind == .Query { s.drop_query(m, query) }
+    if s.x.page > i || s.x.page >= s.x.pages.len() { s.x.page = std.num.max(s.x.page, 1) - 1 }
+    s.back_to_page_top()
+    s.arrive_query()
+}
+
+/// Reads again a server, or a database with its open tabs.
+fn State.refresh(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if spot.db.len() == 0 {
+        if s.host(spot.server) is .Some(h) { s.read_server(m, h, true) }
+        for i in 0..s.x.pages.len() { if s.x.pages[i].kind == .Server && s.x.pages[i].spot.server == spot.server { s.read_sessions(m, i) } }
+        s.arrange()
+        return
+    }
+    s.read_db(m, spot, true)
+    // Only if the editor is using them.
+    if s.cfg.server(spot.server) is .Some(srv) { let key = srv.db_key(spot.db); let there = false; for k in s.known { if k.key == key { there = true } }; if there { let _ = s.learn(m, spot, true) } }
+    let kept: Vec<Studied> = []
+    for d in s.x.details { if d.spot.server != spot.server || d.spot.db != spot.db { kept.push(d.clone()) } else { m.reader.drop(d.ticket) } }
+    s.x.details = move kept
+    for i in 0..s.x.pages.len() {
+        let x = s.x.pages[i].spot.clone()
+        if x.server != spot.server || x.db != spot.db || x.item is .None { continue }
+        s.read_detail(m, x, true)
+        if s.x.pages[i].shows() == .Some(.Data) || !(s.x.pages[i].table is .None) { s.read_rows(m, i) }
+    }
+    s.read_chosen(m)
+    s.arrange()
+}
+
+/// A server changed its address, its user or its password: what was read may be of another one.
+fn State.forget_server(mut s: State, m: bmsql.worker.Desk, id: u64) needs { bmsql.odbc.Api } {
+    if s.host(id) is .Some(h) {
+        m.reader.drop(s.x.hosts[h].ticket)
+        for p in s.x.hosts[h].places { m.reader.drop(p.ticket) }
+        s.x.hosts[h] = bmsql.explore.Host { id }
+    }
+    let kept: Vec<Studied> = []
+    for d in s.x.details { if d.spot.server != id { kept.push(d.clone()) } else { m.reader.drop(d.ticket) } }
+    s.x.details = move kept
+    for k in s.known { m.reader.drop(k.ticket) }
+    s.known = []
+    for i in 0..s.x.pages.len() { if s.x.pages[i].spot.server == id { m.reader.drop(s.x.pages[i].ticket); s.x.pages[i].ticket = 0; s.x.pages[i].table = .None; s.x.pages[i].sessions = .None; s.x.pages[i].error = "" } }
+}
+
+/// Goes to another space. The work of each one stays as it was.
+fn State.go_to(mut s: State, m: bmsql.worker.Desk, space: bmsql.config.Space) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.cfg.space != space { s.cfg.space = space; s.save() }
+    if space == .Explore { s.sync_hosts(); s.look(m, false); s.view_page(m, s.x.page) }
+}
+
+/// Leaves only that database selected to run on it. If no list has it, it is added to the current one.
+fn State.run_on(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.running || spot.db.len() == 0 { return }
+    let at: Option<(u64, u64)> = .None
+    // The current list goes first.
+    for k in 0..s.cfg.lists.len() {
+        let l = (s.cfg.list + k) % s.cfg.lists.len()
+        for i in 0..s.cfg.lists[l].dbs.len() { if at is .None && s.cfg.lists[l].dbs[i].server == spot.server && s.cfg.lists[l].dbs[i].name == spot.db { at = .Some((l, i)) } }
+    }
+    let full = "${s.server_name(spot.server)}.${spot.db}"
+    if at is .None {
+        s.cfg.lists[s.cfg.list].dbs.push(bmsql.config.Db { server: spot.server, name: spot.db.clone(), include: false })
+        at = .Some((s.cfg.list, s.cfg.lists[s.cfg.list].dbs.len() - 1))
+        s.notice = s.lang.tr("$full was added to the list ${s.cfg.lists[s.cfg.list].name}", "$full se agregó a la lista ${s.cfg.lists[s.cfg.list].name}")
+    } else { s.notice = s.lang.tr("Only $full is selected", "Solo está seleccionada $full") }
+    let (l, i) = at ?? (0, 0)
+    s.cfg.list = l
+    for k in 0..s.cfg.lists[l].dbs.len() { s.cfg.lists[l].dbs[k].include = k == i }
+    s.db = i
+    s.fields[C_SEARCH].set("")
+    s.scroll[R_DBS] = into_view(0.0, i.to_f32() * ROW, (i + 1).to_f32() * ROW, 200.0)
+    s.change()
+    s.locate()
+    s.touched()
+    s.go_to(m, .Run)
+}
+
+/// Messages of the explorer.
+fn State.explore(mut s: State, m: bmsql.worker.Desk, move msg: Explore) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    match move msg {
+        .Server(id) => {
+            s.x.server = id
+            s.x.list = .None
+            s.x.chosen = bmsql.explore.Spot { server: id }
+            s.fields[C_EXPLORE].set("")
+            s.scroll[R_EXPLORE] = 0.0
+            s.sync_hosts()
+            s.look(m, false)
+        }
+        .Scope(list) => { s.x.list = list; s.scroll[R_EXPLORE] = 0.0; s.sync_hosts(); s.look(m, false) }
+        .Order(by_size) => { s.x.by_size = by_size; s.scroll[R_EXPLORE] = 0.0; s.arrange() }
+        .Retry => s.look(m, true)
+        .Row(i) => {
+            if i >= s.x.rows.len() { return }
+            // The arrows go back to the tree.
+            let seen = s.query()
+            if seen is .Some(q) { s.x.queries[q].cell = .None }
+            let r = s.x.rows[i]
+            s.choose(m, r)
+            if r is .Db { .. } || r is .Folder { .. } { s.fold(m, r, !s.is_unfolded(r)) }
+        }
+        .Move(down) => s.move_choice(m, down)
+        .Fold(open) => { let i = s.chosen_row(); if i < s.x.rows.len() { s.fold(m, s.x.rows[i], open) } }
+        .Menu { row, x, y } => {
+            if row >= s.x.rows.len() { return }
+            s.choose(m, s.x.rows[row])
+            s.x.x = x
+            s.x.y = y
+            s.menu = .Tree
+        }
+        .MenuKey => {
+            let i = s.chosen_row()
+            if i >= s.x.rows.len() { return }
+            let y = tree_scroll(s)
+            s.x.x = MARGIN + 40.0
+            s.x.y = clamp(tree_top(s) + (i + 1).to_f32() * TREE_ROW - y, tree_top(s), tree_top(s) + tree_height(s))
+            s.menu = .Tree
+        }
+        .Open(spot) => s.open_page(m, spot)
+        .Refresh(spot) => s.refresh(m, spot)
+        .Properties(yes) => { s.x.properties = .Some(yes); s.read_chosen(m) }
+        .Page(i) => s.view_page(m, i)
+        .PageClose(i) => {
+            if i >= s.x.pages.len() { return }
+            let at = s.query_of(s.x.pages[i])
+            if at is .Some(q) { if s.hold(m, q, .ClosePage) { return } }
+            let changes = if s.query_of(s.x.pages[i]) is .Some(q) { s.x.queries[q].unsaved() } else { false }
+            if changes { s.x.closing = i; s.dialog = .SaveQuery } else { s.close_page(m, i); s.save() }
+        }
+        .Section(k) => { if s.x.page < s.x.pages.len() { s.x.pages[s.x.page].section = k; s.view_page(m, s.x.page) } }
+        .AllRows(yes) => { if s.x.page < s.x.pages.len() { s.x.pages[s.x.page].all = yes; s.back_to_page_top(); s.read_rows(m, s.x.page) } }
+        .RunOn(spot) => s.run_on(m, spot)
+    }
+}

@@ -4,6 +4,30 @@ namespace bmsql.window
 /// Measures of the text area, to keep the cursor in view.
 @derive(Copy) pub struct Frame { pub height: f32, pub width: f32, pub cw: f32 }
 
+/// What can be done in the explorer.
+pub enum Explore {
+    Server(u64)
+    /// All the databases of the server, or those of a list.
+    Scope(Option<u64>)
+    Order(bool)
+    /// Reads again the servers that didn't answer.
+    Retry
+    Row(u64)
+    /// In the tree with the keyboard: with `true`, down and open.
+    Move(bool)
+    Fold(bool)
+    Menu { pub row: u64, pub x: f32, pub y: f32 }
+    MenuKey
+    Open(bmsql.explore.Spot)
+    Refresh(bmsql.explore.Spot)
+    Properties(bool)
+    Page(u64)
+    PageClose(u64)
+    Section(u64)
+    AllRows(bool)
+    RunOn(bmsql.explore.Spot)
+}
+
 pub enum Msg {
     Tick
     Window { pub focused_now: bool, pub width: f32, pub height: f32 }
@@ -20,6 +44,8 @@ pub enum Msg {
     SideTo { pub what: u64, pub x: f32 }
     /// Separators: 0 Scripts, 1 database list, 2 results.
     Measure { pub what: u64, pub d: f32 }
+
+    Files(Files)
 
     ProjectNew
     ProjectOpen
@@ -83,7 +109,15 @@ pub enum Msg {
     Retry
     /// Compares the structure of the selected databases.
     Compare
-    CompareWith(u64)
+    CompareClear
+    ObjectKind(Option<bmsql.schema.Kind>)
+    Ignoring(bmsql.sql.Ignore)
+    ObjectSelect(u64)
+    /// With `true`, the one below.
+    ObjectMove(bool)
+    NextDifference(bool)
+    CompareCopy
+    CompareExport
 
     RunView(u64)
     RunFilter(u64)
@@ -103,16 +137,24 @@ pub enum Msg {
     ListView(u64)
     ListNew
     ListDelete
-    ListEnvironment(u64)
     ListUse
     TreeServer(u64)
     TreeDb { pub server: u64, pub db: str }
+    Space(bmsql.config.Space)
+    Explore(Explore)
+    Query(Ask)
+    Reuse(Reuse)
+    /// Compares that database with the others, or chooses the two databases of the comparison.
+    CompareSpot(bmsql.explore.Spot)
+    CompareReference(bmsql.explore.Spot)
+    CompareOther(bmsql.explore.Spot)
     ServerNew
     ServerEdit(u64)
     ServerDelete(u64)
     ServerPassword(u64)
     ServerEngine(u64)
     ServerAccess(bool)
+    ServerEnvironment(u64)
     ServerTrust
     ServerTest
     ServerSave

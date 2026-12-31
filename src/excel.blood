@@ -151,7 +151,7 @@ priv fn xml(s: Sheet) -> str {
         for k in 0..r.cells.len() {
             let place = "r=\"${column_name(k)}${f + 1}\"${if r.header { " s=\"1\"" } else { "" }}"
             let n = if k < r.numeric.len() && r.numeric[k] { number(r.cells[k]) } else { "" }
-            if n.len() > 0 { o.push_str("<c $place><v>$n</v></c>") } else { o.push_str("<c $place t=\"inlineStr\"><is><t xml:space=\"preserve\">${escape(r.cells[k])}</t></is></c>") }
+            if n.len() > 0 { o.push_str("<c $place><v>$n</v></c>") } else { o.push_str("<c $place t=\"inlineStr\"><is><t xml:space=\"preserve\">${escape(if r.cells[k].len() > MAX_CELL { "${r.cells[k][0..r.cells[k].floor_char_boundary(MAX_CELL)]}…" } else { r.cells[k].clone() })}</t></is></c>") }
         }
         o.push_str("</row>")
     }
@@ -165,8 +165,26 @@ const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
 const STYLES: str = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
 
 /// The workbook with what Results shows. `per_db`: one sheet per database instead of one per script.
-pub fn workbook(c: bmsql.run.Run, filter: Option<u64>, with_db: bool, per_db: bool) -> Vec<u8> {
-    let all = sheets(c, filter, with_db, per_db)
+pub fn workbook(c: bmsql.run.Run, filter: Option<u64>, with_db: bool, per_db: bool) -> Vec<u8> { book(sheets(c, filter, with_db, per_db)) }
+
+/// The workbook with the results of a query: a sheet for each one, with its name.
+pub fn results(tables: Vec<(str, bmsql.odbc.Table)>) -> Vec<u8> {
+    let out: Vec<Sheet> = []
+    let used: Vec<str> = []
+    for x in tables {
+        let s = Sheet { name: sheet_name(x.0, used), rows: [], columns: [], table: true }
+        used.push(s.name.clone())
+        s.add(Row { cells: x.1.columns.clone(), numeric: [], header: true })
+        for f in x.1.rows { s.add(Row { cells: f.clone(), numeric: x.1.numeric.clone() }) }
+        out.push(move s)
+    }
+    book(out)
+}
+
+/// Excel doesn't open a file with a longer cell.
+const MAX_CELL: u64 = 32000
+
+priv fn book(all: Vec<Sheet>) -> Vec<u8> {
     let types = std.text.Builder.new()
     let list = std.text.Builder.new()
     let links = std.text.Builder.new()

@@ -1,0 +1,75 @@
+/// The last .sql files that were opened or saved, the newest first. Only where they are: never what they say.
+namespace bmsql.recent
+
+/// `server` and `db` are the last database it was used on; 0 if it was never in a query tab. `date` is when it was opened or saved.
+@derive(std.Eq, std.Json) pub struct File { pub path: str = "", pub server: u64 = 0, pub db: str = "", pub date: str = "" }
+
+pub const MOST: u64 = 20
+
+/// How a file is, as far as it is known. `Away`: its drive or its network folder doesn't answer.
+@derive(Copy, Eq) pub enum Look { Asking, There, Gone, Away }
+
+pub fn same(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// Puts a file first. Without a server, it keeps the database that it had.
+pub fn note(list: Vec<File>, path: str, date: str, server: u64, db: str) -> Vec<File> {
+    let x = File { path: path.clone(), server, db: db.clone(), date: date.clone() }
+    let out: Vec<File> = []
+    for f in list { if same(f.path, path) { if server == 0 { x.server = f.server; x.db = f.db.clone() } } else if out.len() + 1 < MOST { out.push(f.clone()) } }
+    let all: Vec<File> = [move x]
+    for f in move out { all.push(move f) }
+    all
+}
+
+/// The file is now used on another database. It keeps its place in the list.
+pub fn move_to(mut list: Vec<File>, path: str, server: u64, db: str) { for i in 0..list.len() { if same(list[i].path, path) { list[i].server = server; list[i].db = db.clone() } } }
+
+pub fn without(list: Vec<File>, path: str) -> Vec<File> { let out: Vec<File> = []; for f in list { if !same(f.path, path) { out.push(f.clone()) } }; out }
+
+pub fn find(list: Vec<File>, path: str) -> Option<File> { for f in list { if same(f.path, path) { return .Some(f.clone()) } }; .None }
+
+/// Positions of the ones that have a text in their name or in their folder.
+pub fn search(list: Vec<File>, text: str) -> Vec<u64> {
+    let t = std.text.lower(text.trim())
+    let out: Vec<u64> = []
+    for i in 0..list.len() { if std.text.lower(list[i].path).contains(t) { out.push(i) } }
+    out
+}
+
+pub fn folder(path: str) -> str {
+    let n = path.len() - bmsql.file.name(path).len()
+    let t = path[0..n]
+    // The one of a drive is only understood with its bar.
+    if t.len() > 1 && !t.ends_with(":\\") { t[0..t.len() - 1].clone() } else { t.clone() }
+}
+
+/// Where a path starts: the drive, or the folder that a computer shares. If that doesn't answer, nothing in it will.
+pub fn root(path: str) -> str {
+    let p = path.replace("/", "\\")
+    if !p.starts_with("\\\\") { return p[0..std.num.min(p.len(), p.find("\\") ?? 0)].clone() }
+    let bars: u64 = 0
+    for i in 2..p.len() { if p.byte(i) == '\\' { bars += 1; if bars == 2 { return p[0..i].clone() } } }
+    p
+}
+
+/// Looks at the files of one root. It can take many seconds: a computer that doesn't answer is only waited for once.
+pub fn look(paths: Vec<str>, tell: (str, Look) -> ()) needs { std.sys.Fs } {
+    let away = false
+    for p in paths {
+        let there = !away && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false })
+        if !there && !away { away = !(std.sys.Fs.exists("${root(p)}\\") catch { std.sys.IoError { .. } => false }) }
+        tell(p, if there { .There } else if away { .Away } else { .Gone })
+    }
+}
+
+/// The paths, together with the others of their root.
+pub fn by_root(paths: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for p in paths {
+        let k = out.len()
+        for i in 0..out.len() { if same(root(out[i][0]), root(p)) { k = i } }
+        if k == out.len() { out.push([]) }
+        out[k].push(p.clone())
+    }
+    out
+}

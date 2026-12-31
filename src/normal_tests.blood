@@ -1,0 +1,54 @@
+namespace bmsql.sql
+
+priv fn equal(a: str, b: str, engine: Engine, ignore: Ignore) -> bool { std.text.join(normal(a, engine, ignore, "", false), "") == std.text.join(normal(b, engine, ignore, "", false), "") }
+
+const SPACES: Ignore = Ignore { spaces: true, names: false, comments: false }
+const COMMENTS: Ignore = Ignore { spaces: false, names: false, comments: true }
+const BOTH: Ignore = Ignore { spaces: true, names: false, comments: true }
+const NOTHING: Ignore = Ignore { spaces: false, names: false, comments: false }
+
+test "white space doesn't count outside texts and names" {
+    let a = "CREATE PROC p AS\n  SELECT a, b FROM t WHERE x = 1"
+    let b = "CREATE   PROC p\r\nAS SELECT a,b\n\tFROM t\nWHERE x=1\n"
+    assert equal(a, b, .SqlServer, SPACES) && !equal(a, b, .SqlServer, NOTHING)
+    assert equal("a\r\nb", "a\nb", .SqlServer, NOTHING)
+    for x in [("SELECT 'a  b'", "SELECT 'a b'"), ("SELECT [a  b]", "SELECT [a b]"), ("SELECT \"a  b\"", "SELECT \"a b\""), ("SELECT 'a\n'", "SELECT 'a\n\n'"), ("SELECT N'x'", "SELECT N 'x'"), ("a b", "ab"), ("a > = b", "a >= b"), ("1 .5", "1.5"), ("a - -1", "a --1")] { assert !equal(x.0, x.1, .SqlServer, SPACES) }
+    assert !equal("SELECT $$$$a  b$$$$", "SELECT $$$$a b$$$$", .Postgres, SPACES)
+    assert !equal("SELECT E'\\'  a'", "SELECT E'\\' a'", .Postgres, SPACES)
+}
+
+test "comments don't count, except inside texts" {
+    let a = "SELECT 1 -- one\nFROM t"
+    assert equal(a, "SELECT 1\nFROM t", .SqlServer, COMMENTS) && !equal(a, "SELECT 1\nFROM t", .SqlServer, SPACES)
+    assert equal("SELECT /* a /* b */ c */ 1", "SELECT 1", .Postgres, BOTH)
+    assert equal("a\n  -- alone\nb", "a\nb", .SqlServer, BOTH) && equal("a\n  -- alone\nb", "a\nb", .SqlServer, COMMENTS)
+    assert equal("SELECT a/**/b", "SELECT a b", .SqlServer, BOTH) && equal("SELECT a/**/b", "SELECT a b", .SqlServer, COMMENTS)
+    for x in [("SELECT '--a'", "SELECT '--b'"), ("SELECT '/*a*/'", "SELECT ''"), ("SELECT [--a]", "SELECT [--b]"), ("SELECT a/**/b", "SELECT ab"), ("-- a\nSELECT 1", "-- a SELECT 1")] { assert !equal(x.0, x.1, .SqlServer, BOTH) && !equal(x.0, x.1, .SqlServer, COMMENTS) }
+    assert !equal("-- a\nSELECT 1", "-- a SELECT 1", .SqlServer, SPACES)
+    assert equal("--  a   b\nSELECT 1", "-- a b\n\nSELECT 1", .SqlServer, SPACES)
+}
+
+test "in MySQL, comments don't nest and some of them run" {
+    assert !equal("/* a /* b */ SELECT 1 /* */", "/* a /* b */ SELECT 2 /* */", .MySql, BOTH)
+    assert !equal("SELECT 5--1", "SELECT 5--2", .MySql, BOTH)
+    assert !equal("SELECT 1 /*!50000 + 1 */", "SELECT 1 /*!50000 + 2 */", .MySql, BOTH)
+    assert equal("SELECT 1 # a", "SELECT 1", .MySql, BOTH)
+}
+
+priv fn f(body: str) -> str { "CREATE FUNCTION f() AS $$function$$$body$$function$$" }
+
+priv fn same(a: str, b: str) -> bool { std.text.join(normal(a, .Postgres, BOTH, "$$function$$", false), "") == std.text.join(normal(b, .Postgres, BOTH, "$$function$$", false), "") }
+
+test "the body of a PostgreSQL function is code, and the texts inside it aren't" {
+    assert same(f("\nBEGIN\n  RETURN 1; -- one\nEND"), f(" BEGIN RETURN 1; END "))
+    assert !same(f("BEGIN x := $$a$$b  c$$a$$; END"), f("BEGIN x := $$a$$b c$$a$$; END"))
+    assert !same(f("BEGIN x := 'b  c'; END"), f("BEGIN x := 'b c'; END"))
+    // Without knowing that it is code, any change counts.
+    assert !equal(f("a  b"), f("a b"), .Postgres, BOTH)
+}
+
+test "each line keeps its place" {
+    let t = "a /* x\ny */ b\n'c\nd'\n\n-- e\nf"
+    for x in [SPACES, COMMENTS, BOTH, NOTHING] { assert normal(t, .SqlServer, x, "", false).len() == 7 && colorize(t, .SqlServer).len() == 7 }
+    assert normal("[ID] int DEFAULT ('A')", .SqlServer, SPACES, "", true) == ["[id] int default('A')"]
+}

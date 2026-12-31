@@ -1,0 +1,310 @@
+/// Threads of the explorer: some read what the tree and the tabs show, and others run the queries of the user.
+/// They are apart, and apart from those of a run: a slow server or a long query delays nothing else.
+namespace bmsql.reader
+
+pub enum What {
+    Server
+    Contents
+    Detail { pub kind: bmsql.schema.Kind, pub schema: str, pub parent: str, pub name: str }
+    Rows { pub schema: str, pub name: str, pub limit: u64 }
+    /// What is suggested while typing.
+    Names
+    Sessions
+    /// Queries of a tab, which keeps its connection. `limit` is the rows of each result, and `real` whether their plans are wanted.
+    Queries { pub tab: u64, pub pieces: Vec<bmsql.sql.Piece>, pub limit: u64, pub real: bool = false }
+    /// The same in a tab that can change data. `joins`: it goes in the transaction that is waiting. `wait_s` is how long one waits.
+    Change { pub tab: u64, pub pieces: Vec<bmsql.sql.Piece>, pub limit: u64, pub manual: bool, pub joins: bool, pub wait_s: u64, pub real: bool = false }
+    /// Plans of queries that aren't run. It has nothing to do with the connection of the tab.
+    Estimate { pub pieces: Vec<bmsql.sql.Piece> }
+    /// Commits what a tab has pending, or rolls it back.
+    Settle { pub tab: u64, pub commits: bool }
+}
+
+/// `limit_s` is the time limit for the whole job; 0 is no limit.
+pub struct Job { pub id: u64, pub server: u64, pub engine: bmsql.sql.Engine, pub conn_str: str, pub what: What, pub limit_s: u64 = 30 }
+
+pub enum Found {
+    Server(bmsql.catalog.Server)
+    Contents(bmsql.catalog.Contents)
+    Detail(bmsql.catalog.Detail)
+    Rows(bmsql.odbc.Table)
+    Names(bmsql.names.Names)
+    Sessions(bmsql.sessions.Reading)
+    /// Something that the queries returned: there will be more until `Ended`.
+    Part(bmsql.querier.Part)
+    Ended(bmsql.querier.Ending)
+    /// What became of what was pending: because the user decided, because the time ran out or because the connection fell. `error` is what the server said.
+    Settled { pub tab: u64, pub change: bmsql.querier.Change, pub error: str }
+    Failed(str)
+}
+
+pub struct Answer { pub id: u64, pub found: Found }
+
+/// How many things are read at once: a third of the threads that BLOOD shares out, which is one per processor and `EXTRA` more.
+pub fn lanes_for(threads: u64) -> u64 { std.num.min(std.num.max(threads / 3, 2), 8) }
+
+/// How many queries can run at once. A call to ODBC holds its thread until it ends, so `native/start.c` asks for these ones besides those of the processors.
+pub const QUERY_LANES: u64 = 8
+
+/// Job in progress. `dropped`: nobody waits for it any more. `leaves`: its tab was closed, and its connection isn't kept.
+pub struct Busy { id: u64, server: u64, dropped: bool = false, leaves: bool = false }
+
+/// Connection that a tab keeps between one query and the next. `writes`: it can change data, and `open` is the transaction that waits in it.
+/// `seen` is when it was last checked that it is still there.
+pub struct Held { tab: u64, conn_str: str, conn: bmsql.odbc.Conn, engine: bmsql.sql.Engine = .SqlServer, writes: bool = false, open: Option<bmsql.changer.Open> = .None, seen: u64 = 0 }
+
+/// How often it is checked that a pending transaction is still there.
+const LOOK_S: u64 = 10
+
+/// A job is always in `jobs` or in `running`. `leaving` are the connections to close, and `tending` the tabs whose pending transaction is being looked at.
+pub struct Queue { jobs: Vec<Job>, running: Vec<Busy> = [], held: Vec<Held> = [], tending: Vec<Busy> = [], leaving: Vec<bmsql.odbc.Conn> = [] }
+
+pub enum Turn { Close(bmsql.odbc.Conn), Work(Job), Nothing }
+
+/// `ready` has at least one permit for each job that could start. `lanes` is what each thread has in progress, with that of `mind` at the end, and `most` how many of them one server can take.
+pub struct Reader {
+    priv queue: std.sync.Mutex<Queue>
+    priv ready: std.sync.Semaphore
+    priv lanes: Vec<std.sync.Mutex<Vec<bmsql.odbc.Active>>>
+    priv most: u64
+    priv answers: std.sync.Mutex<Vec<Answer>>
+    priv quit_flag: std.sync.Atomic<bool>
+    priv lang: bmsql.lang.Lang
+}
+
+pub fn Reader.new(lang: bmsql.lang.Lang, threads: u64, most: u64) -> Reader {
+    let lanes: Vec<std.sync.Mutex<Vec<bmsql.odbc.Active>>> = []
+    for _ in 0..threads + 1 { lanes.push(std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])) }
+    Reader { queue: std.sync.Mutex.new(Queue { jobs: [] }), ready: std.sync.Semaphore.new(0), lanes: move lanes, most, answers: std.sync.Mutex.new<Vec<Answer>>([]), quit_flag: std.sync.Atomic.new(false), lang }
+}
+
+pub fn Reader.ask(r: Reader, move j: Job) {
+    r.queue.with { mut q => q.jobs.push(move j) }
+    r.ready.release(1)
+}
+
+/// What was read since the last time.
+pub fn Reader.take(r: Reader) -> Vec<Answer> { r.answers.with { mut v => std.mem.take(mut v) } }
+
+priv fn Reader.tell(r: Reader, id: u64, move found: Found) { r.answers.with { mut v => v.push(Answer { id, found: move found }) } }
+
+/// Takes a job out of the queue, and says whether it was there. If it is in progress, it is marked.
+pub fn Queue.drop(mut q: Queue, id: u64) -> bool {
+    let n = q.jobs.len()
+    q.jobs.retain { j => j.id != id }
+    for i in 0..q.running.len() { if q.running[i].id == id { q.running[i].dropped = true } }
+    q.jobs.len() < n
+}
+
+/// Nobody waits for it any more: it leaves the queue, or is canceled on the server. Returns whether it hadn't started.
+/// Each statement carries the number of its job, so what a thread does next is never canceled in its place.
+pub fn Reader.drop(r: Reader, id: u64) -> bool needs { bmsql.odbc.Api } {
+    if id == 0 { return false }
+    let waiting = r.queue.with { mut q => q.drop(id) }
+    for i in 0..r.lanes.len() { bmsql.odbc.cancel_job(r.lanes[i], id) }
+    waiting
+}
+
+/// The tab was closed: its job is dropped, and its connection is closed on another thread.
+pub fn Reader.leave(r: Reader, tab: u64, id: u64) needs { bmsql.odbc.Api } {
+    let _ = r.drop(id)
+    r.queue.with { mut q => {
+        for i in 0..q.running.len() { if id != 0 && q.running[i].id == id { q.running[i].leaves = true } }
+        for i in 0..q.tending.len() { if q.tending[i].id == tab { q.tending[i].leaves = true } }
+        if q.take_held(tab) is .Some(h) { q.leaving.push(h.conn) }
+    } }
+    r.ready.release(1)
+}
+
+pub fn Queue.take_held(mut q: Queue, tab: u64) -> Option<Held> {
+    for i in 0..q.held.len() { if q.held[i].tab == tab { let h = q.held[i].clone(); let _ = try q.held.remove(i); return .Some(move h) } }
+    .None
+}
+
+/// Nobody waits for that job any more.
+pub fn Reader.is_dropped(r: Reader, id: u64) -> bool { r.quit_flag.load(.SeqCst) || r.queue.with { mut q => { let yes = false; for b in q.running { if b.id == id && b.dropped { yes = true } }; yes } } }
+
+pub fn Reader.quit(r: Reader) needs { bmsql.odbc.Api } {
+    r.quit_flag.store(true, .SeqCst)
+    r.ready.release(r.lanes.len())
+    for i in 0..r.lanes.len() { bmsql.odbc.cancel_all(r.lanes[i]) }
+}
+
+priv fn is_free(j: Job, tending: Vec<Busy>) -> bool { for t in tending { if t.id == j.what.tab() { return false } }; true }
+
+priv fn What.tab(w: What) -> u64 { match w { .Queries { tab, .. } | .Change { tab, .. } | .Settle { tab, .. } => tab, _ => 0 } }
+
+/// The oldest job whose server has fewer than `most` in progress. `jobs.len()` if there is none.
+/// The user's decisions go first, and what is for a tab in `tending` waits: its connection is in use.
+priv fn next(jobs: Vec<Job>, running: Vec<Busy>, most: u64, tending: Vec<Busy> = []) -> u64 {
+    for i in 0..jobs.len() { if jobs[i].what is .Settle { .. } && is_free(jobs[i], tending) { return i } }
+    for i in 0..jobs.len() {
+        if !is_free(jobs[i], tending) { continue }
+        let n: u64 = 0
+        for x in running { if x.server == jobs[i].server { n += 1 } }
+        if n < most { return i }
+    }
+    jobs.len()
+}
+
+/// What a free thread does. A job goes from waiting to being in progress in one step: whoever drops it finds it in one place or the other.
+pub fn Queue.turn(mut q: Queue, most: u64) -> Turn {
+    if q.leaving.len() > 0 { let c = q.leaving[0]; let _ = try q.leaving.remove(0); return .Close(c) }
+    let i = next(q.jobs, q.running, most, q.tending)
+    if i == q.jobs.len() { return .Nothing }
+    let j = q.jobs[i].clone()
+    let _ = try q.jobs.remove(i)
+    q.running.push(Busy { id: j.id, server: j.server })
+    .Work(move j)
+}
+
+/// Takes a job out of those in progress. If its tab is still open, it keeps the connection; if not, it returns it to be closed.
+pub fn Queue.finish(mut q: Queue, id: u64, move held: Option<Held>) -> Option<bmsql.odbc.Conn> {
+    let leaves = false
+    for i in 0..q.running.len() { if q.running[i].id == id { leaves = q.running[i].leaves; let _ = try q.running.swap_remove(i); break } }
+    if move held is .Some(h) { if leaves { return .Some(h.conn) }; q.held.push(move h) }
+    .None
+}
+
+/// A pending transaction whose time ran out, or that has to be looked at. It is taken out while that is done.
+/// If the user has already asked for something with it, that goes first: a commit isn't lost for having arrived at the last second.
+pub fn Queue.due(mut q: Queue, now: u64) -> Option<Held> {
+    for i in 0..q.held.len() {
+        let .Some(o) = q.held[i].open else { continue }
+        if now < o.until && now < q.held[i].seen + LOOK_S * 1_000_000_000 { continue }
+        let asked = false
+        for j in q.jobs { if j.what.tab() == q.held[i].tab { asked = true } }
+        if asked { continue }
+        let h = q.held[i].clone()
+        let _ = try q.held.remove(i)
+        q.tending.push(Busy { id: h.tab, server: 0 })
+        return .Some(move h)
+    }
+    .None
+}
+
+/// It was looked at. If it is still there it goes back to its place, or is returned to be closed if the tab was closed meanwhile.
+pub fn Queue.tended(mut q: Queue, tab: u64, move held: Option<Held>) -> Option<bmsql.odbc.Conn> {
+    let leaves = false
+    for i in 0..q.tending.len() { if q.tending[i].id == tab { leaves = q.tending[i].leaves; let _ = try q.tending.swap_remove(i); break } }
+    if move held is .Some(h) { if leaves { return .Some(h.conn) }; q.held.push(move h) }
+    .None
+}
+
+pub fn Reader.close(move r: Reader) {
+    let Reader { queue, lanes, answers, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move queue)
+    let _ = std.sync.Mutex.into_inner(move answers)
+    for l in move lanes { let _ = std.sync.Mutex.into_inner(move l) }
+}
+
+/// Reads until the program closes.
+pub fn serve(r: Reader) needs { bmsql.odbc.Api, std.tasks.Tasks } {
+    let n = r.lanes.len() - 1
+    let _ = std.tasks.for_n_bounded(n + 2, n + 2) { i => { if i == n { mind(r, n) } else if i > n { watch(r) } else { work(r, i) }; true } }
+    let left = r.queue.with { mut q => std.mem.take(mut q.held) }
+    for h in left { h.conn.close() }
+}
+
+/// Cancels what takes too long, and insists with what was dropped: a cancellation that arrives between two statements is lost.
+priv fn watch(r: Reader) needs { bmsql.odbc.Api } {
+    let f = std.sync.WaitFlag.new()
+    while !r.quit_flag.load(.SeqCst) {
+        let dropped: Vec<u64> = r.queue.with { mut q => { let out: Vec<u64> = []; for b in q.running { if b.dropped { out.push(b.id) } }; out } }
+        for i in 0..r.lanes.len() {
+            bmsql.odbc.cancel_late(r.lanes[i], std.perf.now_ns())
+            for id in dropped { bmsql.odbc.cancel_job(r.lanes[i], id) }
+        }
+        let _ = f.wait_timeout(100_000_000)
+    }
+    std.sync.WaitFlag.close(move f)
+}
+
+/// Looks after the pending transactions, whatever the window and the queries are doing: it rolls them back when their time runs out and says if one was lost.
+priv fn mind(r: Reader, lane: u64) needs { bmsql.odbc.Api } {
+    let f = std.sync.WaitFlag.new()
+    while !r.quit_flag.load(.SeqCst) {
+        let due = r.queue.with { mut q => q.due(std.perf.now_ns()) }
+        let .Some(h) = due else { let _ = f.wait_timeout(100_000_000); continue }
+        let tab = h.tab
+        let held = bmsql.changer.Held { conn: h.conn, open: h.open.clone() }
+        let over = if h.open is .Some(o) { std.perf.now_ns() >= o.until } else { false }
+        let end: Option<bmsql.querier.Change> = if over { .Some(bmsql.changer.expire(held, h.engine, h.conn_str, r.lanes[lane])) } else { bmsql.changer.check(held, h.engine, h.conn_str, r.lanes[lane]) }
+        let back: Option<Held> = .None
+        if end is .Some(x) { r.tell(0, .Settled { tab, change: x.clone(), error: "" }) } else { let k = h.clone(); k.seen = std.perf.now_ns(); back = .Some(k) }
+        let last = r.queue.with { mut q => q.tended(tab, move back) }
+        if last is .Some(c) { c.close() }
+        r.ready.release(1)
+    }
+    std.sync.WaitFlag.close(move f)
+}
+
+priv fn work(r: Reader, lane: u64) needs { bmsql.odbc.Api } {
+    while true {
+        r.ready.acquire(1)
+        if r.quit_flag.load(.SeqCst) { return }
+        let turn = r.queue.with { mut q => q.turn(r.most) }
+        match move turn {
+            .Nothing => {}
+            .Close(c) => c.close()
+            .Work(j) => {
+                let kept: Option<Held> = .None
+                // It is told when the connection is back in its place: the answer of the user may come at once.
+                let said: Option<Found> = .None
+                if j.what is .Queries { tab, pieces, limit, real } {
+                    let old = r.queue.with { mut q => q.take_held(tab) }
+                    let before: Option<bmsql.odbc.Conn> = .None
+                    // The tab changed its database, or the server its address.
+                    if old is .Some(h) { if h.conn_str == j.conn_str && !h.writes { before = .Some(h.conn) } else { h.conn.close() } }
+                    let q = bmsql.querier.Asked { job: j.id, engine: j.engine, conn_str: j.conn_str.clone(), pieces: pieces.clone(), limit, real }
+                    let (end, conn) = bmsql.querier.run(q, r.lanes[lane], before, r.lang, { move p => r.tell(j.id, .Part(move p)) }) { => r.is_dropped(j.id) }
+                    if conn is .Some(c) { kept = .Some(Held { tab, conn_str: j.conn_str.clone(), conn: c }) }
+                    said = .Some(.Ended(end.clone()))
+                } else if j.what is .Change { tab, pieces, limit, manual, joins, wait_s, real } {
+                    let old = r.queue.with { mut q => q.take_held(tab) }
+                    let before: Option<bmsql.changer.Held> = .None
+                    if old is .Some(h) { if h.conn_str == j.conn_str && h.writes { before = .Some(bmsql.changer.Held { conn: h.conn, open: h.open.clone() }) } else { h.conn.close() } }
+                    let q = bmsql.changer.Asked { job: j.id, engine: j.engine, conn_str: j.conn_str.clone(), pieces: pieces.clone(), limit, manual, joins, wait_s, real }
+                    let (end, conn) = bmsql.changer.run(q, r.lanes[lane], before, r.lang, { move p => r.tell(j.id, .Part(move p)) }) { => r.is_dropped(j.id) }
+                    if conn is .Some(c) { kept = .Some(Held { tab, conn_str: j.conn_str.clone(), conn: c.conn, engine: j.engine, writes: true, open: c.open.clone(), seen: std.perf.now_ns() }) }
+                    said = .Some(.Ended(end.clone()))
+                } else if j.what is .Estimate { pieces } {
+                    let q = bmsql.planner.Asked { job: j.id, engine: j.engine, conn_str: j.conn_str.clone(), pieces: pieces.clone(), limit_s: j.limit_s }
+                    said = .Some(.Ended(bmsql.planner.estimate(q, r.lanes[lane], r.lang, { move l => r.tell(j.id, .Part(bmsql.querier.Part { piece: 0, ms: 0, plans: move l })) }) { => r.is_dropped(j.id) }))
+                } else if j.what is .Settle { tab, commits } {
+                    // If it isn't there, its time had run out, and `mind` says so.
+                    let old = r.queue.with { mut q => q.take_held(tab) }
+                    if old is .Some(h) {
+                        let (change, error, conn) = bmsql.changer.settle(bmsql.changer.Held { conn: h.conn, open: h.open.clone() }, h.engine, h.conn_str, commits, r.lanes[lane])
+                        if conn is .Some(c) { kept = .Some(Held { tab, conn_str: h.conn_str.clone(), conn: c.conn, engine: h.engine, writes: true }) }
+                        said = .Some(.Settled { tab, change, error: r.lang.odbc(error) })
+                    }
+                } else { said = .Some(read(r, r.lanes[lane], j)) }
+                let last = r.queue.with { mut q => q.finish(j.id, move kept) }
+                if move said is .Some(x) { r.tell(j.id, move x) }
+                if last is .Some(c) { c.close() }
+                // Another job of this server may have been waiting for its turn.
+                r.ready.release(1)
+            }
+        }
+    }
+}
+
+priv fn read(r: Reader, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, j: Job) -> Found needs { bmsql.odbc.Api } {
+    let until = std.perf.now_ns() + j.limit_s * 1_000_000_000
+    try {
+        let c = bmsql.catalog.open(j.conn_str, j.engine, active, until, j.id)?
+        defer c.close()
+        match j.what {
+            .Server => .Server(bmsql.catalog.server(c, j.engine, active)?)
+            .Contents => .Contents(bmsql.catalog.contents(c, j.engine, active)?)
+            .Detail { kind, schema, parent, name } => .Detail(bmsql.catalog.detail(c, j.engine, active, kind, schema, parent, name)?)
+            .Rows { schema, name, limit } => .Rows(bmsql.catalog.first_rows(c, j.engine, active, schema, name, limit)?)
+            .Names => .Names(bmsql.catalog.structure(c, j.engine, active)?)
+            .Sessions => .Sessions(bmsql.sessions.read(c, j.engine, active)?)
+            .Queries { .. } | .Change { .. } | .Estimate { .. } | .Settle { .. } => .Failed("")
+        }
+    } catch { bmsql.odbc.Error.Sql { msg, state, code, .. } => .Failed(if bmsql.odbc.is_lock(state, code) {
+        r.lang.tr("Another transaction has this locked. When it is committed or rolled back, refresh to read it.", "Otra transacción tiene esto bloqueado. Cuando se confirme o vuelva atrás, actualizá para leerlo.")
+    } else if std.perf.now_ns() >= until { let t = bmsql.runner.limit_text(j.limit_s, r.lang); r.lang.tr("It took more than $t and was canceled.", "Tardó más de $t y se canceló.") } else { bmsql.config.with_hint(r.lang.odbc(msg), j.conn_str, r.lang) }) }
+}

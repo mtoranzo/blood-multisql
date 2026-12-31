@@ -182,14 +182,14 @@ priv fn sql(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
             }
             remaining -= 30.0
         }
-        editor(s, t, mut v, w - 2.0, std.num.max(remaining, 60.0))
+        editor(s, t, mut v, g, R_SQL, w - 2.0, std.num.max(remaining, 60.0))
     }
 }
 
 const GUTTER: f32 = 50.0
 
-priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f32) {
-    let g = s.scripts[s.sel]
+/// Editor of a text, in colors. `area` is where it scrolls.
+priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, g: Script, area: u64, w: f32, total_height: f32) {
     let mono = ui.Font.sized(13.0, ui.FACE_MONO)
     let cw = v.measure_text("00000000000000000000", mono) / 20.0
     let height = total_height - 12.0
@@ -197,11 +197,11 @@ priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f3
     // Leaves room below the last line to type comfortably.
     let total = n.to_f32() * LINE_H + 40.0
     let limit = std.num.max(total - height, 0.0)
-    let y = std.num.min(s.scroll[R_SQL], limit)
+    let y = std.num.min(s.scroll[area], limit)
     let start = (y / LINE_H).to_u64()
     let end = std.num.min(start + (height / LINE_H).to_u64() + 1, n)
     let width = w - GUTTER - 22.0
-    let skip = (s.side[R_SQL] / cw).to_u64()
+    let skip = (s.side[area] / cw).to_u64()
     let fit = (width / cw).to_u64() + 1
     let frame = Frame { height: height - 8.0, width, cw }
     let (a, b) = g.editor.range()
@@ -253,14 +253,14 @@ priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f3
                 }
             }
         }
-        if limit > 0.0 { vbar(mut v, t, s, R_SQL, total, height, y) }
+        if limit > 0.0 { vbar(mut v, t, s, area, total, height, y) }
     }
     v.describe_label(t.lang.tr("SQL editor", "Editor SQL"))
     v.on_input { move e => {
         let row = (std.num.max(e.y - 4.0 + y, 0.0) / LINE_H).to_u64()
         let cell_x = (std.num.max(e.x - GUTTER - 10.0, 0.0) / cw + 0.5).to_u64() + skip
         match e.kind {
-            .Wheel { dx, dy, .. } => if e.mods.shift { .Send(.Scroll { what: R_SQL, dx: dx + dy, dy: 0.0 }) } else { .Send(.Scroll { what: R_SQL, dx, dy: y + dy - s.scroll[R_SQL] }) }
+            .Wheel { dx, dy, .. } => if e.mods.shift { .Send(.Scroll { what: area, dx: dx + dy, dy: 0.0 }) } else { .Send(.Scroll { what: area, dx, dy: y + dy - s.scroll[area] }) }
             .Down { button, clicks } => if button == .Left && e.x < w - 12.0 { .Send(.Click { row, cell: cell_x, clicks: clicks, extend: e.mods.shift }) } else { .Pass }
             .Move => if s.pressed { .Send(.Drag { row, cell: cell_x, frame }) } else { .Pass }
             .Up { .. } => .Send(.Release)
@@ -269,41 +269,50 @@ priv fn editor(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, total_height: f3
             .Blur => .Send(.EditorFocus(false))
             .Text { text } => .Send(.Type { text: text.clone(), frame })
             // Ctrl+Alt is AltGr: it types a letter.
-            .Key { key, .. } => if (s.suggested.len() > 0 && key == .Escape) || editor_key(key, e.mods.cmd && !e.mods.opt) { .Send(.KeyPress { key, shift: e.mods.shift, ctrl: e.mods.cmd, frame }) } else { .Pass }
+            .Key { key, .. } => if (s.suggested.len() > 0 && key == .Escape) || (editor_key(key, e.mods.cmd && !e.mods.opt) && !(area == R_QUERY && key == .Enter && e.mods.cmd)) { .Send(.KeyPress { key, shift: e.mods.shift, ctrl: e.mods.cmd, frame }) } else { .Pass }
             _ => .Pass
         }
     } }
-    if s.suggested.len() > 0 && s.sel < s.scripts.len() {
+    if s.suggested.len() > 0 {
         let c = g.editor.cursor
         let x = GUTTER + 6.0 + (bmsql.editor.cells(g.editor.lines[c.row], c.col - std.num.min(s.suggested_typed, c.col)).to_f32() - skip.to_f32()) * cw
         let line_y = 4.0 + (c.row.to_f32() - start.to_f32()) * LINE_H
         let own_h = std.num.min(s.suggested.len(), SUGGEST_ROWS).to_f32() * SUGGEST_H + 10.0
         // Below the line, or above it if it would leave the window.
         let above = line_y + LINE_H + own_h > height + 150.0 && line_y > own_h
-        suggestions(mut v, s, t, clamp(x, 0.0, std.num.max(w - SUGGEST_W, 0.0)), if above { line_y - own_h } else { line_y + LINE_H }, own_h)
+        let (names, details) = suggestion_widths(s, cw, std.num.min(w, 600.0) - 46.0)
+        let own_w = names + details + 46.0
+        suggestions(mut v, s, t, clamp(x, 0.0, w - own_w), if above { line_y - own_h } else { line_y + LINE_H }, names, details, own_h)
     }
     }
     let length = (longest + 4).to_f32() * cw
-    v.row("editor_end", ui.Box { h: fixed(12.0) }) { mut v => if length > width || s.side[R_SQL] > 0.0 { hbar(mut v, t, s, R_SQL, std.num.max(length, s.side[R_SQL] + width), w - 12.0) } }
+    v.row("editor_end", ui.Box { h: fixed(12.0) }) { mut v => if length > width || s.side[area] > 0.0 { hbar(mut v, t, s, area, std.num.max(length, s.side[area] + width), w - 12.0) } }
 }
 
-const SUGGEST_W: f32 = 430.0
+/// Width of the names and of what goes next to them: between 300 and 600 in all, so that a join is seen whole.
+priv fn suggestion_widths(s: State, cw: f32, most: f32) -> (f32, f32) {
+    let (a, b) = (0u64, 0u64)
+    for x in s.suggested { a = std.num.max(a, bmsql.run.letters(x.text)); b = std.num.max(b, bmsql.run.letters(x.detail)) }
+    let names = std.num.min(a.to_f32() * cw + 2.0, most - 80.0)
+    (names, std.num.max(std.num.min(b.to_f32() * 7.4 + 2.0, most - names), 254.0 - names))
+}
 
 /// List with what can go where the cursor is.
-priv fn suggestions(mut v: ui.View<Msg>, s: State, t: Theme, x: f32, y: f32, height: f32) {
+priv fn suggestions(mut v: ui.View<Msg>, s: State, t: Theme, x: f32, y: f32, names: f32, details: f32, height: f32) {
+    let w = names + details + 46.0
     v.row("suggestions", ui.Box { h: fixed(std.num.max(y, 0.0)) }) { mut v =>
         v.spacer("x", fixed(x), fixed(1.0))
-        v.col("c", ui.Box { w: fixed(SUGGEST_W), h: fixed(std.num.max(y, 0.0)) }) { mut v =>
+        v.col("c", ui.Box { w: fixed(w), h: fixed(std.num.max(y, 0.0)) }) { mut v =>
             v.spacer("y", fixed(1.0), fixed(std.num.max(y, 0.0)))
-            popup(mut v, t, "list", SUGGEST_W) { mut v =>
+            popup(mut v, t, "list", w) { mut v =>
                 scroller(mut v, t, "rows", s, R_SUGGEST, s.suggested.len(), height - 10.0, SUGGEST_H) { mut v, i =>
                     let chosen = i == s.suggested_sel
                     let st = v.style(ui.Style { bg: .Some(if chosen { t.sel } else { t.pane }), hover_bg: .Some(if chosen { t.sel } else { t.hov }), radius: 3.0, pad: ui.Insets.xy(8.0, 0.0) })
                     v.row_ix(i, ui.Box { h: fixed(SUGGEST_H), align: .Center, gap: 8.0, style: st }) { mut v =>
-                        v.on_click(.Suggested(i))
+                        if !s.suggested[i].off { v.on_click(.Suggested(i)) }
                         v.describe_label(t.lang.tr("Suggestion ${s.suggested[i].text}", "Sugerencia ${s.suggested[i].text}"))
-                        cell(mut v, "t", s.suggested[i].text, 200.0, t.ink, ui.FACE_MONO, false)
-                        cell(mut v, "d", s.suggested[i].detail, 180.0, t.dim, ui.FACE_REGULAR, false)
+                        cell(mut v, "t", s.suggested[i].text, names, if s.suggested[i].off { t.dim } else { t.ink }, ui.FACE_MONO, false)
+                        cell(mut v, "d", s.suggested[i].detail, details, t.dim, ui.FACE_REGULAR, false)
                     }
                 }
             }
@@ -339,7 +348,7 @@ priv fn dbs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
             bold(mut v, "t", t.lang.tr("Distribution list", "Lista de distribución"), t.ink)
             v.space()
             button(mut v, t, "check", t.lang.tr("Check", "Comprobar"), "checkmark", .Flat, free && n > 0, .Check)
-            pill(mut v, t, "p", l.environment)
+            if s.cfg.environment(l) is .Some(e) { pill(mut v, t, "p", e) }
         }
         rule(mut v, t, "r1")
         strip(mut v, t, "l", STRIP) { mut v =>
@@ -468,6 +477,7 @@ priv fn status_bar(s: State, t: Theme, mut v: ui.View<Msg>) {
         }
         if s.can_execute() { text(mut v, "ok", t.lang.tr("Ready to run", "Se puede ejecutar"), t.ok) }
         v.space()
+        pending_button(s, t, mut v)
         if !s.running {
             let missing = s.offline().len()
             let pending = s.pending_dbs()
@@ -485,8 +495,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let w = v.width()
     let h = v.height()
     let usable = w - MARGIN * 2.0
-    let bottom_height = clamp(s.cfg.bottom_h, 120.0, std.num.max(h - 330.0, 120.0))
-    let height = std.num.max(h - BAR_H - bottom_height - GAP - FOOT_H, 160.0)
+    let bottom_height = clamp(s.cfg.bottom_h, 120.0, std.num.max(h - NAV_H - 330.0, 120.0))
+    let height = std.num.max(h - NAV_H - BAR_H - bottom_height - GAP - FOOT_H, 160.0)
     let left_w = clamp(s.cfg.left_w, 180.0, w * 0.4)
     let right = clamp(s.cfg.right, 300.0, std.num.max(usable - left_w - GAP * 2.0 - 430.0, 300.0))
     let root = v.style(ui.Style { bg: .Some(t.mica) })
@@ -500,6 +510,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            spaces(s, t, mut v)
+            if s.cfg.space == .Explore { explorer(s, t, mut v, usable, h - NAV_H - FOOT_H); explorer_status(s, t, mut v); return }
+            if s.cfg.space == .Compare { compare_structures(s, t, mut v, usable, h); return }
             bar(s, t, mut v)
             let sides = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 0.0) })
             v.row("middle", ui.Box { h: fixed(height), style: sides }) { mut v =>
@@ -514,7 +527,42 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("bottom_h", ui.Box { h: fixed(bottom_height), style: sides2 }) { mut v => output(s, t, mut v, usable, bottom_height) }
             status_bar(s, t, mut v)
         }
-        if s.dialog == .NoneOpen {
+        if s.dialog == .NoneOpen && s.menu == .Tree && s.cfg.space == .Explore { tree_menu(s, t, mut v, w, h) }
+        if s.dialog == .NoneOpen && s.menu == .Snippet && s.cfg.space == .Explore { snippet_menu(s, t, mut v, w, h) }
+        if s.dialog == .NoneOpen && s.menu == .NoneOpen && s.cfg.space == .Explore {
+            let query = s.query()
+            let in_cells = if query is .Some(q) { !(s.x.queries[q].cell is .None) } else { false }
+            if in_cells {
+                let page = std.num.max((results_height(s) / GRID_ROW).to_i64(), 2) - 1
+                let steps: Vec<(ui.KeyIn, i64, i64)> = [(ui.KeyIn.Up, -1, 0), (.Down, 1, 0), (.Left, 0, -1), (.Right, 0, 1), (.PageUp, 0 - page, 0), (.PageDown, page, 0), (.Home, 0, -100000), (.End, 0, 100000)]
+                for k in steps { v.key(k.0, ui.Mods {}, .Query(.Step { down: k.1, right: k.2 })) }
+                v.key(.Enter, ui.Mods {}, .Query(.View))
+                v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Query(.Copy))
+            } else {
+                v.key(.Up, ui.Mods {}, .Explore(.Move(false)))
+                v.key(.Down, ui.Mods {}, .Explore(.Move(true)))
+                v.key(.Left, ui.Mods {}, .Explore(.Fold(false)))
+                v.key(.Right, ui.Mods {}, .Explore(.Fold(true)))
+            }
+            v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Query(.Open))
+            if !(query is .None) {
+                v.key(.F { n: 5 }, ui.Mods {}, .Query(.Run(false)))
+                v.key(.Enter, ui.Mods { cmd: true }, .Query(.Run(true)))
+                v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .Query(.Estimate))
+                v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Query(.Save(false)))
+            }
+            v.key(.F { n: 10 }, ui.Mods { shift: true }, .Explore(.MenuKey))
+            v.key(.F { n: 10 }, ui.Mods {}, .Explore(.MenuKey))
+            if s.x.chosen.server != 0 && query is .None { v.key(.F { n: 5 }, ui.Mods {}, .Explore(.Refresh(s.x.chosen.clone()))) }
+            if s.x.pages.len() > 0 { v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Explore(.PageClose(s.x.page))) }
+        }
+        if s.dialog == .NoneOpen && s.menu == .NoneOpen && s.cfg.space == .Compare {
+            v.key(.Up, ui.Mods {}, .ObjectMove(false))
+            v.key(.Down, ui.Mods {}, .ObjectMove(true))
+            v.key(.F { n: 8 }, ui.Mods {}, .NextDifference(true))
+            v.key(.F { n: 8 }, ui.Mods { shift: true }, .NextDifference(false))
+        }
+        if s.dialog == .NoneOpen && s.cfg.space == .Run {
             v.key(.F { n: 5 }, ui.Mods { cmd: true }, .Validate)
             v.key(.F { n: 5 }, ui.Mods {}, .Execute)
             v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .ProjectOpen)

@@ -149,25 +149,30 @@ fn option(mut v: ui.View<Msg>, t: Theme, key: str, label: str, m: Mark, enabled:
 
 /// Drop-down list. `what` is the menu it opens.
 fn dropdown(mut v: ui.View<Msg>, s: State, t: Theme, key: str, name: str, what: Menu, w: f32, enabled: bool, options: Vec<str>, current: u64, select: u64 -> Msg) {
-    let is_open = s.menu == what
     v.col(key, ui.Box { w: fixed(w), h: fixed(30.0) }) { mut v =>
-        v.stack("c", ui.Box { h: fixed(30.0) }) { mut v =>
-            let id = v.scope_id().child("b")
-            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
-            let st = v.style(ui.Style { bg: .Some(if enabled { t.pane } else { t.sub }), hover_bg: .Some(if enabled { t.hov } else { t.sub }), color: .Some(if enabled { t.ink } else { t.dim.with_alpha(0.6) }), border_w: 1.0, border: .Some(t.line), radius: 4.0, font: f, pad: ui.Insets { left: 10.0, right: 0.0, top: center_pad(30.0), bottom: center_pad(30.0) }, focus_for: id })
-            let label = if current < options.len() { fitted(mut v, options[current], f, w - 38.0) } else { "" }
-            if enabled { v.button_box("b", label, .Fill, .Fill, st, .Menu(if is_open { .NoneOpen } else { what })) } else { disabled_control(mut v, label, st) }
-            v.describe_label("$name: ${if current < options.len() { options[current] } else { "" }}")
-            v.describe(if is_open { ui.EXPANDED } else if enabled { 0u8 } else { ui.DISABLED }, "")
-            let ic = v.style(ui.Style { pad: ui.Insets { right: 9.0, left: 0.0, top: 0.0, bottom: 0.0 } })
-            v.row("i", ui.Box { h: .Fill, align: .Center, style: ic }) { mut v =>
-                v.decorative()
-                v.space()
-                v.system_symbol("s", "chevron.down", 12.0, 9.0, 0u8, .Color { color: t.dim })
-            }
-        }
+        dropdown_button(mut v, s, t, name, what, w, enabled, if current < options.len() { options[current].clone() } else { "" })
         // In a dialog the menu is drawn last, so that what follows doesn't cover it.
-        if is_open && s.dialog == .NoneOpen { list_menu(mut v, s, t, w, options, current, select) }
+        if s.menu == what && s.dialog == .NoneOpen { list_menu(mut v, s, t, w, options, current, select) }
+    }
+}
+
+/// The part of a drop-down that is always seen, with what is chosen.
+fn dropdown_button(mut v: ui.View<Msg>, s: State, t: Theme, name: str, what: Menu, w: f32, enabled: bool, chosen: str) {
+    let is_open = s.menu == what
+    v.stack("c", ui.Box { h: fixed(30.0) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+        let st = v.style(ui.Style { bg: .Some(if enabled { t.pane } else { t.sub }), hover_bg: .Some(if enabled { t.hov } else { t.sub }), color: .Some(if enabled { t.ink } else { t.dim.with_alpha(0.6) }), border_w: 1.0, border: .Some(t.line), radius: 4.0, font: f, pad: ui.Insets { left: 10.0, right: 0.0, top: center_pad(30.0), bottom: center_pad(30.0) }, focus_for: id })
+        let label = fitted(mut v, chosen, f, w - 38.0)
+        if enabled { v.button_box("b", label, .Fill, .Fill, st, .Menu(if is_open { .NoneOpen } else { what })) } else { disabled_control(mut v, label, st) }
+        v.describe_label("$name: $chosen")
+        v.describe(if is_open { ui.EXPANDED } else if enabled { 0u8 } else { ui.DISABLED }, "")
+        let ic = v.style(ui.Style { pad: ui.Insets { right: 9.0, left: 0.0, top: 0.0, bottom: 0.0 } })
+        v.row("i", ui.Box { h: .Fill, align: .Center, style: ic }) { mut v =>
+            v.decorative()
+            v.space()
+            v.system_symbol("s", "chevron.down", 12.0, 9.0, 0u8, .Color { color: t.dim })
+        }
     }
 }
 
@@ -312,6 +317,8 @@ fn field(mut v: ui.View<Msg>, s: State, t: Theme, which: u64, name: str, hint: s
         let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 4.0, focus_for: id, bg: .Some(t.pane), border_w: 1.0, border: .Some(t.line), color: if s.fields[which].value.len() == 0 { .None } else { .Some(t.ink) }, font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
         v.text_field("f", hint, s.fields[which], ui.FieldSpec { style: st, h: fixed(30.0) }) { move change => Msg.Field { which, change: move change } }
         v.describe_label(name)
+        // They belong to the field, so that Enter still presses the buttons.
+        if which == C_FILES { let keys: Vec<(ui.KeyIn, Files)> = [(ui.KeyIn.Up, .Move(false)), (.Down, .Move(true)), (.Enter, .Accept)]; for k in keys { v.on_key(k.0, ui.Mods {}, .Files(k.1.clone())) } }
     }
 }
 

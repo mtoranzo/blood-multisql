@@ -1,0 +1,177 @@
+/// Plans and sessions. After asking for a plan, another connection looks at whether the data is still the same.
+namespace bmsql.integration
+
+priv fn estimate(r: bmsql.reader.Reader, id: u64, d: bmsql.runner.Target, sql: str) -> Heard needs { std.sys.Stdio } {
+    ask_estimate(r, id, d, sql)
+    hear(r, id)
+}
+
+priv fn ask_estimate(r: bmsql.reader.Reader, id: u64, d: bmsql.runner.Target, sql: str) {
+    r.ask(bmsql.reader.Job { id, server: 9001, engine: d.engine, conn_str: d.conn_str.clone(), what: .Estimate { pieces: bmsql.sql.pieces(sql, d.engine) }, limit_s: 30 })
+}
+
+/// Runs it with its real plan, reading or changing.
+priv fn measure(r: bmsql.reader.Reader, id: u64, tab: u64, d: bmsql.runner.Target, sql: str, writes: bool) {
+    r.ask(bmsql.reader.Job { id, server: 9001, engine: d.engine, conn_str: d.conn_str.clone(), what: if writes { .Change { tab, pieces: bmsql.sql.change_pieces(sql, d.engine), limit: 5, manual: false, joins: false, wait_s: 300, real: true } } else { .Queries { tab, pieces: bmsql.sql.pieces(sql, d.engine), limit: 5, real: true } }, limit_s: 0 })
+}
+
+priv fn good(h: Heard) -> u64 { let n: u64 = 0; for p in h.plans { if p.problem.len() == 0 && p.steps.len() > 0 { n += 1 } }; n }
+
+priv fn told(h: Heard) -> str { let out: Vec<str> = []; for p in h.plans { out.push("${p.line}: ${p.problem}") }; std.text.join(out, " / ") }
+
+const STOCK: str = "SELECT CONCAT(count(*), ' ', sum(amount)) FROM stock"
+
+priv fn plans(mut c: Tally, ds: Vec<bmsql.runner.Target>, sa: str, pg: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let r = bmsql.reader.Reader.new(.En, 8, 8)
+    let sa_password = sa[(sa.find("PWD=") ?? 0) + 4..sa.len()]
+    let password = sa_password[0..sa_password.find(";") ?? sa_password.len()]
+    scope {
+        let t = fork { bmsql.reader.serve(r) }
+        let id: u64 = 1000
+        for d in [ds[0].clone(), ds[3].clone()] {
+            let ms = d.engine == .SqlServer
+            let master = if ms { "$sa;Database=master" } else { "$pg;Database=postgres" }
+            std.sys.Stdio.eprintln("Plans: ${d.engine.name()}")
+            let many = if ms { "INSERT stock SELECT TOP 20000 n, CONCAT('item ', n), n % 100 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) n FROM sys.all_objects a CROSS JOIN sys.all_objects b) x" } else { "INSERT INTO stock SELECT n, 'item ' || n, n % 100 FROM generate_series(1, 20000) n" }
+            prepare(d, ["CREATE TABLE stock (id int PRIMARY KEY, name varchar(40), amount int)", many, if ms { "CREATE FUNCTION wipe() RETURNS int AS BEGIN RETURN 1 END" } else { "CREATE FUNCTION wipe() RETURNS int LANGUAGE plpgsql AS $$$$ BEGIN DELETE FROM stock; RETURN 1; END $$$$" }])
+            let was = one_value(d.conn_str, STOCK)
+            check(mut c, "there is something to look at: $was", was.starts_with("20000 "))
+            check(mut c, "and a function that would delete it", one_value(d.conn_str, if ms { "SELECT count(*) FROM sys.objects WHERE name = 'wipe'" } else { "SELECT count(*) FROM pg_proc WHERE proname = 'wipe'" }) == "1")
+
+            for x in ["SELECT * FROM stock WHERE amount = 7", "UPDATE stock SET amount = 0", "DELETE FROM stock", "INSERT INTO stock SELECT id + 100000, name, 1 FROM stock", "WITH x AS (SELECT id FROM stock) DELETE FROM stock WHERE id IN (SELECT id FROM x)"] {
+                id += 1
+                let h = estimate(r, id, d, x)
+                check(mut c, "estimated without running: $x", good(h) == 1 && !h.plans[0].real && h.plans[0].tables == "stock" && h.tables.len() == 0 && h.end.error == "" && one_value(d.conn_str, STOCK) == was)
+            }
+            id += 1
+            let h = estimate(r, id, d, "SELECT * FROM stock;\nDELETE FROM stock;\nSELECT * FROM missing;\nUPDATE stock SET amount = 1 WHERE id = 3 -- end")
+            if ms {
+                // It goes as a batch: with a name that doesn't exist, none has a plan.
+                check(mut c, "several, with one wrong: ${told(h)}", h.plans.len() == 1 && h.plans[0].problem.contains("missing") && h.plans[0].line == 3)
+                id += 1
+                h = estimate(r, id, d, "SELECT * FROM stock;\nDELETE FROM stock;\nUPDATE stock SET amount = 1 WHERE id = 3 -- end\nGO\nCREATE TABLE extra (x int)\nGO\nSELECT * FROM missing\nGO\nSELECT name FROM stock")
+                check(mut c, "several batches: ${told(h)}", h.plans.len() == 6 && good(h) == 4 && h.plans[3].problem.contains("no plan") && h.plans[4].line == 7)
+            } else { check(mut c, "several, with one wrong: ${told(h)}", h.plans.len() == 4 && good(h) == 3 && h.plans[2].problem.contains("missing") && h.plans[2].line == 3) }
+            check(mut c, "and nothing ran", one_value(d.conn_str, STOCK) == was)
+
+            let tricks: Vec<str> = if ms { ["SET SHOWPLAN_XML OFF\nGO\nDELETE FROM stock", "EXEC('SET SHOWPLAN_XML OFF')\nGO\nDELETE FROM stock", "SET /* x */ SHOWPLAN_ALL OFF\nGO\nDELETE FROM stock\nGO\nCOMMIT", "EXEC('DELETE FROM stock; COMMIT')", "COMMIT; DELETE FROM stock; COMMIT", "SET NOEXEC ON\nGO\nDELETE FROM stock\nGO\nCOMMIT", "SET PARSEONLY OFF; DELETE FROM stock\nGO\nCOMMIT", "SELECT dbo.wipe() FROM stock"] }
+                else { ["ANALYZE DELETE FROM stock", "(ANALYZE) DELETE FROM stock", "SELECT wipe()", "SELECT wipe() FROM stock", "COMMIT; DELETE FROM stock; COMMIT", "DO $$$$ BEGIN DELETE FROM stock; END $$$$", "SELECT '$$bmsql0_text$$' || 'x'; DELETE FROM stock -- $$bmsql1_text$$", "SELECT 1 $$bmsql0_text$$; DELETE FROM stock; COMMIT; --"] }
+            for x in tricks {
+                id += 1
+                let k = estimate(r, id, d, x)
+                check(mut c, "it doesn't run either: ${bmsql.run.flat(x)} (${told(k)})", k.ended && one_value(d.conn_str, STOCK) == was)
+            }
+            if !ms {
+                // Without the first check, the server is the one that refuses it.
+                let two = bmsql.sql.Piece { sql: "SELECT 1; DELETE FROM stock; COMMIT", start: 0, end: 0, line: 1, times: 1, single: true }
+                let answer = one_value(d.conn_str, bmsql.sql.estimate_sql(two, .Postgres))
+                check(mut c, "the server refuses two statements: $answer", answer.starts_with("ERROR") && one_value(d.conn_str, STOCK) == was)
+            }
+
+            std.sys.Stdio.eprintln("  With its real rows")
+            id += 1
+            measure(r, id, 200, d, "SELECT * FROM stock WHERE amount < 50", false)
+            h = hear(r, id)
+            check(mut c, "all the rows count, although few are shown", good(h) == 1 && h.plans[0].real && h.plans[0].returned() == .Some(10000) && h.tables.len() == (if ms { 1 } else { 0 }))
+            if ms { check(mut c, "and the result is cut as always", h.tables[0].rows.len() == 5 && h.tables[0].truncated) }
+            id += 1
+            send(r, id, 200, d, "SELECT 5 AS x", 5)
+            h = hear(r, id)
+            check(mut c, "the next run is a normal one", h.tables.len() == 1 && h.tables[0].rows[0][0] == "5" && h.plans.len() == 0)
+            id += 1
+            measure(r, id, 201, d, "DELETE FROM stock", false)
+            h = hear(r, id)
+            check(mut c, "without permission for changes, nothing stays", one_value(d.conn_str, STOCK) == was)
+            id += 1
+            measure(r, id, 202, d, "UPDATE stock SET amount = amount WHERE id <= 40", true)
+            h = hear(r, id)
+            let seen = false
+            for p in h.plans { for x in p.steps { if x.real == .Some(40.0) { seen = true } } }
+            check(mut c, "a change that is allowed is committed, with its plan", state(h) == .Committed && seen && count(h) == (if ms { .Exact(40) } else { .Silent }))
+            id += 1
+            measure(r, id, 202, d, "UPDATE stock SET amount = 0;\nUPDATE stock SET amount = 1 / (amount - amount)", true)
+            h = hear(r, id)
+            check(mut c, "and with an error it is undone", state(h) == .RolledBack && h.end.error.len() > 0 && one_value(d.conn_str, STOCK) == was)
+            id += 1
+            change(r, id, 202, d, "SELECT 6 AS x", Way {})
+            h = hear(r, id)
+            check(mut c, "the connection goes on without plans", h.tables.len() == 1 && h.tables[0].rows[0][0] == "6" && h.plans.len() == 0)
+            id += 1
+            measure(r, id, 203, d, if ms { "WAITFOR DELAY '00:00:25'; SELECT * FROM stock" } else { "SELECT pg_sleep(25)" }, false)
+            pause(1000)
+            let t0 = std.perf.now_ns()
+            let _ = r.drop(id)
+            h = hear(r, id)
+            check(mut c, "it can be stopped", h.end.stopped && std.perf.now_ns() - t0 < 5_000_000_000)
+
+            std.sys.Stdio.eprintln("  With something pending")
+            id += 1
+            change(r, id, 210, d, "UPDATE stock SET amount = 1000 WHERE id = 1", Way { manual: true })
+            h = hear(r, id)
+            id += 1
+            let k = estimate(r, id, d, "SELECT * FROM stock WHERE id = 1")
+            check(mut c, "estimating doesn't touch it", state(h) == .Open && good(k) == 1)
+            check(mut c, "and it is still there to be rolled back", settle(r, 210, d, false).0 == .RolledBack && one_value(d.conn_str, STOCK) == was)
+            id += 1
+            change(r, id, 211, d, "ALTER TABLE stock ADD note int", Way { manual: true })
+            let _ = hear(r, id)
+            id += 1
+            ask_estimate(r, id, d, "SELECT * FROM stock")
+            pause(1000)
+            t0 = std.perf.now_ns()
+            let _ = r.drop(id)
+            h = hear(r, id)
+            check(mut c, "an estimate that waits can be stopped", h.end.stopped && std.perf.now_ns() - t0 < 5_000_000_000)
+            id += 1
+            h = estimate(r, id, d, "SELECT * FROM stock")
+            check(mut c, "or says that it is locked: ${told(h)}", h.plans.len() == 1 && h.plans[0].problem.contains("locked"))
+            let _ = settle(r, 211, d, false)
+
+            std.sys.Stdio.eprintln("  Sessions")
+            let named = bmsql.runner.Target { db: d.db, engine: d.engine, conn_str: if ms { d.conn_str.clone() } else { "${d.conn_str};${bmsql.config.POSTGRES_NAME}" } }
+            change(r, 5001, 220, named, "UPDATE stock SET amount = 1 WHERE id = 1", Way { manual: true })
+            let _ = hear(r, 5001)
+            change(r, 5002, 221, named, "UPDATE stock SET amount = 2 WHERE id = 1", Way { manual: true })
+            pause(1500)
+            let (found, _) = look(named, .Sessions, 30)
+            check(mut c, "the one that blocks is first, and the one that waits below", if found is .Sessions(x) {
+                // Somebody else may be blocked in another database.
+                let at: u64 = 0
+                while at + 2 < x.lines.len() && x.list[x.lines[at].session].db != "bm_1" { at += 1 }
+                let (a, b) = (x.lines[at], x.lines[at + 1])
+                let (first, second) = (x.list[a.session].clone(), x.list[b.session].clone())
+                std.sys.Stdio.eprintln("        ${first.id} ${first.doing.text(.En)} ${bmsql.sessions.blocking_text(first, a, .En)} | ${second.id} ${second.doing.text(.En)} ${bmsql.sessions.blocking_text(second, b, .En)}: ${second.sql}")
+                !x.partial && a.blocks == 1 && a.level == 0 && b.level == 1 && second.by == [first.id] && first.doing == .Open && second.doing == .Waiting && first.own && second.own && second.db == "bm_1" && second.sql.contains("UPDATE") && (second.ms ?? 0) >= 1000 && (first.ms ?? 0) >= 1000
+            } else { false })
+
+            let _ = one_value(d.conn_str, if ms { "IF USER_ID('bm_poor') IS NOT NULL DROP USER bm_poor" } else { "SELECT 1" })
+            let _ = one_value(master, if ms { "IF SUSER_ID('bm_poor') IS NOT NULL DROP LOGIN bm_poor" } else { "DROP ROLE IF EXISTS bm_poor" })
+            let _ = one_value(master, if ms { "CREATE LOGIN bm_poor WITH PASSWORD = ${bmsql.catalog.literal(.SqlServer, password)}" } else { "CREATE ROLE bm_poor LOGIN PASSWORD ${bmsql.catalog.literal(.Postgres, password)}" })
+            if ms { let _ = one_value(d.conn_str, "CREATE USER bm_poor FOR LOGIN bm_poor; GRANT SELECT ON stock TO bm_poor") }
+            let poor = bmsql.runner.Target { db: d.db, engine: d.engine, conn_str: d.conn_str.replace("UID=sa", "UID=bm_poor").replace("Uid=postgres", "Uid=bm_poor") }
+            let (less, _) = look(poor, .Sessions, 30)
+            check(mut c, "with less permission it says that it is partial", if less is .Sessions(x) { let texts = false; for y in x.list { if y.sql.len() > 0 && !y.own { texts = true } }; x.partial && !texts } else { false })
+            id += 1
+            h = estimate(r, id, poor, "SELECT * FROM stock")
+            check(mut c, "without permission for the plan it says why: ${told(h)}", h.plans.len() == 1 && good(h) == 0 && (if ms { h.plans[0].problem.contains("SHOWPLAN permission") } else { h.plans[0].problem.contains("permission denied") }))
+            if ms {
+                id += 1
+                measure(r, id, 230, poor, "SELECT * FROM stock WHERE id = 5", false)
+                h = hear(r, id)
+                check(mut c, "nor with real rows", h.end.error.contains("SHOWPLAN permission"))
+            }
+
+            let _ = settle(r, 220, d, false)
+            // Its answer arrived while waiting for the other one.
+            pause(1000)
+            let _ = settle(r, 221, d, false)
+            if ms { let _ = one_value(d.conn_str, "DROP USER bm_poor") }
+            let _ = one_value(master, if ms { "DROP LOGIN bm_poor" } else { "DROP ROLE bm_poor" })
+            check(mut c, "nothing changed in the end", one_value(d.conn_str, STOCK) == was)
+            prepare(d, ["DROP TABLE stock", if ms { "DROP FUNCTION wipe" } else { "DROP FUNCTION wipe()" }])
+        }
+        r.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.reader.Reader.close(move r)
+}

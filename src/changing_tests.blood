@@ -1,0 +1,77 @@
+namespace bmsql.sql
+
+priv fn one(sql: str) -> Piece { Piece { sql: sql.clone(), start: 0, end: sql.len(), line: 1 } }
+
+priv fn why(sql: str, engine: Engine) -> Option<Bar> { if barred(one(sql), engine) is .Some(b) { .Some(b.why) } else { .None } }
+
+test "the text can't handle the transaction" {
+    for x in ["BEGIN TRAN", "begin transaction", "UPDATE t SET a = 1 COMMIT", "IF 1 = 1 ROLLBACK", "SAVE TRAN x", "SET IMPLICIT_TRANSACTIONS ON"] { assert why(x, .SqlServer) == .Some(.Transaction) }
+    for x in ["BEGIN", "START TRANSACTION", "COMMIT", "END", "ABORT", "ROLLBACK TO x", "SAVEPOINT x", "RELEASE x", "PREPARE TRANSACTION 'x'"] { assert why(x, .Postgres) == .Some(.Transaction) }
+    for x in ["BEGIN", "COMMIT", "SAVEPOINT x", "SET autocommit = 1"] { assert why(x, .MySql) == .Some(.Transaction) }
+}
+
+test "what isn't a transaction is sent" {
+    for x in ["BEGIN UPDATE t SET a = 1 END", "SELECT 'COMMIT' -- ROLLBACK", "EXEC p", "CREATE TABLE #t (a int)", "CREATE PROCEDURE p AS BEGIN TRAN COMMIT", "SELECT * FROM t OPTION (USE HINT ('x'))", "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1"] { assert why(x, .SqlServer) is .None }
+    for x in ["DO $$$$ BEGIN COMMIT; END $$$$", "REFRESH MATERIALIZED VIEW CONCURRENTLY v", "CREATE TEMP TABLE t (a int) ON COMMIT DROP", "CALL p()", "CREATE INDEX i ON t (a)"] { assert why(x, .Postgres) is .None }
+    for x in ["UPDATE t SET a = 1", "CALL p()", "CREATE TEMPORARY TABLE t (a int)"] { assert why(x, .MySql) is .None }
+}
+
+test "what can't go in a transaction has its reason" {
+    for x in ["CREATE DATABASE x", "ALTER DATABASE x SET RECOVERY SIMPLE", "BACKUP DATABASE x TO DISK = 'x'", "KILL 55"] { assert why(x, .SqlServer) == .Some(.Outside) }
+    for x in ["VACUUM", "CREATE INDEX CONCURRENTLY i ON t (a)", "DROP DATABASE x", "ALTER SYSTEM SET a = 1", "REINDEX TABLE CONCURRENTLY t"] { assert why(x, .Postgres) == .Some(.Outside) }
+    for x in ["CREATE TABLE t (a int)", "TRUNCATE t", "ALTER TABLE t ADD b int"] { assert why(x, .MySql) == .Some(.Instant) }
+    assert why("USE master", .SqlServer) == .Some(.Moves)
+    assert why("SELECT * FROM OPENQUERY(x, 'DELETE t')", .SqlServer) == .Some(.Elsewhere)
+    assert why("SET NOEXEC ON", .SqlServer) == .Some(.Blinds)
+    assert why("/*! COMMIT */", .MySql) == .Some(.Blinds)
+}
+
+test "the line of what isn't sent" { if barred(Piece { sql: "SELECT 1\nCOMMIT", start: 0, end: 15, line: 4 }, .SqlServer) is .Some(b) { assert b.line == 5; assert b.word == "COMMIT" } else { assert false } }
+
+test "only a WHERE of its own counts" {
+    for x in [("UPDATE t SET a = 1", "UPDATE"), ("DELETE FROM t", "DELETE"), ("DELETE t WHERE id = 1", ""), ("UPDATE t SET a = (SELECT x FROM u WHERE u.id = 1)", "UPDATE"),
+        ("UPDATE t SET a = (SELECT x FROM u WHERE u.id = 1) WHERE id = 2", ""), ("DELETE FROM t -- WHERE id = 1", "DELETE"), ("DELETE FROM t; SELECT * FROM t WHERE id = 1", "DELETE"),
+        ("UPDATE t SET a = 1 SELECT * FROM t WHERE id = 1", "UPDATE"), ("WITH d AS (DELETE FROM t RETURNING id) SELECT * FROM d WHERE id = 1", "DELETE"), ("WITH x AS (SELECT 1 WHERE 1 = 1) DELETE FROM t", "DELETE"),
+        ("TRUNCATE TABLE t", "TRUNCATE"), ("DROP TABLE t", "DROP"), ("ALTER TABLE t DROP COLUMN a", "DROP"), ("INSERT INTO t VALUES (1)", ""), ("SELECT * FROM t FOR UPDATE", ""),
+        ("CREATE TABLE u (id int REFERENCES t ON DELETE CASCADE)", ""), ("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 1", ""), ("MERGE t USING u ON t.id = u.id WHEN MATCHED THEN DELETE;", ""),
+        ("UPDATE STATISTICS t", ""), ("GRANT SELECT, DELETE ON t TO x", ""), ("CREATE PROCEDURE p AS DELETE t", ""), ("SELECT 'DELETE FROM t'", "")] { assert risk(one(x.0), .SqlServer) == x.1 }
+}
+
+test "each statement goes apart if none depends on another" {
+    let ps = change_pieces("UPDATE t SET a = 1 WHERE id = 1;\nDELETE t WHERE id = 2;\n\nMERGE t USING u ON 1 = 1 WHEN MATCHED THEN DELETE;", .SqlServer)
+    assert ps.len() == 3
+    assert ps[1].sql == "DELETE t WHERE id = 2;"
+    assert ps[1].line == 2 && ps[2].line == 4
+    for x in ["DECLARE @a int = 1; UPDATE t SET a = @a;", "INSERT t VALUES (1); SELECT SCOPE_IDENTITY();", "IF 1 = 1 DELETE t; DELETE u;", "INSERT t VALUES (1); EXEC p;", "DELETE t; SELECT @@ROWCOUNT"] { assert change_pieces(x, .SqlServer).len() == 1 }
+    assert change_pieces("DELETE FROM t; DELETE FROM u", .Postgres).len() == 2
+}
+
+test "rows of a statement, not of its triggers" {
+    let none: Vec<u64> = []
+    let quiet: Vec<i64> = [-1]
+    assert count_of(one("UPDATE t SET a = 1"), .SqlServer, [1, 1, 3], none) == .Exact(3)
+    assert count_of(one("UPDATE t SET a = 1"), .SqlServer, [1, 0], none) == .Exact(0)
+    assert count_of(one("UPDATE t SET a = 1"), .SqlServer, quiet, none) == .Silent
+    assert count_of(one("INSERT t OUTPUT inserted.id VALUES (1), (2)"), .SqlServer, [], [2]) == .Exact(2)
+    assert count_of(one("INSERT INTO t VALUES (1), (2) RETURNING id"), .Postgres, [], [2]) == .Exact(2)
+    assert count_of(one("WITH d AS (DELETE FROM t RETURNING id) SELECT count(*) FROM d"), .Postgres, [], [1]) == .Silent
+    assert count_of(one("EXEC p"), .SqlServer, [1, 2], none) == .Rough(3)
+    assert count_of(one("p 1"), .SqlServer, [4], none) == .Rough(4)
+    assert count_of(one("DECLARE @a int = 1; UPDATE t SET a = @a; DELETE u"), .SqlServer, [3, 2], none) == .Rough(5)
+    assert count_of(one("TRUNCATE TABLE t"), .Postgres, [0], none) == .Silent
+    assert count_of(one("CREATE TABLE t (a int)"), .SqlServer, quiet, none) == .Nothing
+    assert count_of(one("SELECT * FROM t"), .SqlServer, [], [9]) == .Nothing
+}
+
+test "adding up the rows" {
+    assert Count.Exact(2).plus(.Exact(3)) == .Exact(5)
+    assert Count.Exact(2).plus(.Rough(3)) == .Rough(5)
+    assert Count.Exact(2).plus(.Silent) == .Silent
+    assert Count.Nothing.plus(.Exact(3)) == .Exact(3)
+}
+
+test "a COMMIT may come from code that isn't seen" {
+    for x in ["EXEC p", "p", "[dbo].[p] 1", "DECLARE @s nvarchar(9) = 'COMMIT'; EXEC (@s)", "INSERT t EXECUTE p"] { assert runs_code(one(x), .SqlServer) }
+    for x in ["SELECT 1", "UPDATE t SET a = 1", "CREATE PROCEDURE p AS EXEC q"] { assert !runs_code(one(x), .SqlServer) }
+    for x in ["CALL p()", "DO $$$$ BEGIN END $$$$"] { assert runs_code(one(x), .Postgres) }
+}

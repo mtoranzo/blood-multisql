@@ -1,0 +1,309 @@
+/// Changes from a query tab. After each case, another connection looks at what remained in the database, and it is compared with what the application says.
+namespace bmsql.integration
+
+/// How a run goes: manual, in the transaction that waits, and for how many seconds it waits.
+@derive(Copy) priv struct Way { manual: bool = false, joins: bool = false, wait_s: u64 = 300 }
+
+priv fn change(r: bmsql.reader.Reader, id: u64, tab: u64, d: bmsql.runner.Target, sql: str, w: Way) {
+    r.ask(bmsql.reader.Job { id, server: 9001, engine: d.engine, conn_str: d.conn_str.clone(), what: .Change { tab, pieces: bmsql.sql.change_pieces(sql, d.engine), limit: 5, manual: w.manual, joins: w.joins, wait_s: w.wait_s }, limit_s: 0 })
+}
+
+priv fn settle(r: bmsql.reader.Reader, tab: u64, d: bmsql.runner.Target, commits: bool) -> (bmsql.transaction.State, str) {
+    r.ask(bmsql.reader.Job { id: 9_000_000 + tab, server: 9001, engine: d.engine, conn_str: d.conn_str.clone(), what: .Settle { tab, commits }, limit_s: 0 })
+    settled(r, tab, 40)
+}
+
+/// Waits until it is known what became of what was pending.
+priv fn settled(r: bmsql.reader.Reader, tab: u64, limit_s: u64) -> (bmsql.transaction.State, str) {
+    let out: Option<(bmsql.transaction.State, str)> = .None
+    let t0 = std.perf.now_ns()
+    while out is .None && std.perf.now_ns() - t0 < limit_s * 1_000_000_000 {
+        pause(10)
+        for a in r.take() { if a.found is .Settled { tab: mine, change: x, error } { if mine == tab { out = .Some((x.state, error.clone())) } } }
+    }
+    out ?? (.Running, "")
+}
+
+priv fn state(h: Heard) -> bmsql.transaction.State { if h.end.change is .Some(x) { x.state } else { .Running } }
+priv fn count(h: Heard) -> bmsql.sql.Count { if h.end.change is .Some(x) { x.count } else { .Nothing } }
+
+priv fn is_barred(d: bmsql.runner.Target, sql: str) -> bool { for p in bmsql.sql.change_pieces(sql, d.engine) { if !(bmsql.sql.barred(p, d.engine) is .None) { return true } }; false }
+
+const ROWS: str = "SELECT count(*) FROM goods"
+const SUM: str = "SELECT sum(price) FROM goods"
+
+priv fn changes_from_tab(mut c: Tally, ds: Vec<bmsql.runner.Target>) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let (a, p) = (ds[0].clone(), ds[3].clone())
+    let r = bmsql.reader.Reader.new(.En, 8, 8)
+    prepare(a, ["CREATE TABLE goods (id int primary key, price int CHECK (price >= 0))", "CREATE TABLE seen (x int)",
+        "CREATE PROCEDURE sneaky AS BEGIN INSERT goods VALUES (70, 70); COMMIT; INSERT goods VALUES (71, 71) END",
+        "CREATE PROCEDURE again AS BEGIN INSERT goods VALUES (72, 72); COMMIT; BEGIN TRAN; INSERT goods VALUES (73, 73) END",
+        "CREATE PROCEDURE regret AS BEGIN INSERT goods VALUES (74, 74); ROLLBACK; INSERT goods VALUES (75, 75) END",
+        "CREATE PROCEDURE nested AS BEGIN BEGIN TRAN; INSERT goods VALUES (76, 76) END",
+        "CREATE PROCEDURE fine AS BEGIN UPDATE goods SET price = price WHERE id = 1; UPDATE goods SET price = price WHERE id <= 2 END"])
+    prepare(p, ["CREATE TABLE goods (id int primary key, price int CHECK (price >= 0))", "CREATE TABLE seen (x int)",
+        "CREATE PROCEDURE sneaky() LANGUAGE plpgsql AS $$$$ BEGIN INSERT INTO goods VALUES (70, 70); COMMIT; INSERT INTO goods VALUES (71, 71); END $$$$",
+        "CREATE TABLE late (x int UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE FUNCTION add_good(n int) RETURNS int LANGUAGE plpgsql AS $$$$ BEGIN INSERT INTO goods VALUES (n, n); RETURN n; END $$$$"])
+    scope {
+        let t = fork { bmsql.reader.serve(r) }
+        let id: u64 = 100
+        let tab: u64 = 100
+        for d in [a.clone(), p.clone()] {
+            let ms = d.engine == .SqlServer
+            let nap = if ms { "WAITFOR DELAY '00:00:25'" } else { "SELECT pg_sleep(25)" }
+            let who = if ms { "SELECT @@SPID AS x" } else { "SELECT pg_backend_pid() AS x" }
+            std.sys.Stdio.eprintln("Changes from a tab: ${d.engine.name()}")
+            prepare(d, ["INSERT INTO goods VALUES (1, 10), (2, 20), (3, 30)"])
+
+            std.sys.Stdio.eprintln("  Automatic")
+            tab += 1; id += 1
+            change(r, id, tab, d, "INSERT INTO goods VALUES (4, 40);\nUPDATE goods SET price = 11 WHERE id = 1;\nSELECT price FROM goods WHERE id = 1", Way {})
+            let h = hear(r, id)
+            check(mut c, "commits everything, and it is there", state(h) == .Committed && one_value(d.conn_str, SUM) == "101" && h.tables[0].rows[0][0] == "11")
+            check(mut c, "counts each statement and the total", count(h) == .Exact(2) && h.messages.contains("Line 1: 1 row affected.") && h.messages.contains("Line 2: 1 row affected."))
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = 99 WHERE id = 1;\nDELETE FROM goods WHERE id = 4;\nUPDATE goods SET price = -1 WHERE id = 2;\nDELETE FROM goods WHERE id = 3", Way {})
+            h = hear(r, id)
+            check(mut c, "an error in the middle undoes everything", state(h) == .RolledBack && h.end.piece == 2 && h.end.line == 3 && one_value(d.conn_str, SUM) == "101" && one_value(d.conn_str, ROWS) == "4")
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = 99 WHERE id = 1;\n$nap;\nDELETE FROM goods WHERE id = 3", Way {})
+            pause(1200)
+            let _ = r.drop(id)
+            h = hear(r, id)
+            check(mut c, "stopping in the middle undoes everything", state(h) == .RolledBack && h.end.stopped && one_value(d.conn_str, SUM) == "101")
+            id += 1
+            change(r, id, tab, d, "SELECT * FROM goods", Way {})
+            h = hear(r, id)
+            check(mut c, "what only reads leaves nothing open", state(h) == .None && h.tables[0].rows.len() == 4)
+            id += 1
+            change(r, id, tab, d, "CREATE TABLE extra (x int);\nINSERT INTO extra VALUES (1), (2)", Way {})
+            h = hear(r, id)
+            check(mut c, "a new table is committed", state(h) == .Committed && one_value(d.conn_str, "SELECT count(*) FROM extra") == "2" && (h.end.change ?? bmsql.querier.Change { state: .None }).structure)
+
+            std.sys.Stdio.eprintln("  What isn't committed by itself")
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = price + 1", Way {})
+            h = hear(r, id)
+            check(mut c, "an UPDATE without WHERE waits, with its rows", state(h) == .Open && count(h) == .Exact(4) && (h.end.change ?? bmsql.querier.Change { state: .None }).risk == "UPDATE")
+            check(mut c, "nobody else sees it", one_value(if ms { "${d.conn_str}" } else { d.conn_str.clone() }, if ms { "SELECT sum(price) FROM goods WITH (READPAST)" } else { SUM }) != "105")
+            check(mut c, "rolled back, it is as it was", settle(r, tab, d, false).0 == .RolledBack && one_value(d.conn_str, SUM) == "101")
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = price + 1", Way {})
+            let _ = hear(r, id)
+            check(mut c, "committed, it stays", settle(r, tab, d, true).0 == .Committed && one_value(d.conn_str, SUM) == "105")
+            id += 1
+            change(r, id, tab, d, "TRUNCATE TABLE extra", Way {})
+            h = hear(r, id)
+            check(mut c, "TRUNCATE waits, without inventing how many", state(h) == .Open && count(h) == .Silent)
+            id += 1
+            change(r, id, tab, d, "DROP TABLE extra", Way { joins: true })
+            h = hear(r, id)
+            check(mut c, "and so does DROP", state(h) == .Open)
+            check(mut c, "both come back", settle(r, tab, d, false).0 == .RolledBack && one_value(d.conn_str, "SELECT count(*) FROM extra") == "2")
+
+            std.sys.Stdio.eprintln("  Manual")
+            tab += 1; id += 1
+            change(r, id, tab, d, "DELETE FROM goods WHERE id = 4", Way { manual: true })
+            h = hear(r, id)
+            check(mut c, "it waits", state(h) == .Open && count(h) == .Exact(1))
+            id += 1
+            change(r, id, tab, d, "SELECT count(*) AS n FROM goods", Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "a SELECT sees it, and it goes on waiting", h.tables[0].rows[0][0] == "3" && state(h) == .Open && count(h) == .Exact(1))
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = 50 WHERE id = 3", Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "another run adds its rows", state(h) == .Open && count(h) == .Exact(2))
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = 60 WHERE id = 3;\nUPDATE goods SET price = -5 WHERE id = 2", Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "one that fails only undoes itself", state(h) == .Open && h.end.error.len() > 0 && count(h) == .Exact(2))
+            id += 1
+            change(r, id, tab, d, "SELECT price FROM goods WHERE id = 3", Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "what came before is still pending", h.tables[0].rows[0][0] == "50")
+            id += 1
+            change(r, id, tab, d, "DELETE FROM goods WHERE id = 2;\n$nap", Way { manual: true, joins: true })
+            pause(1200)
+            let _ = r.drop(id)
+            h = hear(r, id)
+            check(mut c, "stopping one only undoes that one", state(h) == .Open && h.end.stopped)
+            check(mut c, "and the rest is committed", settle(r, tab, d, true).0 == .Committed && one_value(d.conn_str, ROWS) == "3" && one_value(d.conn_str, "SELECT price FROM goods WHERE id = 3") == "50" && one_value(d.conn_str, "SELECT count(*) FROM goods WHERE id = 2") == "1")
+
+            std.sys.Stdio.eprintln("  Time and connection")
+            let before = one_value(d.conn_str, SUM)
+            tab += 1; id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = 1 WHERE id = 1", Way { manual: true, wait_s: 2 })
+            h = hear(r, id)
+            let t0 = std.perf.now_ns()
+            let end = settled(r, tab, 20)
+            let took = (std.perf.now_ns() - t0) / 1_000_000
+            check(mut c, "goes back by itself after its time ($took ms)", state(h) == .Open && end.0 == .Expired && took > 1500 && took < 4000 && one_value(d.conn_str, SUM) == before)
+            id += 1
+            change(r, id, tab, d, "DELETE FROM goods", Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "what came late isn't run on its own", h.end.error.contains("wasn't run") && one_value(d.conn_str, SUM) == before)
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = 1 WHERE id = 1", Way { manual: true, wait_s: 3 })
+            let _ = hear(r, id)
+            pause(1800)
+            id += 1
+            change(r, id, tab, d, "SELECT 1 AS a", Way { manual: true, joins: true, wait_s: 3 })
+            let _ = hear(r, id)
+            pause(1800)
+            check(mut c, "each run starts the time again", settle(r, tab, d, false).0 == .RolledBack)
+
+            tab += 1; id += 1
+            change(r, id, tab, d, "$who;\nUPDATE goods SET price = 1 WHERE id = 1", Way { manual: true })
+            h = hear(r, id)
+            let _ = one_value(d.conn_str, if ms { "KILL ${h.tables[0].rows[0][0]}" } else { "SELECT pg_terminate_backend(${h.tables[0].rows[0][0]})" })
+            check(mut c, "a session killed while it waits: seen without asking, and undone", settled(r, tab, 30).0 == .Lost && one_value(d.conn_str, SUM) == before)
+            id += 1
+            change(r, id, tab, d, "$who;\nUPDATE goods SET price = 1 WHERE id = 1", Way { manual: true })
+            h = hear(r, id)
+            let _ = one_value(d.conn_str, if ms { "KILL ${h.tables[0].rows[0][0]}" } else { "SELECT pg_terminate_backend(${h.tables[0].rows[0][0]})" })
+            check(mut c, "killed just before committing: undone, not doubtful", settle(r, tab, d, true).0 == .Lost && one_value(d.conn_str, SUM) == before)
+            for sneaks in [false, true] {
+                if sneaks && !ms { continue }
+                id += 1
+                let cut = if ms { "\nGO\n" } else { ";\n" }
+                let last = if sneaks { "EXEC ('WAITFOR DELAY ''00:00:25'' ')" } else { nap.clone() }
+                change(r, id, tab, d, "$who${cut}UPDATE goods SET price = 1 WHERE id = 1$cut$last", Way {})
+                let mine = ""
+                let f0 = std.perf.now_ns()
+                while mine.len() == 0 && std.perf.now_ns() - f0 < 10_000_000_000 { pause(20); for x in r.take() { if x.found is .Part(part) { if part.table is .Some(tb) { mine = tb.rows[0][0].clone() } } } }
+                pause(500)
+                let _ = one_value(d.conn_str, if ms { "KILL $mine" } else { "SELECT pg_terminate_backend($mine)" })
+                h = hear(r, id)
+                check(mut c, if sneaks { "with code that isn't seen, it isn't claimed" } else { "a session killed during a run: undone" }, state(h) == (if sneaks { bmsql.transaction.State.Unknown } else { .Lost }) && one_value(d.conn_str, SUM) == before)
+            }
+
+            std.sys.Stdio.eprintln("  Rows")
+            tab += 1; id += 1
+            change(r, id, tab, d, if ms { "INSERT INTO goods OUTPUT inserted.id VALUES (31, 1), (32, 1), (33, 1), (34, 1), (35, 1), (36, 1), (37, 1)" } else { "INSERT INTO goods VALUES (31, 1), (32, 1), (33, 1), (34, 1), (35, 1), (36, 1), (37, 1) RETURNING id" }, Way {})
+            h = hear(r, id)
+            check(mut c, "the rows it returns are shown up to the limit, and all are inserted", state(h) == .Committed && h.tables[0].rows.len() == 5 && h.tables[0].truncated && count(h) == .Exact(7) && one_value(d.conn_str, "SELECT count(*) FROM goods WHERE id > 30") == "7")
+            id += 1
+            change(r, id, tab, d, "MERGE INTO goods USING (SELECT 31 AS k UNION SELECT 40) s ON goods.id = s.k WHEN MATCHED THEN UPDATE SET price = 2 WHEN NOT MATCHED THEN INSERT (id, price) VALUES (40, 2);\nDELETE FROM goods WHERE id > 30", Way {})
+            h = hear(r, id)
+            check(mut c, "MERGE", state(h) == .Committed && h.messages.contains("Line 1: 2 rows") && h.messages.contains("Line 2: 8 rows") && one_value(d.conn_str, ROWS) == "3")
+            prepare(d, if ms { ["CREATE TRIGGER noisy ON goods AFTER UPDATE AS BEGIN INSERT seen SELECT id FROM inserted; UPDATE seen SET x = 0; UPDATE seen SET x = 1 END"] } else { ["CREATE FUNCTION noisy() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN INSERT INTO seen VALUES (1), (2); RETURN NEW; END $$$$", "CREATE TRIGGER noisy AFTER UPDATE ON goods FOR EACH ROW EXECUTE FUNCTION noisy()"] })
+            id += 1
+            change(r, id, tab, d, "UPDATE goods SET price = price WHERE id < 3;\nUPDATE goods SET price = price WHERE id = 3", Way {})
+            h = hear(r, id)
+            check(mut c, "with a trigger, only its own", state(h) == .Committed && count(h) == .Exact(3) && h.messages.contains("Line 1: 2 rows") && one_value(d.conn_str, "SELECT count(*) FROM seen") != "0")
+            prepare(d, ["DROP TRIGGER noisy${if ms { "" } else { " ON goods" }}"])
+
+            std.sys.Stdio.eprintln("  A large result")
+            let many = if ms { "SELECT a.object_id AS x FROM sys.all_columns a CROSS JOIN sys.all_columns b" } else { "SELECT x FROM generate_series(1, 3000000) x" }
+            id += 1
+            change(r, id, tab, d, "${if ms { "SET XACT_ABORT ON;\n" } else { "" }}UPDATE goods SET price = 77 WHERE id = 1", Way { manual: true })
+            let _ = hear(r, id)
+            id += 1
+            change(r, id, tab, d, many, Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "looking at a large table doesn't touch what is pending (${h.end.ms} ms)", state(h) == .Open && h.tables[0].truncated && h.tables[0].rows.len() == 5)
+            check(mut c, "it is still there to commit", settle(r, tab, d, true).0 == .Committed && one_value(d.conn_str, "SELECT price FROM goods WHERE id = 1") == "77")
+
+            std.sys.Stdio.eprintln("  Locks")
+            id += 1
+            change(r, id, tab, d, if ms { "UPDATE goods SET price = price" } else { "TRUNCATE TABLE goods" }, Way {})
+            let _ = hear(r, id)
+            let (found, waited) = look(d, .Rows { schema: if ms { "dbo" } else { "public" }, name: "goods", limit: 10 }, 30)
+            check(mut c, "reading the table from another connection says why it can't ($waited ms)", waited < 15000 && (if found is .Failed(m) { m.contains("Another transaction has this locked") } else { false }))
+            check(mut c, "and afterwards everything is there", settle(r, tab, d, false).0 == .RolledBack && one_value(d.conn_str, ROWS) == "3")
+
+            std.sys.Stdio.eprintln("  A closed tab")
+            id += 1
+            change(r, id, tab, d, "DELETE FROM goods", Way {})
+            let _ = hear(r, id)
+            r.leave(tab, 0)
+            pause(800)
+            check(mut c, "what it had pending is undone", one_value(d.conn_str, ROWS) == "3")
+        }
+
+        std.sys.Stdio.eprintln("Changes from a tab: only SQL Server")
+        tab += 1
+        for x in [("EXEC sneaky", "70, 71", 2u64), ("EXEC again", "72, 73", 1), ("DECLARE @s nvarchar(99) = 'INSERT goods VALUES (77, 77); COM' + 'MIT'; EXEC (@s)", "77", 1), ("EXEC regret", "74, 75", 1)] {
+            id += 1
+            change(r, id, tab, a, x.0, Way { manual: true })
+            let h = hear(r, id)
+            let left = one_value(a.conn_str, "SELECT COUNT(*) FROM goods WHERE id IN (${x.1})")
+            check(mut c, "${x.0}: it isn't claimed either way, and $left stayed", state(h) == .Unknown && left == "${x.2}")
+            let _ = one_value(a.conn_str, "DELETE goods WHERE id > 60")
+        }
+        id += 1
+        change(r, id, tab, a, "EXEC nested", Way { manual: true })
+        let h = hear(r, id)
+        check(mut c, "a BEGIN left open by a procedure is an error, and doesn't fool the ROLLBACK", state(h) == .RolledBack && one_value(a.conn_str, "SELECT COUNT(*) FROM goods WHERE id = 76") == "0")
+        id += 1
+        change(r, id, tab, a, "UPDATE goods SET price = 9 WHERE id = 1", Way { manual: true })
+        let _ = hear(r, id)
+        id += 1
+        change(r, id, tab, a, "EXEC nested", Way { manual: true, joins: true })
+        h = hear(r, id)
+        check(mut c, "nor the COMMIT of what came before", state(h) == .Open && settle(r, tab, a, true).0 == .Committed && one_value(a.conn_str, "SELECT COUNT(*) FROM goods WHERE id = 76") == "0" && one_value(a.conn_str, "SELECT price FROM goods WHERE id = 1") == "9")
+        id += 1
+        change(r, id, tab, a, "EXEC fine", Way {})
+        h = hear(r, id)
+        check(mut c, "the rows of a procedure say that they are of all it did", state(h) == .Committed && count(h) == .Rough(3))
+        id += 1
+        change(r, id, tab, a, "SET NOCOUNT ON;\nUPDATE goods SET price = 5 WHERE id = 1", Way {})
+        h = hear(r, id)
+        check(mut c, "with NOCOUNT it says that it wasn't told", state(h) == .Committed && count(h) == .Silent && one_value(a.conn_str, "SELECT price FROM goods WHERE id = 1") == "5")
+        id += 1
+        change(r, id, tab, a, "UPDATE goods SET price = 6 WHERE id = 1", Way { manual: true })
+        let _ = hear(r, id)
+        id += 1
+        change(r, id, tab, a, "SET XACT_ABORT ON;\nUPDATE goods SET price = 7 WHERE id = 1;\nSELECT 1/0 AS x", Way { manual: true, joins: true })
+        h = hear(r, id)
+        check(mut c, "when the server undoes the whole transaction, it says so", state(h) == .RolledBack && one_value(a.conn_str, "SELECT price FROM goods WHERE id = 1") == "5")
+        prepare(a, ["CREATE TRIGGER stops ON goods AFTER DELETE AS BEGIN ROLLBACK; INSERT seen VALUES (99) END"])
+        id += 1
+        change(r, id, tab, a, "DELETE goods WHERE id = 1", Way {})
+        h = hear(r, id)
+        check(mut c, "a trigger that ends the transaction and goes on writing isn't given as undone", state(h) == .Unknown && one_value(a.conn_str, "SELECT COUNT(*) FROM seen WHERE x = 99") == "1")
+        prepare(a, ["DROP TRIGGER stops"])
+        for x in ["BEGIN TRAN", "COMMIT", "SET IMPLICIT_TRANSACTIONS ON", "CREATE DATABASE x", "ALTER DATABASE x SET READ_ONLY"] { check(mut c, "$x isn't sent", is_barred(a, x)) }
+
+        std.sys.Stdio.eprintln("Changes from a tab: only PostgreSQL")
+        tab += 1; id += 1
+        change(r, id, tab, p, "UPDATE goods SET price = 8 WHERE id = 1", Way { manual: true })
+        let _ = hear(r, id)
+        for x in ["CALL sneaky()", "DO $$$$ BEGIN DELETE FROM goods; COMMIT; END $$$$"] {
+            id += 1
+            change(r, id, tab, p, x, Way { manual: true, joins: true })
+            h = hear(r, id)
+            check(mut c, "the server refuses a COMMIT inside, and what came before is still pending", state(h) == .Open && h.end.error.len() > 0)
+        }
+        check(mut c, "nothing of that remained, and the rest did", settle(r, tab, p, true).0 == .Committed && one_value(p.conn_str, "SELECT count(*) FROM goods WHERE id > 60") == "0" && one_value(p.conn_str, "SELECT price FROM goods WHERE id = 1") == "8")
+        id += 1
+        change(r, id, tab, p, "INSERT INTO late VALUES (1), (1)", Way {})
+        h = hear(r, id)
+        check(mut c, "a COMMIT that the server refuses is undone, with its reason", state(h) == .RolledBack && h.end.error.contains("duplicate key") && one_value(p.conn_str, "SELECT count(*) FROM late") == "0")
+        id += 1
+        change(r, id, tab, p, "SELECT add_good(n) FROM generate_series(80, 99) n", Way {})
+        h = hear(r, id)
+        check(mut c, "a function that writes does it in every row, not only in the ones shown", state(h) == .Committed && h.tables[0].rows.len() == 5 && one_value(p.conn_str, "SELECT count(*) FROM goods WHERE id >= 80") == "20")
+        id += 1
+        change(r, id, tab, p, "WITH gone AS (DELETE FROM goods WHERE id >= 80 RETURNING id) SELECT count(*) FROM gone", Way {})
+        h = hear(r, id)
+        check(mut c, "a change inside WITH", state(h) == .Committed && h.tables[0].rows[0][0] == "20" && count(h) == .Silent && one_value(p.conn_str, "SELECT count(*) FROM goods WHERE id >= 80") == "0")
+        prepare(p, ["CREATE FUNCTION crawl() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN PERFORM pg_sleep(3); RETURN NULL; END $$$$", "CREATE CONSTRAINT TRIGGER crawl AFTER INSERT ON seen DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION crawl()"])
+        id += 1
+        change(r, id, tab, p, "SELECT pg_backend_pid() AS x;\nINSERT INTO seen VALUES (500)", Way { manual: true })
+        h = hear(r, id)
+        r.ask(bmsql.reader.Job { id: 9_100_000, server: 9001, engine: p.engine, conn_str: p.conn_str.clone(), what: .Settle { tab, commits: true }, limit_s: 0 })
+        pause(1000)
+        let _ = one_value(p.conn_str, "SELECT pg_terminate_backend(${h.tables[0].rows[0][0]})")
+        check(mut c, "a connection lost while committing leaves it in doubt", settled(r, tab, 40).0 == .Unknown)
+        for x in ["COMMIT", "SAVEPOINT x", "VACUUM", "CREATE INDEX CONCURRENTLY i ON goods (price)"] { check(mut c, "$x isn't sent", is_barred(p, x)) }
+        r.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.reader.Reader.close(move r)
+    prepare(a, ["DROP TABLE goods, seen, extra", "DROP PROCEDURE sneaky, again, regret, nested, fine"])
+    prepare(p, ["DROP TABLE goods, seen, extra, late", "DROP PROCEDURE sneaky", "DROP FUNCTION noisy, add_good, crawl"])
+    check(mut c, "left as they were", contents_of(a).entries.len() == 1 && contents_of(p).entries.len() == 1)
+}

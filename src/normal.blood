@@ -1,0 +1,138 @@
+/// Reduces a definition to what matters when comparing it. What is shown never goes through here.
+namespace bmsql.sql
+
+/// What the comparison of structures leaves aside.
+@derive(Copy, std.Eq, std.Json) pub struct Ignore { pub spaces: bool = true, pub names: bool = true, pub comments: bool = false }
+
+/// What a piece of SQL ends in: it decides whether the blanks next to it mean something.
+@derive(Copy, Eq) priv enum Edge { Start, Word, Quoted, Operator, Separator, Other }
+
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn is_operator(b: u8) -> bool { b == '+' || b == '-' || b == '*' || b == '/' || b == '<' || b == '>' || b == '=' || b == '~' || b == '!' || b == '%' || b == '^' || b == '&' || b == '|' || b == ':' || b == '?' }
+
+/// `a = b` is the same as `a=b`, but `N 'x'` isn't `N'x'` and `> =` isn't always `>=`. In doubt, the blank counts.
+priv fn blank_matters(a: Edge, b: Edge) -> bool {
+    if a == .Start || a == .Separator || b == .Separator { return false }
+    let joins = (a == .Operator && (b == .Word || b == .Quoted)) || (b == .Operator && (a == .Word || a == .Quoted))
+    !joins
+}
+
+/// If a comment starts at `i`, returns where it ends; otherwise returns `i`.
+priv fn comment_end(s: str, i: u64, engine: Engine) -> u64 {
+    let b = s.byte(i)
+    if b != '-' && b != '/' && b != '#' { return i }
+    if engine == .MySql {
+        // MySQL doesn't nest comments, and `--` needs a blank after it.
+        if b == '-' && i + 2 < s.len() && !is_blank_byte(s.byte(i + 2)) { return i }
+        if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' { return std.num.min((s.find_from("*/", i + 2) ?? s.len()) + 2, s.len()) }
+    }
+    opaque(s, i, engine)
+}
+
+/// Adds a piece that may span several lines, each one to its own.
+priv fn put(mut out: Vec<str>, mut line: str, t: str) {
+    let start: u64 = 0
+    while start < t.len() {
+        let end = t.find_from("\n", start) ?? t.len()
+        if end >= t.len() { line.push(t[start..]); return }
+        line.push(t[start..end + 1])
+        out.push(std.mem.take(mut line))
+        start = end + 1
+    }
+}
+
+/// Without repeated blanks; the line breaks stay, so that each line keeps its place.
+priv fn squeezed(t: str) -> str {
+    let out = ""
+    for l in t.split("\n") {
+        if out.len() > 0 { out.push("\n") }
+        let first = true
+        for w in l.replace("\t", " ").replace("\r", " ").split(" ") {
+            if w.len() == 0 { continue }
+            if !first { out.push(" ") }
+            out.push(w)
+            first = false
+        }
+    }
+    out
+}
+
+/// What each line of `s` says once the ignored things are removed. Two texts are equal if all their lines, joined, are.
+/// `tag` is the mark that surrounds the body of a PostgreSQL function written in SQL: inside there is code, not a text.
+/// With `fold`, names in upper and lower case are the same.
+pub fn normal(s: str, engine: Engine, ignore: Ignore, tag: str, fold: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let last: Edge = .Start
+    let gap = false
+    // A comment was removed from this line.
+    let removed = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' { i += 1; continue }
+        if b == '\n' {
+            if !ignore.spaces {
+                if removed { line = std.text.trim_end(line) }
+                if !removed || line.len() > 0 { line.push("\n") }
+            }
+            out.push(std.mem.take(mut line))
+            gap = true
+            removed = false
+            i += 1
+            continue
+        }
+        if is_blank_byte(b) {
+            if ignore.spaces { gap = true } else { line.push(s[i..i + 1]) }
+            i += 1
+            continue
+        }
+        let end = comment_end(s, i, engine)
+        if end > i {
+            // These comments are orders for the engine.
+            let order = b == '/' && i + 2 < s.len() && (s.byte(i + 2) == '!' || s.byte(i + 2) == '+')
+            if ignore.comments && !order {
+                for k in i..end { if s.byte(k) == '\n' { out.push(std.mem.take(mut line)) } }
+                // It separates words, as in `a/**/b`.
+                if !ignore.spaces && line.len() > 0 && end < s.len() { if !is_blank_byte(s.byte(end)) { line.push(" ") } }
+                gap = true
+                removed = true
+            } else {
+                if ignore.spaces {
+                    if gap && last != .Start { line.push(" ") }
+                    put(mut out, mut line, squeezed(s[i..end]))
+                    // What follows a `--` comment on its own line isn't part of it.
+                    if b != '/' { line.push("\n") }
+                } else { put(mut out, mut line, s[i..end]) }
+                gap = false
+                last = .Other
+            }
+            i = end
+            continue
+        }
+        let edge: Edge = .Other
+        let folds = fold
+        if b == '$' && tag.len() > 0 && std.text.matches_at(s, i, tag) {
+            end = i + tag.len()
+            edge = .Separator
+        } else {
+            end = if b == '-' || b == '/' || b == '#' { i } else { opaque(s, i, engine) }
+            if end > i { edge = .Quoted; folds = fold && (b == '[' || b == '`') }
+            else if is_word_byte(b) {
+                while end < s.len() && is_word_byte(s.byte(end)) { end += 1 }
+                edge = .Word
+            } else {
+                end = i + 1
+                if is_operator(b) { edge = .Operator } else if b == '(' || b == ')' || b == ',' || b == ';' { edge = .Separator }
+            }
+        }
+        if ignore.spaces && gap && blank_matters(last, edge) { line.push(" ") }
+        if folds { put(mut out, mut line, std.text.lower(s[i..end])) } else { put(mut out, mut line, s[i..end]) }
+        gap = false
+        last = edge
+        i = end
+    }
+    out.push(line)
+    out
+}

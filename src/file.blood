@@ -34,9 +34,12 @@ pub fn read(path: str, lang: bmsql.lang.Lang) -> str needs { std.sys.Fs } fails 
 }
 
 /// Saves with the encoding the file already had. A new one goes in UTF-8, with a mark if it has accents: SSMS needs it.
-pub fn save(path: str, sql: str, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
-    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    let old: Vec<u8> = if exists { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } } } else { [] }
+pub fn save(path: str, sql: str, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } { save_like(path, sql, path, lang)? }
+
+/// Saves with the encoding of another file, which is the one it comes from.
+pub fn save_like(path: str, sql: str, model: str, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(model) catch { std.sys.IoError { .. } => false }
+    let old: Vec<u8> = if exists { std.sys.Fs.read(model) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $model", "No se pudo leer $model") } } } else { [] }
     std.sys.Fs.write_atomic(path, encode_like(sql, old)) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't save $path", "No se pudo guardar $path") } }
 }
 

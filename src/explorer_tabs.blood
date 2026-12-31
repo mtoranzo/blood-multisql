@@ -1,0 +1,420 @@
+/// Tabs of the explorer: detail of a server, a database or an object.
+namespace bmsql.window
+
+const PAGE_HEAD: f32 = 42.0
+const FACTS_H: f32 = 54.0
+const SECTIONS_H: f32 = 34.0
+const DATA_BAR: f32 = 38.0
+
+fn State.page_name(s: State, p: Page) -> str { if s.query_of(p) is .Some(q) { "${s.x.queries[q].title()}${if s.x.queries[q].unsaved() { "*" } else { "" }}${if s.x.queries[q].pending() { " •" } else { "" }}" } else if p.spot.item is .Some(x) { bmsql.catalog.short_name(s.engine_of(p.spot.server), x.schema, x.parent, x.name) } else if p.spot.db.len() > 0 { p.spot.db.clone() } else { s.server_name(p.spot.server) } }
+
+/// Server and database of a spot.
+fn State.full_name(s: State, spot: bmsql.explore.Spot) -> str { if spot.db.len() > 0 { "${s.server_name(spot.server)}.${spot.db}" } else { s.server_name(spot.server) } }
+
+/// Where a tab is: its own place, or the database of its query.
+fn State.page_spot(s: State, p: Page) -> bmsql.explore.Spot { if s.query_of(p) is .Some(q) { s.x.queries[q].spot() } else { p.spot.clone() } }
+
+fn State.environment_of(s: State, server: u64) -> bmsql.config.Environment { if s.cfg.server(server) is .Some(x) { x.environment } else { .Production } }
+
+priv fn pages(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
+    panel(mut v, t, "pages", w, height) { mut v =>
+        strip(mut v, t, "tabs", STRIP) { mut v => page_tabs(s, t, mut v, w - 18.0) }
+        rule(mut v, t, "r")
+        if s.x.page >= s.x.pages.len() { empty_state(mut v, t, t.lang.tr("Choose a table or a database in the tree and open its detail with a right click, or from Properties. With + you write a query.", "Elegí una tabla o una base del árbol y abrí su detalle con clic derecho, o desde Propiedades. Con + escribís una consulta."), w); return }
+        let p = s.x.pages[s.x.page]
+        if s.query_of(p) is .Some(q) { query_page(s, t, mut v, q, w - 2.0); return }
+        let free = height - STRIP - 1.0 - PAGE_HEAD - 3.0
+        page_head(s, t, mut v, p, w - 2.0)
+        rule(mut v, t, "r1")
+        match p.kind {
+            .Server => server_page(s, t, mut v, p, w - 2.0, free)
+            .Database => database_page(s, t, mut v, p, w - 2.0, free)
+            .Object => object_page(s, t, mut v, p, w - 2.0, free)
+            .Query => {}
+        }
+    }
+}
+
+priv fn page_tabs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
+    let n = s.x.pages.len()
+    let close = t.lang.tr("Close", "Cerrar")
+    // An icon less than what `button_width` counts.
+    let open = t.lang.tr("Open .sql…", "Abrir .sql…")
+    let taken = 33.0 + button_width(mut v, open) - 23.0 + 5.0 + (if n > 0 { button_width(mut v, close) - 23.0 + 5.0 } else { 0.0 }) + (if s.with_properties() { 0.0 } else { button_width(mut v, panel_name(.Properties, t.lang)) + button_width(mut v, panel_name(.History, t.lang)) - 46.0 + 10.0 })
+    let widths: Vec<f32> = []
+    let total: f32 = 0.0
+    for p in s.x.pages { let a = std.num.min(v.measure_text(s.page_name(p), ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 44.0, 210.0); widths.push(a); total += a + 2.0 }
+    let crowded = total > w - taken
+    let free = w - taken - (if crowded { 74.0 } else { 0.0 })
+    // The current one is always seen.
+    let start: u64 = 0
+    if crowded {
+        let used: f32 = 0.0
+        start = s.x.page + 1
+        while start > 0 { if used + widths[start - 1] + 2.0 > free && start <= s.x.page { break }; used += widths[start - 1] + 2.0; start -= 1 }
+    }
+    let used: f32 = 0.0
+    let end = start
+    while end < n { if used + widths[end] > free && end > start { break }; used += widths[end] + 2.0; end += 1 }
+    v.row("list", ui.Box { w: fixed(used), h: fixed(STRIP), gap: 2.0 }) { mut v => for i in start..end { page_tab(s, t, mut v, i, widths[i]) } }
+    button_of(mut v, t, "new", "", t.lang.tr("New query", "Nueva consulta"), "plus", .Flat, true, 28.0, .Query(.New(s.current_db())))
+    button_of(mut v, t, "open", open, t.lang.tr("Open .sql files (Ctrl+O)", "Abrir archivos .sql (Ctrl+O)"), "", .Flat, true, 30.0, .Query(.Open))
+    v.space()
+    if crowded {
+        button_of(mut v, t, "before", "‹", t.lang.tr("Previous tab", "Pestaña anterior"), "", .Flat, s.x.page > 0, 28.0, .Explore(.Page(std.num.max(s.x.page, 1) - 1)))
+        button_of(mut v, t, "after", "›", t.lang.tr("Next tab", "Pestaña siguiente"), "", .Flat, s.x.page + 1 < n, 28.0, .Explore(.Page(s.x.page + 1)))
+    }
+    if n > 0 { button(mut v, t, "close", close, "", .Flat, true, .Explore(.PageClose(s.x.page))) }
+    if !s.with_properties() { for p in [Panel.Properties, .History] { button(mut v, t, "show ${panel_name(p, .En)}", panel_name(p, t.lang), "", .Flat, true, .Reuse(.Panel(p))) } }
+}
+
+priv fn page_tab(s: State, t: Theme, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let p = s.x.pages[i]
+    let selected = i == s.x.page
+    let name = s.page_name(p)
+    v.stack_at("p", i, ui.Box { w: fixed(w), h: fixed(STRIP) }) { mut v =>
+        let id = v.scope_id().child("b")
+        let f = ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        let st = v.style(ui.Style { bg: .Some(if selected { t.pane } else { ui.Color.clear() }), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, pad: ui.Insets { top: center_pad(STRIP), left: 11.0, right: 0.0, bottom: center_pad(STRIP) }, focus_for: id })
+        v.button_box("b", fitted(mut v, name, f, w - 40.0), .Fill, .Fill, st, .Explore(.Page(i)))
+        let spot = s.page_spot(p)
+        v.describe_label(if spot.server == 0 { name.clone() } else { "$name, ${s.full_name(spot)}, ${s.environment_of(spot.server).name(t.lang)}" })
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("top", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            let bar = v.style(ui.Style { bg: .Some(if spot.server == 0 { t.line } else { environment_color(t, s.environment_of(spot.server)) }) })
+            v.rect("r", ui.Box { w: fixed(w), h: fixed(3.0), style: bar })
+        }
+        if selected { underline(mut v, t, w, STRIP) }
+        let right = v.style(ui.Style { pad: ui.Insets { right: 4.0, left: 0.0, top: 0.0, bottom: 0.0 } })
+        v.row("x", ui.Box { h: .Fill, align: .Center, style: right }) { mut v => v.space(); button_of(mut v, t, "b", "", t.lang.tr("Close $name", "Cerrar $name"), "xmark", .Flat, true, 22.0, .Explore(.PageClose(i))) }
+    }
+    v.on_input { move e => match e.kind { .Down { button, .. } => if button == .Middle { .Send(.Explore(.PageClose(i))) } else { .Pass }, _ => .Pass } }
+}
+
+/// Where the tab is, with the color and the word of its environment.
+priv fn page_head(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32) {
+    let e = s.environment_of(p.spot.server)
+    v.row("head", ui.Box { h: fixed(PAGE_HEAD), align: .Center, gap: 8.0 }) { mut v =>
+        let rail = v.style(ui.Style { bg: .Some(environment_color(t, e)) })
+        v.rect("rail", ui.Box { w: fixed(3.0), h: fixed(PAGE_HEAD), style: rail })
+        let compare = if w > 620.0 { t.lang.tr("Compare with other databases", "Comparar con otras bases") } else { t.lang.tr("Compare", "Comparar") }
+        let refresh = t.lang.tr("Refresh", "Actualizar")
+        let query = t.lang.tr("Query", "Consulta")
+        let queried = if p.spot.item is .Some(x) { x.kind == .Table || x.kind == .View } else { false }
+        let f = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        let version = if p.kind == .Server { if s.host(p.spot.server) is .Some(h) { s.x.hosts[h].version.clone() } else { "" } } else { "" }
+        let taken = v.measure_text(e.name(t.lang), f) + 20.0 + (if p.kind == .Server { v.measure_text(version, f) } else { button_width(mut v, compare) - 23.0 }) + button_width(mut v, refresh) - 23.0 + (if queried { button_width(mut v, query) - 23.0 + 8.0 } else { 0.0 }) + 3.0 + 8.0 * 6.0
+        let name = s.full_name(p.spot)
+        cell(mut v, "n", name, std.num.min(v.measure_text(name, f) + 1.0, std.num.max(w - taken, 60.0)), t.ink, ui.FACE_SEMIBOLD, false)
+        v.describe_heading()
+        pill(mut v, t, "p", e)
+        if version.len() > 0 { text(mut v, "v", version, t.dim) }
+        v.space()
+        button(mut v, t, "refresh", refresh, "", .Flat, true, .Explore(.Refresh(p.spot.clone())))
+        if queried { button(mut v, t, "query", query, "", .Plain, true, .Query(.New(p.spot.clone()))) }
+        if p.kind != .Server { button(mut v, t, "compare", compare, "", .Plain, true, .CompareSpot(p.spot.clone())) }
+        v.spacer("e", fixed(1.0), fixed(1.0))
+    }
+}
+
+/// Values in large, each one with its name.
+priv fn figures(mut v: ui.View<Msg>, t: Theme, l: Vec<(str, str, bool)>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("figures", ui.Box { h: fixed(FACTS_H), align: .Center, gap: 24.0, style: st }) { mut v =>
+        for i in 0..l.len() {
+            v.col_at("f", i, ui.Box { w: .Hug, h: fixed(42.0) }) { mut v =>
+                text(mut v, "n", l[i].0, t.dim)
+                text_of(mut v, "v", l[i].1, if l[i].2 { t.warn } else { t.ink }, if l[i].1.len() > 14 { 14.0 } else { 17.0 }, ui.FACE_SEMIBOLD)
+            }
+        }
+    }
+}
+
+/// Notice in a tab: what couldn't be read, over what there was.
+priv fn page_problem(mut v: ui.View<Msg>, t: Theme, reason: str, w: f32) -> f32 {
+    if reason.len() == 0 { return 0.0 }
+    let height = std.num.min(wrap_text(reason, std.num.max((w - 24.0) / 6.6, 12.0).to_u64()).len(), 4).to_f32() * 20.0 + 12.0
+    let st = v.style(ui.Style { bg: .Some(t.errb), pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
+    v.col("problem", ui.Box { h: fixed(height), style: st }) { mut v => paragraph(mut v, t.err, "p", reason, w - 24.0); v.describe_live_polite() }
+    height
+}
+
+priv struct Column { title: str, w: f32, right: bool = false }
+
+/// Cells of a row, from the column `start`. Without `row` they are the titles.
+priv fn grid_line(mut v: ui.View<Msg>, t: Theme, columns: Vec<Column>, start: u64, w: f32, row: Option<u64>, at: (u64, u64) -> (str, bool)) {
+    let x: f32 = 0.0
+    for k in start..columns.len() {
+        if x > w { break }
+        let c = columns[k]
+        let (tx, caution) = if row is .Some(i) { at(i, k) } else { (c.title.clone(), false) }
+        let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+        v.row("c$k", ui.Box { w: fixed(c.w), h: fixed(23.0), align: .Center, style: pad }) { mut v =>
+            cell(mut v, "t", tx, c.w - 17.0, if caution { t.warn } else if !(row is .None) && tx == "NULL" { t.dim } else { t.ink }, if row is .None { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, c.right)
+            v.space()
+            edge(mut v, t, "r", 23.0)
+        }
+        x += c.w
+    }
+}
+
+/// First column that is seen when what doesn't fit has moved `side`. Columns move one at a time.
+fn first_column(columns: Vec<Column>, side: f32, w: f32) -> u64 {
+    let total: f32 = 14.0
+    for c in columns { total += c.w }
+    let limit = std.num.max(total - w, 0.0)
+    let start: u64 = 0
+    let to_skip = std.num.min(side, limit)
+    while start + 1 < columns.len() && to_skip >= columns[start].w { to_skip -= columns[start].w; start += 1 }
+    if total > w && side >= limit {
+        // At the end, the last column is seen whole.
+        let x: f32 = 14.0
+        start = columns.len()
+        while start > 0 { if x + columns[start - 1].w > w && start < columns.len() { break }; x += columns[start - 1].w; start -= 1 }
+    }
+    start
+}
+
+/// Table of any size. `at` gives the text of each cell and whether it is a warning.
+priv fn grid(mut v: ui.View<Msg>, s: State, t: Theme, columns: Vec<Column>, n: u64, w: f32, height: f32, at: (u64, u64) -> (str, bool)) {
+    let total: f32 = 14.0
+    for c in columns { total += c.w }
+    let overflows = total > w
+    let start = first_column(columns, s.side[R_PAGE], w)
+    let header = v.style(ui.Style { bg: .Some(t.sub) })
+    v.row("header", ui.Box { h: fixed(26.0), align: .Center, style: header }) { mut v => grid_line(mut v, t, columns, start, w, .None, at) }
+    rule(mut v, t, "rh")
+    scroller(mut v, t, "rows", s, R_PAGE, n, height - 27.0 - (if overflows { 12.0 } else { 0.0 }), 24.0) { mut v, i =>
+        let st = v.style(ui.Style { bg: .Some(t.pane), hover_bg: .Some(t.hov) })
+        v.col_at("f", i, ui.Box { h: fixed(24.0), style: st }) { mut v =>
+            v.row("c", ui.Box { h: fixed(23.0), align: .Center }) { mut v => grid_line(mut v, t, columns, start, w, .Some(i), at) }
+            rule(mut v, t, "r")
+        }
+    }
+    if overflows { hbar(mut v, t, s, R_PAGE, total, w) }
+}
+
+/// Width of a column of names, which grows with the window.
+priv fn name_width(w: f32, others: f32) -> f32 { clamp(w - others - 14.0, 160.0, 420.0) }
+
+priv fn server_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, height: f32) {
+    let .Some(k) = s.host(p.spot.server) else { return }
+    let h = s.x.hosts[k]
+    let used = page_problem(mut v, t, h.error, w)
+    if !h.read { if h.error.len() == 0 { empty_state(mut v, t, t.lang.tr("Reading the databases…", "Leyendo las bases…"), w) }; return }
+    let (n, kb, old) = bmsql.explore.totals(h)
+    // Without the permission, the number would be of only some of them.
+    let (all, waiting) = if p.sessions is .Some(x) { if x.partial { ("–", 0u64) } else { ("${x.list.len()}", bmsql.sessions.blocked(x.list)) } } else { ("–", 0u64) }
+    let held = if all == "–" { "–" } else { "$waiting" }
+    figures(mut v, t, [(t.lang.tr("Databases", "Bases"), "$n", false), (t.lang.tr("Space used", "Espacio usado"), bmsql.explore.kb_text(kb, t.lang), false), (t.lang.tr("No backup in 48 h", "Sin backup en 48 h"), if old is .Some(x) { "$x" } else { unavailable(t) }, (old ?? 0) > 0), (t.lang.tr("Sessions", "Sesiones"), all, false), (t.lang.tr("Blocked", "Bloqueadas"), held, waiting > 0)])
+    rule(mut v, t, "rf")
+    section_tabs(t, mut v, [t.lang.tr("Databases", "Bases"), t.lang.tr("Sessions", "Sesiones")], std.num.min(p.section, 1))
+    rule(mut v, t, "rs")
+    let free = height - FACTS_H - 1.0 - SECTIONS_H - 1.0 - used
+    if p.section == 1 { sessions_page(s, t, mut v, p, w, free); return }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..h.places.len() { if !h.places[i].absent { order.push((h.places[i].kb ?? 0, i)) } }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+    let columns: Vec<Column> = [Column { title: t.lang.tr("Database", "Base"), w: name_width(w, 78.0 * 2.0 + 138.0) }, Column { title: t.lang.tr("Size", "Tamaño"), w: 78.0, right: true }, Column { title: t.lang.tr("Log", "Registro"), w: 78.0, right: true }, Column { title: t.lang.tr("Last backup", "Último backup"), w: 138.0 }]
+    grid(mut v, s, t, columns, order.len(), w, free) { i, c =>
+        let d = h.places[order[i].1]
+        match c {
+            0 => (d.name.clone(), false)
+            1 => (short_size(t, d.kb), false)
+            2 => (short_size(t, d.log_kb), false)
+            _ => (bmsql.explore.backup_text(d.backup, t.lang), bmsql.explore.stale(d.backup))
+        }
+    }
+}
+
+/// Sessions of the server, with the ones that hold up others first.
+priv fn sessions_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, height: f32) {
+    let used = page_problem(mut v, t, p.error, w)
+    let .Some(x) = p.sessions else { if p.error.len() == 0 { empty_state(mut v, t, t.lang.tr("Reading the sessions…", "Leyendo las sesiones…"), w) }; return }
+    let when = if p.ticket != 0 { t.lang.tr("Reading the sessions…", "Leyendo las sesiones…") } else { t.lang.tr("Read at ${p.at}.", "Leído a las ${p.at}.") }
+    let notes: Vec<str> = []
+    if x.partial { notes.push(if s.engine_of(p.spot.server) == .Postgres { t.lang.tr("Your user's permission doesn't let it see what the sessions of others do.", "El permiso de tu usuario no deja ver qué hacen las sesiones de otros.") } else { t.lang.tr("Your user's permission only lets it see its own sessions.", "El permiso de tu usuario solo deja ver sus propias sesiones.") }) }
+    if x.list.len() >= bmsql.sessions.MOST { let n = bmsql.explore.thousands(bmsql.sessions.MOST, t.lang); notes.push(t.lang.tr("Only the first $n are shown.", "Se muestran las primeras $n.")) }
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("read", ui.Box { h: fixed(26.0), align: .Center, gap: 8.0, style: bar }) { mut v => text(mut v, "n", when, t.dim); v.describe_live_polite() }
+    let limits = std.text.join(notes, " ")
+    let limits_h = if notes.len() == 0 { 0.0 } else { std.num.min(wrap_text(limits, std.num.max((w - 24.0) / 6.6, 12.0).to_u64()).len(), 4).to_f32() * 20.0 + 6.0 }
+    if limits_h > 0.0 { let st = v.style(ui.Style { pad: ui.Insets { top: 0.0, left: 12.0, right: 12.0, bottom: 6.0 } }); v.col("limits", ui.Box { h: fixed(limits_h), style: st }) { mut v => paragraph(mut v, t.warn, "p", limits, w - 24.0) } }
+    rule(mut v, t, "rn")
+    if x.list.len() == 0 { empty_state(mut v, t, t.lang.tr("There are no other sessions.", "No hay otras sesiones."), w); return }
+    let columns: Vec<Column> = [Column { title: t.lang.tr("Session", "Sesión"), w: 180.0 }, Column { title: t.lang.tr("User", "Usuario"), w: 130.0 }, Column { title: t.lang.tr("Database", "Base"), w: 130.0 }, Column { title: t.lang.tr("State", "Estado"), w: 140.0 }, Column { title: t.lang.tr("Time", "Tiempo"), w: 90.0, right: true }, Column { title: t.lang.tr("Blocking", "Bloqueo"), w: 170.0 }, Column { title: t.lang.tr("Statement", "Sentencia"), w: std.num.max(w - 840.0 - 14.0, 420.0) }]
+    grid(mut v, s, t, columns, x.lines.len(), w, height - 27.0 - limits_h - used) { i, k =>
+        let l = x.lines[i]
+        let y = x.list[l.session]
+        let blocks = y.by.len() > 0 || l.blocks > 0
+        match k {
+            0 => ("${"    ".repeat(std.num.min(l.level, 8))}${y.id}${if y.own { t.lang.tr(" · this application", " · esta aplicación") } else { "" }}", blocks)
+            1 => (y.user.clone(), false)
+            2 => (y.db.clone(), false)
+            3 => (y.doing.text(t.lang), blocks)
+            4 => (if y.ms is .Some(ms) { seconds(ms, t.lang) } else { "–" }, false)
+            5 => (bmsql.sessions.blocking_text(y, l, t.lang), blocks)
+            _ => (glimpse(y.sql), false)
+        }
+    }
+}
+
+priv fn database_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, height: f32) {
+    let .Some(d) = s.place(p.spot) else { return }
+    let used = page_problem(mut v, t, d.error, w)
+    let .Some(c) = d.contents else { if d.error.len() == 0 { empty_state(mut v, t, t.lang.tr("Reading the database…", "Leyendo la base…"), w) }; return }
+    let tables: Vec<u64> = []
+    for i in d.by_size { if c.entries[i].kind == .Table { tables.push(i) } }
+    figures(mut v, t, [(t.lang.tr("Size", "Tamaño"), size_or(t, d.kb), false), (t.lang.tr("Log", "Registro"), size_or(t, d.log_kb), false), (t.lang.tr("Last backup", "Último backup"), bmsql.explore.backup_text(d.backup, t.lang), bmsql.explore.stale(d.backup)), (t.lang.tr("Tables", "Tablas"), bmsql.explore.thousands(tables.len(), t.lang), false), (t.lang.tr("Active connections", "Conexiones activas"), if c.connections is .Some(n) { "$n" } else { unavailable(t) }, false)])
+    rule(mut v, t, "rf")
+    if tables.len() == 0 { empty_state(mut v, t, t.lang.tr("It has no tables.", "No tiene tablas."), w); return }
+    let engine = s.engine_of(p.spot.server)
+    let columns: Vec<Column> = [Column { title: t.lang.tr("Table", "Tabla"), w: name_width(w, 135.0 + 270.0) }, Column { title: if engine == .SqlServer { t.lang.tr("Rows", "Filas") } else { t.lang.tr("Rows (estimate)", "Filas (estimadas)") }, w: 135.0, right: true }, Column { title: t.lang.tr("Data", "Datos"), w: 90.0, right: true }, Column { title: t.lang.tr("Indexes", "Índices"), w: 90.0, right: true }, Column { title: "Total", w: 90.0, right: true }]
+    grid(mut v, s, t, columns, tables.len(), w, height - FACTS_H - 1.0 - used) { i, k =>
+        let e = c.entries[tables[i]]
+        (match k {
+            0 => bmsql.catalog.short_name(engine, e.schema, "", e.name)
+            1 => if e.rows is .Some(n) { bmsql.explore.thousands(n, t.lang) } else { "–" }
+            2 => short_size(t, e.data_kb)
+            3 => short_size(t, e.index_kb)
+            _ => short_size(t, bmsql.explore.space(e))
+        }, false)
+    }
+}
+
+priv fn section_name(x: Section, lang: bmsql.lang.Lang) -> str { match x { .Data => lang.tr("Data", "Datos"), .Columns => lang.tr("Columns", "Columnas"), .Indexes => lang.tr("Indexes", "Índices"), .Relations => lang.tr("Relations", "Relaciones"), .Definition => lang.tr("Definition", "Definición") } }
+
+/// Tabs for the parts of a detail.
+priv fn section_tabs(t: Theme, mut v: ui.View<Msg>, names: Vec<str>, current: u64) {
+    v.row("sections", ui.Box { h: fixed(SECTIONS_H), gap: 2.0 }) { mut v =>
+        v.spacer("s", fixed(3.0), fixed(1.0))
+        for i in 0..names.len() {
+            let name = names[i].clone()
+            let selected = i == current
+            let f = ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            let a = v.measure_text(name, f) + 24.0
+            v.stack_at("s", i, ui.Box { w: fixed(a), h: fixed(SECTIONS_H) }) { mut v =>
+                let id = v.scope_id().child("b")
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, text_align: .Some(.Center), pad: ui.Insets { top: center_pad(SECTIONS_H), left: 0.0, right: 0.0, bottom: center_pad(SECTIONS_H) }, focus_for: id })
+                v.button_box("b", name, .Fill, .Fill, st, .Explore(.Section(i)))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                if selected { underline(mut v, t, a, SECTIONS_H) }
+            }
+        }
+    }
+}
+
+priv fn object_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, height: f32) {
+    let .Some(x) = p.spot.item else { return }
+    let current = p.shows() ?? .Definition
+    let list = sections(x.kind)
+    let names: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..list.len() { names.push(section_name(list[i], t.lang)); if list[i] == current { at = i } }
+    section_tabs(t, mut v, names, at)
+    rule(mut v, t, "rs")
+    let free = height - SECTIONS_H - 1.0
+    if current == .Data { data(s, t, mut v, p, w, free); return }
+    let .Some(k) = s.detail_of(p.spot) else { return }
+    let used = page_problem(mut v, t, k.error, w)
+    let .Some(d) = k.detail else { if k.error.len() == 0 { empty_state(mut v, t, t.lang.tr("Reading…", "Leyendo…"), w) }; return }
+    let yes = t.lang.tr("yes", "sí")
+    match current {
+        .Columns => {
+            let columns: Vec<Column> = [Column { title: t.lang.tr("Column", "Columna"), w: name_width(w, 160.0 + 120.0 + 190.0) }, Column { title: t.lang.tr("Type", "Tipo"), w: 160.0 }, Column { title: t.lang.tr("Nullable", "Admite nulos"), w: 120.0 }, Column { title: t.lang.tr("Key", "Clave"), w: 190.0 }]
+            grid(mut v, s, t, columns, d.columns.len(), w, free - used) { i, c =>
+                let q = d.columns[i]
+                (match c { 0 => q.name.clone(), 1 => q.kind.clone(), 2 => if q.nullable { yes.clone() } else { "no" }, _ => key_text(d, q.name, t.lang) }, false)
+            }
+        }
+        .Indexes => {
+            let .Some(l) = d.indexes else { empty_state(mut v, t, t.lang.tr("The indexes couldn't be read with this user.", "No se pudieron leer los índices con este usuario."), w); return }
+            if l.len() == 0 { empty_state(mut v, t, t.lang.tr("It has no indexes.", "No tiene índices."), w); return }
+            let columns: Vec<Column> = [Column { title: t.lang.tr("Index", "Índice"), w: name_width(w, 230.0 + 80.0 + 90.0) }, Column { title: t.lang.tr("Columns", "Columnas"), w: 230.0 }, Column { title: t.lang.tr("Unique", "Único"), w: 80.0 }, Column { title: t.lang.tr("Size", "Tamaño"), w: 90.0, right: true }]
+            grid(mut v, s, t, columns, l.len(), w, free - used) { i, c =>
+                let q = l[i]
+                (match c { 0 => q.name.clone(), 1 => std.text.join(q.columns, ", "), 2 => if q.unique { yes.clone() } else { "no" }, _ => short_size(t, q.kb) }, false)
+            }
+        }
+        .Relations => {
+            let .Some(l) = d.relations else { empty_state(mut v, t, t.lang.tr("The relations couldn't be read with this user.", "No se pudieron leer las relaciones con este usuario."), w); return }
+            if l.len() == 0 { empty_state(mut v, t, t.lang.tr("It has no relations.", "No tiene relaciones."), w); return }
+            let columns: Vec<Column> = [Column { title: t.lang.tr("Column", "Columna"), w: 180.0 }, Column { title: t.lang.tr("Relation", "Relación"), w: 110.0 }, Column { title: t.lang.tr("With", "Con"), w: name_width(w, 290.0) }]
+            grid(mut v, s, t, columns, l.len(), w, free - used) { i, c =>
+                let q = l[i]
+                (match c { 0 => std.text.join(q.columns, ", "), 1 => if q.out { t.lang.tr("points to", "apunta a") } else { t.lang.tr("used by", "la usa") }, _ => "${q.other} (${std.text.join(q.other_columns, ", ")})" }, false)
+            }
+        }
+        _ => if d.lines.len() == 0 { empty_state(mut v, t, t.lang.tr("Definition not available: it's encrypted or you don't have permission to see it.", "Definición no disponible: está cifrada o no tenés permiso para verla."), w) } else { definition(s, t, mut v, d, w, free - used) }
+    }
+}
+
+/// Primary key, and tables a column points to.
+priv fn key_text(d: bmsql.catalog.Detail, name: str, lang: bmsql.lang.Lang) -> str {
+    let out: Vec<str> = []
+    if d.indexes is .Some(l) { for i in l { if i.primary { for c in i.columns { if c == name { out.push(lang.tr("primary", "primaria")) } } } } }
+    if d.relations is .Some(l) { for r in l { if r.out { for c in r.columns { if c == name { out.push(lang.tr("to ${r.other}", "a ${r.other}")) } } } } }
+    std.text.join(out, ", ")
+}
+
+/// What the rows on screen are, whether it is a warning, and whether there are more.
+fn State.data_text(s: State, p: Page) -> (str, bool) {
+    let .Some(x) = p.table else { return (if p.ticket != 0 { s.lang.tr("Reading the rows…", "Leyendo las filas…") } else { "" }, false) }
+    if p.ticket != 0 { return (s.lang.tr("Loading…", "Cargando…"), false) }
+    let n = bmsql.explore.thousands(x.rows.len(), s.lang)
+    if !x.truncated { return (if p.all { s.lang.tr("All the rows: $n", "Todas las filas: $n") } else { count_of(x.rows.len(), s.lang.tr("row", "fila"), s.lang.tr("rows", "filas")) }, false) }
+    if p.all { return (s.lang.tr("There are more rows: up to $n are shown.", "Hay más filas: se muestran hasta $n."), true) }
+    (if s.known_rows(p) { s.lang.tr("First $n rows of ${s.rows_text(p.spot)}", "Primeras $n filas de ${s.rows_text(p.spot)}") } else { s.lang.tr("First $n rows", "Primeras $n filas") }, false)
+}
+
+/// The number of rows is known, and it is more than those shown.
+fn State.known_rows(s: State, p: Page) -> bool { if s.entry_of(p.spot) is .Some(e) { if e.rows is .Some(n) { return n > FIRST_ROWS } }; false }
+
+priv fn data(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, height: f32) {
+    let (note, caution) = s.data_text(p)
+    strip(mut v, t, "bar", DATA_BAR) { mut v =>
+        text(mut v, "t", note, if caution { t.warn } else { t.dim })
+        v.describe_live_polite()
+        v.space()
+        if p.all && p.ticket != 0 { button(mut v, t, "stop", t.lang.tr("Stop", "Detener"), "", .Plain, true, .Explore(.AllRows(false))) }
+        else if p.all { button(mut v, t, "first", t.lang.tr("View only the first ones", "Ver solo las primeras"), "", .Plain, true, .Explore(.AllRows(false))) }
+        else if p.table is .Some(x) { if x.truncated && p.ticket == 0 { button(mut v, t, "all", if s.known_rows(p) { t.lang.tr("Load all (${s.rows_text(p.spot)} rows)", "Cargar todo (${s.rows_text(p.spot)} filas)") } else { t.lang.tr("Load all", "Cargar todo") }, "", .Plain, true, .Explore(.AllRows(true))) } }
+    }
+    rule(mut v, t, "rb")
+    let used = page_problem(mut v, t, p.error, w)
+    let .Some(x) = p.table else { return }
+    let columns: Vec<Column> = []
+    for c in 0..x.columns.len() { columns.push(Column { title: if x.columns[c].len() == 0 { t.lang.tr("(no name)", "(sin nombre)") } else { x.columns[c].clone() }, w: column_width(p.widths[c], 7.2) + 8.0, right: c < x.numeric.len() && x.numeric[c] }) }
+    grid(mut v, s, t, columns, x.rows.len(), w, height - DATA_BAR - 1.0 - used) { i, c => (bmsql.run.flat(x.rows[i][c]), false) }
+}
+
+priv fn definition(s: State, t: Theme, mut v: ui.View<Msg>, d: bmsql.catalog.Detail, w: f32, height: f32) {
+    let cw = v.measure_text("00000000000000000000", ui.Font.sized(13.0, ui.FACE_MONO)) / 20.0
+    let place = w - 14.0 - 24.0
+    let fit = (place / cw).to_u64()
+    let overflows = d.longest > fit
+    let skip = std.num.min((s.side[R_PAGE_SQL] / cw).to_u64(), d.longest)
+    let st = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    v.spacer("top", fixed(1.0), fixed(6.0))
+    scroller(mut v, t, "sql", s, R_PAGE_SQL, d.lines.len(), height - 6.0 - (if overflows { 12.0 } else { 0.0 }), SIDE_ROW) { mut v, i =>
+        v.row_ix(i, ui.Box { h: fixed(SIDE_ROW), align: .Center, style: st }) { mut v => spans(mut v, t, d.lines[i], cw, skip, fit, SIDE_ROW) }
+    }
+    if overflows { hbar(mut v, t, s, R_PAGE_SQL, (d.longest + 2).to_f32() * cw + w - place, w) }
+}
+
+/// What is open, with its environment.
+priv fn explorer_status(s: State, t: Theme, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("footer", ui.Box { h: fixed(FOOT_H), align: .Center, gap: 8.0, style: st }) { mut v =>
+        let query = s.query()
+        if query is .Some(q) { query_status(s, t, mut v, s.x.queries[q]); return }
+        let spot = if s.x.page < s.x.pages.len() { s.x.pages[s.x.page].spot.clone() } else { s.x.chosen.clone() }
+        if spot.server == 0 { text(mut v, "n", t.lang.tr("Nothing is changed unless you allow it in a query", "No se cambia nada salvo que lo permitas en una consulta"), t.dim); v.space(); pending_button(s, t, mut v); return }
+        dot(mut v, t, s.environment_of(spot.server))
+        text(mut v, "n", s.full_name(spot), t.ink)
+        text(mut v, "e", s.environment_of(spot.server).name(t.lang), t.dim)
+        v.space()
+        pending_button(s, t, mut v)
+    }
+}

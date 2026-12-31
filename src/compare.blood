@@ -1,0 +1,350 @@
+/// Compares the structure of two databases: which objects differ, and in which lines.
+namespace bmsql.compare
+
+/// `Unknown` is an object that is in both, but whose definition can't be seen in one of them.
+@derive(Copy, Eq) pub enum What { Different, Missing, Extra, Unknown }
+
+pub const GROUPS: [What; 4] = [.Different, .Missing, .Extra, .Unknown]
+
+/// `a` is the place of the object in the reference and `b` in the compared database.
+@derive(Copy) pub struct Pair { pub what: What, pub a: Option<u64>, pub b: Option<u64> }
+
+/// What isn't the same, in the order of `GROUPS`, and how many objects are.
+pub struct Outcome { pub pairs: Vec<Pair> = [], pub equal: u64 = 0 }
+
+pub fn Outcome.count(o: Outcome, what: What) -> u64 { let n: u64 = 0; for p in o.pairs { if p.what == what { n += 1 } }; n }
+
+pub fn Outcome.differences(o: Outcome) -> u64 { o.pairs.len() - o.count(.Unknown) }
+
+priv fn has(v: Vec<bmsql.definition.Object>, k: str) -> bool {
+    let (a, b): (u64, u64) = (0, v.len())
+    while a < b {
+        let m = (a + b) / 2
+        let c = std.text.cmp(v[m].key, k)
+        if c == .Equal { return true }
+        if c == .Less { a = m + 1 } else { b = m }
+    }
+    false
+}
+
+/// The table of a trigger is there. Otherwise the table is already reported, and listing its triggers adds nothing.
+priv fn parent_in(v: Vec<bmsql.definition.Object>, x: bmsql.definition.Object, engine: bmsql.sql.Engine) -> bool {
+    x.kind != .Trigger || has(v, bmsql.definition.key(.Table, x.schema, "", x.parent, engine)) || has(v, bmsql.definition.key(.View, x.schema, "", x.parent, engine))
+}
+
+/// Both lists come sorted by key.
+pub fn compare(reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Outcome {
+    let found: Vec<Pair> = []
+    let out = Outcome {}
+    let n = bmsql.definition.combination(ignore)
+    let (i, j): (u64, u64) = (0, 0)
+    while i < reference.len() || j < other.len() {
+        let c = if i >= reference.len() { std.Ordering.Greater } else if j >= other.len() { std.Ordering.Less } else { std.text.cmp(reference[i].key, other[j].key) }
+        if c == .Equal {
+            if !reference[i].known || !other[j].known { found.push(Pair { what: .Unknown, a: .Some(i), b: .Some(j) }) }
+            else if reference[i].prints[n] != other[j].prints[n] { found.push(Pair { what: .Different, a: .Some(i), b: .Some(j) }) }
+            else { out.equal += 1 }
+            i += 1
+            j += 1
+        } else if c == .Less {
+            if parent_in(other, reference[i], engine) { found.push(Pair { what: .Missing, a: .Some(i), b: .None }) }
+            i += 1
+        } else {
+            if parent_in(reference, other[j], engine) { found.push(Pair { what: .Extra, a: .None, b: .Some(j) }) }
+            j += 1
+        }
+    }
+    for g in GROUPS { for p in found { if p.what == g { out.pairs.push(p) } } }
+    out
+}
+
+/// The object of a pair, for what is the same on both sides.
+pub fn Pair.object(p: Pair, reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>) -> view bmsql.definition.Object {
+    if p.a is .Some(i) { return reference[i] }
+    other[p.b ?? 0]
+}
+
+/// Visible row of the list: the title of a group, or the place of a pair.
+@derive(Copy, Eq) pub enum Row { Title { what: What, count: u64 }, Object(u64) }
+
+/// Rows that pass the type and the search, each group with its title.
+pub fn rows(o: Outcome, reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, kind: Option<bmsql.schema.Kind>, search: str) -> Vec<Row> {
+    let f = std.text.lower(search.trim())
+    let out: Vec<Row> = []
+    for g in GROUPS {
+        let group: Vec<Row> = []
+        for i in 0..o.pairs.len() {
+            if o.pairs[i].what != g { continue }
+            let x = o.pairs[i].object(reference, other)
+            if !(kind is .None) && kind != .Some(x.kind) { continue }
+            if f.len() > 0 && !std.text.lower(x.full_name()).contains(f) { continue }
+            group.push(.Object(i))
+        }
+        if group.len() > 0 { out.push(.Title { what: g, count: group.len() }); out.append_move(move group) }
+    }
+    out
+}
+
+/// The same part of a table in the reference and in the compared database.
+@derive(Copy) pub struct Match { pub a: Option<u64>, pub b: Option<u64>, pub same: bool }
+
+/// Columns go as in the reference, each extra one after the one it follows in its table. The rest, by name.
+pub fn matches(a: Vec<bmsql.definition.Part>, b: Vec<bmsql.definition.Part>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Vec<Match> {
+    let places: Map<str, u64> = Map.new()
+    for j in 0..b.len() { places.insert(b[j].key(engine), j) }
+    let used = Vec.filled<bool>(b.len(), false)
+    let columns: Vec<Match> = []
+    let others: Vec<(str, Match)> = []
+    for i in 0..a.len() {
+        let k = a[i].key(engine)
+        let m = Match { a: .Some(i), b: places.lookup(k), same: false }
+        if m.b is .Some(j) { if used[j] { m.b = .None } else { used[j] = true; m.same = a[i].form(engine, ignore) == b[j].form(engine, ignore) } }
+        if a[i].kind == .Column { columns.push(m) } else { others.push((k, m)) }
+    }
+    let at: u64 = 0
+    for j in 0..b.len() {
+        let m = Match { a: .None, b: .Some(j), same: false }
+        if b[j].kind != .Column { if !used[j] { others.push((b[j].key(engine), m)) }; continue }
+        if used[j] { for q in 0..columns.len() { if columns[q].b == .Some(j) { at = q + 1; break } } } else { let _ = try columns.insert(at, m); at += 1 }
+    }
+    others.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    for x in others { columns.push(x.1) }
+    columns
+}
+
+@derive(Copy, Eq) pub enum Mark { Same, Changed, Removed, Added }
+
+/// Line of the two texts side by side: positions in `Sides.left` and `Sides.right`.
+@derive(Copy) pub struct Line { pub left: Option<u64>, pub right: Option<u64>, pub mark: Mark = .Same }
+
+/// The SQL of an object in both databases, aligned. `blocks` is where each difference starts and ends in `lines`.
+pub struct Sides {
+    pub left: Vec<Vec<bmsql.sql.Span>> = []
+    pub right: Vec<Vec<bmsql.sql.Span>> = []
+    pub lines: Vec<Line> = []
+    pub blocks: Vec<(u64, u64)> = []
+    /// Letters of the longest line.
+    pub longest: u64 = 0
+    /// They were too different to look for the equal lines.
+    pub crude: bool = false
+}
+
+/// Changed lines up to which the equal ones are looked for. The work grows with its square.
+const MAX_EDITS: i64 = 1000
+
+/// How far a diagonal had got at step `d`; the others hadn't started.
+priv fn reached(row: Vec<i64>, d: i64, k: i64) -> i64 { if k < 0 - d || k > d { 0 } else { row[(k + d).to_u64()] } }
+
+/// Pairs of equal lines, in order, with the fewest changes (Myers). False if there were too many: then, only the start and the end that are equal.
+priv fn common(a: Vec<str>, b: Vec<str>) -> (Vec<(u64, u64)>, bool) {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < a.len() && start < b.len() && a[start] == b[start] { out.push((start, start)); start += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - start && tail < b.len() - start && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let n = (a.len() - start - tail).to_i64()
+    let m = (b.len() - start - tail).to_i64()
+    let middle: Vec<(u64, u64)> = []
+    let complete = n == 0 || m == 0
+    if !complete {
+        let limit = std.num.min(n + m, MAX_EDITS)
+        // `best[k + limit + 1]` is how far diagonal `k` has reached; `trail` keeps the diagonals of each step to walk back.
+        let best = Vec.filled<i64>((limit * 2 + 3).to_u64(), 0)
+        let trail: Vec<Vec<i64>> = []
+        let d: i64 = 0
+        while d <= limit && !complete {
+            trail.push(best[(limit + 1 - d).to_u64()..(limit + 2 + d).to_u64()].to_vec())
+            let k = 0 - d
+            while k <= d {
+                let c = (k + limit + 1).to_u64()
+                let x = if k == 0 - d || (k != d && best[c - 1] < best[c + 1]) { best[c + 1] } else { best[c - 1] + 1 }
+                let y = x - k
+                while x < n && y < m && a[start + x.to_u64()] == b[start + y.to_u64()] { x += 1; y += 1 }
+                best[c] = x
+                if x >= n && y >= m { complete = true; break }
+                k += 2
+            }
+            d += 1
+        }
+        if complete {
+            let (x, y) = (n, m)
+            d -= 1
+            while d >= 0 {
+                let k = x - y
+                let row = trail[d.to_u64()].clone()
+                let from = if k == 0 - d || (k != d && reached(row, d, k - 1) < reached(row, d, k + 1)) { k + 1 } else { k - 1 }
+                let px = if d == 0 { 0 } else { reached(row, d, from) }
+                let py = if d == 0 { 0 } else { px - from }
+                while x > px && y > py { x -= 1; y -= 1; middle.push((start + x.to_u64(), start + y.to_u64())) }
+                x = px
+                y = py
+                d -= 1
+            }
+            middle.reverse()
+        }
+    }
+    out.append_move(move middle)
+    for i in 0..tail { out.push((a.len() - tail + i, b.len() - tail + i)) }
+    (out, complete)
+}
+
+/// They say the same once joined, however they are split into lines.
+priv fn agree(a: Vec<str>, b: Vec<str>, spaces: bool) -> bool {
+    let (p, q) = (std.text.join(a, ""), std.text.join(b, ""))
+    p == q || (spaces && std.text.trim_start(p) == std.text.trim_start(q))
+}
+
+/// Aligns two texts from what counts of each line. A stretch that only changes in how it is split into lines isn't a difference.
+priv fn align(a: Vec<str>, b: Vec<str>, spaces: bool) -> (Vec<Line>, bool) {
+    let x: Vec<str> = []
+    let y: Vec<str> = []
+    // The blank between two lines belongs to neither.
+    for l in a { x.push(if spaces { std.text.trim_start(l) } else { l.clone() }) }
+    for l in b { y.push(if spaces { std.text.trim_start(l) } else { l.clone() }) }
+    // The last line has no line break, and that doesn't make it different from the same line in the middle.
+    if !spaces && x.len() > 0 && y.len() > 0 { x[x.len() - 1].push("\n"); y[y.len() - 1].push("\n") }
+    let whole = if spaces { agree(a, b, true) } else { agree(x, y, false) }
+    let (equal, complete) = common(x, y)
+    equal.push((a.len(), b.len()))
+    let out: Vec<Line> = []
+    let (i, j): (u64, u64) = (0, 0)
+    for e in equal {
+        let same = whole || agree(if spaces { a[i..e.0].to_vec() } else { x[i..e.0].to_vec() }, if spaces { b[j..e.1].to_vec() } else { y[j..e.1].to_vec() }, spaces)
+        while i < e.0 || j < e.1 {
+            let left: Option<u64> = if i < e.0 { .Some(i) } else { .None }
+            let right: Option<u64> = if j < e.1 { .Some(j) } else { .None }
+            out.push(Line { left, right, mark: if same { .Same } else if right is .None { .Removed } else if left is .None { .Added } else { .Changed } })
+            if i < e.0 { i += 1 }
+            if j < e.1 { j += 1 }
+        }
+        if e.0 < a.len() && e.1 < b.len() { out.push(Line { left: .Some(i), right: .Some(j) }); i += 1; j += 1 }
+    }
+    (out, complete)
+}
+
+/// Up to this size, the SQL is shown in color.
+const COLORED: u64 = 1000000
+
+priv fn colored(lines: Vec<str>, engine: bmsql.sql.Engine) -> Vec<Vec<bmsql.sql.Span>> {
+    if lines.len() == 0 { return [] }
+    let t = std.text.join(lines, "\n")
+    if t.len() <= COLORED { return bmsql.sql.colorize(t, engine) }
+    let out: Vec<Vec<bmsql.sql.Span>> = []
+    for l in lines { out.push([bmsql.sql.Span { kind: .Normal, text: l.replace("\r", "").replace("\t", "    ") }]) }
+    out
+}
+
+/// Text of an object, by lines. Of a table, only how it starts.
+priv fn lines_of(x: Option<bmsql.definition.Object>) -> Vec<str> { if x is .Some(o) { if o.known || o.text.len() > 0 { return o.text.split("\n") } }; [] }
+
+priv fn forms_of(x: Option<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Vec<str> { if x is .Some(o) { if o.known || o.text.len() > 0 { return bmsql.sql.normal(o.text, engine, ignore, o.tag, false) } }; [] }
+
+/// The two definitions side by side. Nothing is marked if one of them is `.None`, because the object isn't in that database, or can't be seen.
+pub fn sides(a: Option<bmsql.definition.Object>, b: Option<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Sides {
+    let out = Sides {}
+    let left = lines_of(a)
+    let right = lines_of(b)
+    let pa: Vec<bmsql.definition.Part> = if a is .Some(o) { o.parts.clone() } else { [] }
+    let pb: Vec<bmsql.definition.Part> = if b is .Some(o) { o.parts.clone() } else { [] }
+    let table = false
+    if a is .Some(o) { table = o.kind == .Table } else if b is .Some(o) { table = o.kind == .Table }
+    if table {
+        // The name was already matched, even if one of them writes it in upper case.
+        out.lines.push(Line { left: if left.len() > 0 { .Some(0) } else { .None }, right: if right.len() > 0 { .Some(0) } else { .None } })
+        for i in 0..left.len() { left[i].push(" (") }
+        for i in 0..right.len() { right[i].push(" (") }
+    } else {
+        let (lines, complete) = align(forms_of(a, engine, ignore), forms_of(b, engine, ignore), ignore.spaces)
+        out.lines = move lines
+        out.crude = !complete
+    }
+    let ms = matches(pa, pb, engine, ignore)
+    // The last part inside the parentheses has no comma.
+    let (last_a, last_b): (Option<u64>, Option<u64>) = (.None, .None)
+    for m in ms {
+        if m.a is .Some(i) { if pa[i].kind != .Index { last_a = m.a } }
+        if m.b is .Some(j) { if pb[j].kind != .Index { last_b = m.b } }
+    }
+    let closed = !table
+    for q in 0..=ms.len() {
+        let index = q == ms.len()
+        if q < ms.len() { if ms[q].a is .Some(i) { index = pa[i].kind == .Index } else if ms[q].b is .Some(j) { index = pb[j].kind == .Index } }
+        if index && !closed {
+            closed = true
+            let l = Line { left: .None, right: .None }
+            if !(a is .None) { l.left = .Some(left.len()); left.push(")") }
+            if !(b is .None) { l.right = .Some(right.len()); right.push(")") }
+            out.lines.push(l)
+        }
+        if q == ms.len() { break }
+        let m = ms[q]
+        let l = Line { left: .None, right: .None, mark: if m.same { .Same } else if m.a is .None { .Added } else if m.b is .None { .Removed } else { .Changed } }
+        if m.a is .Some(i) { l.left = .Some(left.len()); left.push(part_line(pa[i], index, m.a == last_a)) }
+        if m.b is .Some(j) { l.right = .Some(right.len()); right.push(part_line(pb[j], index, m.b == last_b)) }
+        out.lines.push(l)
+    }
+    let both = false
+    if a is .Some(x) { if b is .Some(y) { both = x.known && y.known } }
+    if !both { for i in 0..out.lines.len() { out.lines[i].mark = .Same } }
+    for i in 0..out.lines.len() {
+        if out.lines[i].mark == .Same { continue }
+        let n = out.blocks.len()
+        if n > 0 { if out.blocks[n - 1].1 == i { out.blocks[n - 1].1 = i + 1; continue } }
+        out.blocks.push((i, i + 1))
+    }
+    out.left = colored(left, engine)
+    out.right = colored(right, engine)
+    out.longest = std.num.max(longest(out.left), longest(out.right))
+    out
+}
+
+priv fn longest(v: Vec<Vec<bmsql.sql.Span>>) -> u64 {
+    let most: u64 = 0
+    for l in v { let n: u64 = 0; for x in l { n += bmsql.run.letters(x.text) }; most = std.num.max(most, n) }
+    most
+}
+
+/// A part takes a single line, so that both sides stay aligned.
+priv fn part_line(p: bmsql.definition.Part, index: bool, last: bool) -> str { "${if index { "" } else { "    " }}${p.shown().replace("\r", "").replace("\n", " ")}${if index || last { "" } else { "," }}" }
+
+/// How a database compares with the reference, in a few words.
+pub fn summary(o: Outcome, lang: bmsql.lang.Lang) -> str {
+    let n = o.differences()
+    let u = o.count(.Unknown)
+    let hidden = if u > 0 { lang.tr(", $u not compared", ", $u sin comparar") } else { "" }
+    if n == 0 { return if u == 0 { lang.tr("same structure", "misma estructura") } else { lang.tr("no differences$hidden", "sin diferencias$hidden") } }
+    lang.tr("${bmsql.window.count_of(n, "difference", "differences")}$hidden", "${bmsql.window.count_of(n, "diferencia", "diferencias")}$hidden")
+}
+
+/// Title of a group.
+pub fn What.title(w: What, name: str, lang: bmsql.lang.Lang) -> str {
+    match w {
+        .Different => lang.tr("Different", "Distintos")
+        .Missing => lang.tr("Missing in $name", "Faltan en $name")
+        .Extra => lang.tr("Only in $name", "Solo en $name")
+        .Unknown => lang.tr("Couldn't be compared: definition not available", "No se pudieron comparar: definición no disponible")
+    }
+}
+
+/// All the differences of a database, as text. Of a table it also says what changes: `-` is how it is in the reference and `+` in this one.
+pub fn report(o: Outcome, reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, name: str, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore, lang: bmsql.lang.Lang) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows(o, reference, other, .None, "") {
+        match r {
+            .Title { what, count } => out.push("  ${what.title(name, lang)} ($count)")
+            .Object(i) => {
+                let p = o.pairs[i]
+                let x = p.object(reference, other)
+                out.push("    ${x.kind.name(lang)} ${x.full_name()}")
+                if p.what != .Different { continue }
+                let (a, b) = (reference[p.a ?? 0].parts.clone(), other[p.b ?? 0].parts.clone())
+                for m in matches(a, b, engine, ignore) {
+                    if m.same { continue }
+                    if m.a is .Some(k) { out.push("      - ${part_line(a[k], true, true)}") }
+                    if m.b is .Some(k) { out.push("      + ${part_line(b[k], true, true)}") }
+                }
+            }
+        }
+    }
+    out
+}

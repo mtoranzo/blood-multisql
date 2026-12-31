@@ -1,0 +1,85 @@
+namespace bmsql.sql
+
+fn led(s: str, engine: Engine) -> str { match lead(s, engine) { .Nothing => "-", .Nameless { line } => "?$line", .To { name, rest } => { assert rest.len() == s.len(); "$name|${rest.trim()}" } } }
+
+fn line_of(s: str, engine: Engine) -> u64 { use_line(s, engine) ?? 0 }
+
+fn typed(s: str, engine: Engine) -> str { let at = s.find("|") ?? 0; if use_typed(s.replace("|", ""), at, engine) is .Some(o) { "${o.typed}:${o.bytes}" } else { "-" } }
+
+fn server() -> bmsql.explore.Host {
+    let h = bmsql.explore.Host { id: 1, read: true }
+    for x in ["archive", "cliente_0001_norte", "cliente_0002_sur", "Norte", "sales-2026"] { h.places.push(bmsql.explore.Place { name: x.clone(), kb: .Some(2048) }) }
+    h.places.push(bmsql.explore.Place { name: "norte_gone", absent: true })
+    h.closed.push(bmsql.catalog.Closed { name: "norte_old", why: .Offline })
+    h.closed.push(bmsql.catalog.Closed { name: "payroll", why: .Denied })
+    h
+}
+
+fn names(v: Vec<Suggestion>) -> str { let l: Vec<str> = []; for x in v { l.push(if x.off { "(${x.text} ${x.detail})" } else { x.insert.clone() }) }; std.text.join(l, " ") }
+
+test "a USE at the beginning says the database, and leaves the rest" {
+    assert led("USE bm_2", .SqlServer) == "bm_2|" && led("use bm_2;", .Postgres) == "bm_2|" && led("SELECT 1", .SqlServer) == "-" && led("USER x", .SqlServer) == "-" && led("", .SqlServer) == "-"
+    assert led("USE bm_2 SELECT 1", .SqlServer) == "bm_2|SELECT 1" && led("USE bm_2;SELECT 1", .Postgres) == "bm_2|SELECT 1"
+    assert led("USE sales-2026\nSELECT 1", .SqlServer) == "sales-2026|SELECT 1" && led("USE Peña\nSELECT 'ñ'", .SqlServer) == "Peña|SELECT 'ñ'"
+}
+
+test "quoted names, with their closing inside" {
+    assert led("USE [my ]] db]\nGO", .SqlServer) == "my ] db|GO" && led("USE [a;b];SELECT 1", .SqlServer) == "a;b|SELECT 1"
+    assert led("USE \"My \"\"db\"\"\"; SELECT 1", .Postgres) == "My \"db\"|SELECT 1" && led("USE `a``b`", .MySql) == "a`b|"
+    assert led("USE", .SqlServer) == "?1" && led("\n-- x\nUSE ;", .SqlServer) == "?3" && led("USE [open", .SqlServer) == "?1" && led("USE []", .SqlServer) == "?1"
+}
+
+test "comments before and in the middle" {
+    assert led("-- USE other\nUSE bm_2 -- the second\nSELECT 1", .SqlServer) == "bm_2|-- USE other\n         -- the second\nSELECT 1"
+    assert led("/* a */ USE /* b */ bm_2/* c */;SELECT 1", .SqlServer) == "bm_2|/* a */                         SELECT 1"
+    assert led("# x\nUSE a", .MySql) == "a|# x"
+}
+
+test "the rest keeps its lines, and nothing of the USE is sent" {
+    for engine in [Engine.SqlServer, Engine.Postgres, Engine.MySql] {
+        let s = "USE\n  bm_2;\n\nSELECT a\nFROM missing"
+        let .To { rest, .. } = lead(s, engine) else { assert false; return }
+        let ps = pieces(rest, engine)
+        assert ps.len() == 1 && ps[0].line == 4 && ps[0].sql == "SELECT a\nFROM missing"
+    }
+    let .To { rest, .. } = lead("USE bm_2\nGO\nSELECT 1\nGO\nSELECT 2", .SqlServer) else { assert false; return }
+    let ps = pieces(rest, .SqlServer)
+    assert ps.len() == 2 && ps[0].line == 3 && ps[1].line == 5
+    let .To { rest, .. } = lead("-- one\nUSE bm_2;\nSELECT a", .Postgres) else { assert false; return }
+    // The comment goes with the statement, so the lines are counted from it.
+    let p = pieces(rest, .Postgres)[0].clone()
+    assert error_line(p, "", 3) == 3 && !p.sql.contains("USE")
+}
+
+test "a USE further down is found with its line" {
+    assert line_of("SELECT 1\nUSE bm_2", .SqlServer) == 2 && line_of("SELECT 1;\n\nUSE bm_2; SELECT 2", .Postgres) == 3 && line_of("SELECT 1\nGO\nUSE [b c]\nGO", .SqlServer) == 3
+    assert line_of("SELECT 1\nUSE bm_2\nSELECT 2", .Postgres) == 2 && line_of("SELECT 1; USE a", .MySql) == 1 && line_of("IF 1 = 1 USE bm_2", .SqlServer) == 1 && line_of("SELECT 1;\nUSE HINT", .SqlServer) == 2
+    assert line_of("-- USE a\nSELECT 'USE b', [use] /* USE c */", .SqlServer) == 0
+}
+
+test "what isn't a change of database is left alone" {
+    assert line_of("SELECT 1 OPTION (USE HINT('X'))", .SqlServer) == 0 && line_of("SELECT 1 OPTION (HASH JOIN,\nUSE PLAN N'<x/>')", .SqlServer) == 0
+    assert line_of("SELECT a AS use FROM t", .Postgres) == 0 && line_of("SELECT a AS\nuse FROM t", .Postgres) == 0 && line_of("SELECT * FROM t\nUSE INDEX (i)", .MySql) == 0
+}
+
+test "where the databases are offered" {
+    assert typed("USE |", .SqlServer) == ":0" && typed("use CLI|", .Postgres) == "cli:3" && typed("USE [my d|", .SqlServer) == "my d:5" && typed("USE sales-2|", .SqlServer) == "sales-2:7"
+    assert typed("-- x\nUSE a|\nSELECT 1", .SqlServer) == "a:1" && typed("SELECT 1;USE a|", .Postgres) == "a:1" && typed("SELECT 1\nUSE a|", .SqlServer) == "a:1" && typed("SELECT 1\nGO\nUSE a|", .SqlServer) == "a:1"
+    for s in ["USE|", "USE a |", "USE a;|", "-- USE a|", "'USE a|", "SELECT use a|", "USE a|b", "SELECT 1 OPTION (\nUSE h|", "SELECT |", "USE [a]|"] { assert typed(s, .SqlServer) == "-" }
+}
+
+test "the databases that start with it go first, and the others after" {
+    let h = server()
+    assert names(databases(h, "norte", .SqlServer, .En)) == "Norte (norte_old Offline) cliente_0001_norte"
+    assert names(databases(h, "", .SqlServer, .En)) == "archive cliente_0001_norte cliente_0002_sur Norte (norte_old Offline) (payroll No access) [sales-2026]"
+    assert names(databases(h, "norte", .Postgres, .Es)) == "\"Norte\" (norte_old Fuera de línea) cliente_0001_norte" && databases(h, "zzz", .SqlServer, .En).len() == 0
+    assert databases(h, "arch", .SqlServer, .En)[0].detail == "2 MB"
+}
+
+test "a database is looked for by its name" {
+    let h = server()
+    assert seek(h, "ARCHIVE", .SqlServer) == .There("archive") && seek(h, "norte", .Postgres) == .There("Norte") && seek(h, "Norte_Old", .SqlServer) == .Closed(.Offline) && seek(h, "norte_gone", .SqlServer) == .Missing
+    assert seek(h, "Master", .SqlServer) == .Own && seek(h, "master", .Postgres) == .Missing
+    h.places.push(bmsql.explore.Place { name: "norte" })
+    assert seek(h, "norte", .Postgres) == .There("norte") && seek(h, "NORTE", .Postgres) == .Missing
+}

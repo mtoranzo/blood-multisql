@@ -11,17 +11,27 @@ namespace bmsql.config
     pub user: str = ""
     /// Accepts a certificate that Windows can't verify.
     pub trust: bool = false
+    /// Unless someone says otherwise, a server is treated with the most care.
+    pub environment: Environment = .Production
+    /// What the user calls it, next to its name.
+    pub alias: str = ""
 }
 
 @derive(Copy, std.Eq, std.Json) pub enum Environment { Production, Test, Development }
 
+/// From the most delicate to the least.
 pub const ENVIRONMENTS: [Environment; 3] = [.Production, .Test, .Development]
+
+pub fn most_delicate(a: Environment, b: Environment) -> Environment { for x in ENVIRONMENTS { if a == x || b == x { return x } }; a }
+
+/// The spaces of the window.
+@derive(Copy, std.Eq, std.Json) pub enum Space { Explore, Run, Compare }
 
 pub fn Environment.name(a: Environment, lang: bmsql.lang.Lang) -> str { match a { .Production => lang.tr("Production", "Producción"), .Test => lang.tr("Test", "Prueba"), .Development => lang.tr("Development", "Desarrollo") } }
 
 @derive(std.Eq, std.Json) pub struct Db { pub server: u64, pub name: str, pub include: bool }
 
-@derive(std.Eq, std.Json) pub struct List { pub name: str, pub dbs: Vec<Db>, pub environment: Environment = .Test }
+@derive(std.Eq, std.Json) pub struct List { pub name: str, pub dbs: Vec<Db> }
 
 /// `only`: 0 on all, 1 SQL Server, 2 PostgreSQL, 3 MySQL.
 /// `copied`: the SQL is in `copy` because it was edited (`edited`) or because it came in a project and the file is missing or changed.
@@ -38,7 +48,12 @@ pub fn Environment.name(a: Environment, lang: bmsql.lang.Lang) -> str { match a 
 
 pub fn File.engine(a: File) -> Option<bmsql.sql.Engine> { match a.only { 1 => .Some(.SqlServer), 2 => .Some(.Postgres), 3 => .Some(.MySql), _ => .None } }
 
+/// Tab of a query. The text is only here if the file doesn't have it, and then `on_disk` is the fingerprint of what the file had.
+/// `manual` is its kind of transactions. That it can change data isn't saved: it has to be allowed each time.
+@derive(std.Eq, std.Json) pub struct Tab { pub name: str = "", pub server: u64 = 0, pub db: str = "", pub path: str = "", pub text: str = "", pub on_disk: str = "", pub typed: bool = false, pub manual: bool = false }
+
 @derive(std.Eq, std.Json) pub struct Config {
+    /// Up to version 1 the environment was in the list and not in the server.
     pub version: u64 = 1
     pub next_id: u64 = 1
     pub servers: Vec<Server> = []
@@ -53,6 +68,18 @@ pub fn File.engine(a: File) -> Option<bmsql.sql.Engine> { match a.only { 1 => .S
     pub project: str = ""
     pub dirty: bool = false
     pub recent: Vec<str> = []
+    /// Last .sql files opened or saved, the newest first.
+    pub scripts: Vec<bmsql.recent.File> = []
+    /// What the comparison of structures leaves aside.
+    pub ignore: bmsql.sql.Ignore = bmsql.sql.Ignore {}
+    /// The last space used.
+    pub space: Space = .Explore
+    /// Tabs of queries, which one was being seen and the rows of each result; 0 is all.
+    pub queries: Vec<Tab> = []
+    pub query: u64 = 999999
+    pub row_limit: u64 = 100
+    /// The queries that are run stay in the history.
+    pub keep_queries: bool = true
     // Width of Scripts, width of the database list and height of the results.
     pub left_w: f32 = 220.0
     pub right: f32 = 430.0
@@ -76,11 +103,18 @@ pub fn valid_limit(n: u64) -> u64 {
 
 pub enum Error { Failed { reason: str } }
 
-pub fn blank(lang: bmsql.lang.Lang) -> Config { Config { lists: [List { name: lang.tr("Main list", "Lista principal"), dbs: [] }] } }
+pub fn blank(lang: bmsql.lang.Lang) -> Config { Config { version: 2, lists: [List { name: lang.tr("Main list", "Lista principal"), dbs: [] }] } }
 
 pub fn Config.server(c: Config, id: u64) -> Option<Server> {
     for s in c.servers { if s.id == id { return .Some(s.clone()) } }
     .None
+}
+
+/// The most delicate environment among the servers of a list; none if it has no databases.
+pub fn Config.environment(c: Config, l: List) -> Option<Environment> {
+    let out: Option<Environment> = .None
+    for b in l.dbs { if c.server(b.server) is .Some(s) { out = .Some(most_delicate(s.environment, out ?? s.environment)) } }
+    out
 }
 
 /// `BMSQL_CONFIG` changes the folder; tests use it to leave the real settings alone.
@@ -116,13 +150,32 @@ priv fn modern(text: str) -> str {
     t
 }
 
+@derive(std.Json) priv struct OldList { dbs: Vec<Db> = [], environment: Environment = .Test }
+@derive(std.Json) priv struct OldConfig { lists: Vec<OldList> = [] }
+
+/// Gives each server the most delicate environment of the lists where it is, so that no list ends up less protected than it was.
+/// A server without lists stays in production, the careful side.
+priv fn Config.classify(mut c: Config, lists: Vec<OldList>) {
+    for i in 0..c.servers.len() {
+        let found: Option<Environment> = .None
+        for l in lists { for b in l.dbs { if b.server == c.servers[i].id { found = .Some(most_delicate(l.environment, found ?? l.environment)); break } } }
+        c.servers[i].environment = found ?? .Production
+    }
+    c.version = 2
+}
+
 /// A damaged file isn't overwritten: it's reported and kept.
 pub fn load(dir: str, lang: bmsql.lang.Lang) -> Config needs { std.sys.Fs } fails { Error } {
     let path = "$dir\\config.json"
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists { return blank(lang) }
     let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } }
-    let c = std.json.decode<Config>(modern(bmsql.file.decode_bytes(b))) catch { std.json.Bad { .. } => fail Error.Failed { reason: lang.tr("The saved settings are damaged: $path", "La configuración guardada está dañada: $path") } }
+    let text = modern(bmsql.file.decode_bytes(b))
+    let c = std.json.decode<Config>(text) catch { std.json.Bad { .. } => fail Error.Failed { reason: lang.tr("The saved settings are damaged: $path", "La configuración guardada está dañada: $path") } }
+    if c.version < 2 {
+        let old = std.json.decode<OldConfig>(text) catch { std.json.Bad { .. } => OldConfig {} }
+        c.classify(old.lists)
+    }
     if c.lists.len() == 0 { c.lists = blank(lang).lists }
     if c.list >= c.lists.len() { c.list = 0 }
     c.parallel = valid_parallel(c.parallel)
@@ -140,6 +193,9 @@ pub fn save(dir: str, c: Config, lang: bmsql.lang.Lang) needs { std.sys.Fs } fai
 /// ODBC string value in braces, so that a `;` or a brace doesn't cut it.
 priv fn value(s: str) -> str { "{${s.replace("}", "}}")}}" }
 
+/// The driver of PostgreSQL has no option for the name of the application, so it says it on connecting.
+pub const POSTGRES_NAME: str = "ConnSettings=SET application_name TO 'Blood MultiSQL'"
+
 /// The Postgres driver only understands braces in the password: `problem` and `valid_db` reject anything that would cut the string.
 /// `driver` is only needed for MySQL, because its name changes with each version.
 pub fn Server.conn_str(s: Server, db: str, password: str, driver: str) -> str {
@@ -153,7 +209,7 @@ pub fn Server.conn_str(s: Server, db: str, password: str, driver: str) -> str {
         .Postgres => {
             let port = if s.port.len() > 0 { s.port.clone() } else { "5432" }
             let ssl = if s.trust { "prefer" } else { "require" }
-            "Driver={PostgreSQL Unicode(x64)};Server=${s.host};Port=$port;Database=$db;Uid=${s.user};Pwd=${value(password)};SSLmode=$ssl;LFConversion=0"
+            "Driver={PostgreSQL Unicode(x64)};Server=${s.host};Port=$port;Database=$db;Uid=${s.user};Pwd=${value(password)};SSLmode=$ssl;LFConversion=0;$POSTGRES_NAME"
         }
         .MySql => {
             let port = if s.port.len() > 0 { s.port.clone() } else { "3306" }

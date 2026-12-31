@@ -1,0 +1,67 @@
+namespace bmsql.recent
+
+fn paths(list: Vec<File>) -> str { let v: Vec<str> = []; for f in list { v.push(f.path.clone()) }; std.text.join(v, " ") }
+
+fn some() -> Vec<File> {
+    let l: Vec<File> = []
+    for x in ["C:\\work\\one.sql", "C:\\work\\Two.sql", "D:\\Stores\\three.sql"] { l = note(l, x, "2026-01-02 10:00:00", 3, "shop") }
+    l
+}
+
+test "the last one goes first, and none is repeated whatever its capitals" {
+    let l = some()
+    assert paths(l) == "D:\\Stores\\three.sql C:\\work\\Two.sql C:\\work\\one.sql"
+    l = note(l, "c:\\WORK\\ONE.SQL", "2026-01-03 10:00:00", 4, "stock")
+    assert paths(l) == "c:\\WORK\\ONE.SQL D:\\Stores\\three.sql C:\\work\\Two.sql"
+    assert l[0].server == 4 && l[0].db == "stock" && l[0].date == "2026-01-03 10:00:00"
+    l = note(l, "c:\\work\\ÑANDÚ.sql", "", 1, "a")
+    assert note(l, "C:\\Work\\ñandú.sql", "", 1, "a").len() == 4
+}
+
+test "used without a database, it remembers the one it had" {
+    let l = note(some(), "C:\\work\\one.sql", "2026-02-01 10:00:00", 0, "")
+    assert l[0].server == 3 && l[0].db == "shop" && l[0].date == "2026-02-01 10:00:00"
+    assert note([], "C:\\new.sql", "", 0, "")[0].server == 0
+}
+
+test "it follows its tab to another database" {
+    let l = some()
+    move_to(mut l, "c:\\work\\two.sql", 5, "stock")
+    move_to(mut l, "C:\\other.sql", 6, "x")
+    assert l.len() == 3 && l[1].server == 5 && l[1].db == "stock" && l[1].path == "C:\\work\\Two.sql" && l[0].server == 3
+}
+
+test "only the last twenty stay" {
+    let l: Vec<File> = []
+    for i in 1..=25u64 { l = note(l, "C:\\$i.sql", "", 0, "") }
+    assert l.len() == 20 && l[0].path == "C:\\25.sql" && l[19].path == "C:\\6.sql"
+    // One that was there takes nobody's place.
+    l = note(l, "C:\\6.sql", "", 0, "")
+    assert l.len() == 20 && l[0].path == "C:\\6.sql" && l[19].path == "C:\\7.sql"
+}
+
+test "one is removed, and the rest stay in order" {
+    assert paths(without(some(), "c:\\work\\two.sql")) == "D:\\Stores\\three.sql C:\\work\\one.sql"
+    assert without(some(), "C:\\other.sql").len() == 3 && find(some(), "c:\\work\\TWO.sql") is .Some(_) && find(some(), "x") is .None
+}
+
+test "the search looks at the name and at the folder" {
+    assert search(some(), "") == [0, 1, 2] && search(some(), " TWO ") == [1] && search(some(), "stores") == [0] && search(some(), "work") == [1, 2] && search(some(), "nothing").len() == 0
+}
+
+test "the folder and the root of a path" {
+    assert folder("C:\\work\\one.sql") == "C:\\work" && folder("C:\\one.sql") == "C:\\" && folder("one.sql") == ""
+    assert root("C:\\work\\one.sql") == "C:" && root("\\\\files\\sql\\a\\one.sql") == "\\\\files\\sql" && root("\\\\files\\sql") == "\\\\files\\sql"
+    assert by_root(["C:\\a.sql", "\\\\files\\sql\\b.sql", "c:\\d\\c.sql"]) == [["C:\\a.sql", "c:\\d\\c.sql"], ["\\\\files\\sql\\b.sql"]]
+}
+
+test "a file that isn't there says whether its drive answers" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("C:\\")
+        let _ = try std.sys.Fs.write_atomic("C:\\a.sql", std.bytes.of_str("SELECT 1"))
+        let v: Vec<(str, Look)> = []
+        look(["C:\\a.sql", "C:\\b.sql"]) { p, l => v.push((p.clone(), l)) }
+        look(["\\\\files\\sql\\c.sql", "\\\\files\\sql\\d.sql"]) { p, l => v.push((p.clone(), l)) }
+        assert v.len() == 4 && v[0].1 == .There && v[1].1 == .Gone && v[2].1 == .Away && v[3].1 == .Away
+    }
+}

@@ -1,0 +1,70 @@
+namespace bmsql.transaction
+
+const STATES: [State; 12] = [.Running, .Adding, .Open, .Broken, .Committing, .Undoing, .None, .Committed, .RolledBack, .Expired, .Lost, .Unknown]
+const EVENTS: [Event; 13] = [.Started, .Read, .Kept, .RunUndone, .Broke, .CommitSent, .UndoSent, .Committed, .Undone, .Expired, .Escaped, .Lost { ended: true }, .Lost { ended: false }]
+
+priv fn walk(start: State, list: Vec<Event>) -> State { let s = start; for e in list { s = s.on(e) }; s }
+
+test "an automatic run is committed, undone or only reads" {
+    assert walk(.None, [.Started, .CommitSent, .Committed]) == .Committed
+    assert walk(.None, [.Started, .Undone]) == .RolledBack
+    assert walk(.Committed, [.Started, .Read]) == .None
+}
+
+test "a pending transaction takes more runs until it is decided" {
+    assert walk(.None, [.Started, .Kept, .Started, .Kept, .Started, .RunUndone]) == .Open
+    assert walk(.Open, [.CommitSent, .Committed]) == .Committed
+    assert walk(.Open, [.UndoSent, .Undone]) == .RolledBack
+    assert walk(.Open, [.Expired]) == .Expired
+}
+
+test "a broken transaction can only go back" {
+    let s = walk(.Open, [.Started, .Broke])
+    assert s == .Broken
+    assert next(s, .CommitSent) is .None
+    assert next(s, .Started) is .None
+    assert walk(s, [.UndoSent, .Undone]) == .RolledBack
+}
+
+test "a lost connection says that it was undone only if it was seen" {
+    for s in [State.Running, .Adding, .Open, .Broken] {
+        assert s.on(.Lost { ended: true }) == .Lost
+        assert s.on(.Lost { ended: false }) == .Unknown
+    }
+    assert State.Undoing.on(.Lost { ended: true }) == .RolledBack
+}
+
+test "a commit without an answer is never a yes or a no" {
+    assert State.Committing.on(.Lost { ended: true }) == .Unknown
+    assert State.Committing.on(.Lost { ended: false }) == .Unknown
+    // The server answered that it didn't commit.
+    assert State.Committing.on(.Undone) == .RolledBack
+}
+
+test "only an answered commit is committed" {
+    for s in STATES { for e in EVENTS { if next(s, e) == .Some(State.Committed) { assert s == .Committing && e == .Committed } } }
+}
+
+test "what ended only starts again" {
+    for s in STATES { if s.ended() { assert !s.pending(); for e in EVENTS { assert (next(s, e) is .None) == (e != .Started) } } }
+}
+
+test "what is done after a run" {
+    assert after(Run { manual: false }) == .Commit
+    assert after(Run { manual: true }) == .Keep
+    assert after(Run { manual: false, risky: true }) == .Keep
+    assert after(Run { manual: true, changed: false }) == .Forget
+    assert after(Run { manual: false, failed: true, risky: true }) == .UndoAll
+    assert after(Run { manual: true, joined: true, failed: true }) == .UndoRun
+    // A SELECT to look at what is pending doesn't confirm it.
+    assert after(Run { manual: false, joined: true, changed: false }) == .Keep
+}
+
+test "the countdown" {
+    let s: u64 = 1_000_000_000
+    assert clock(left_s(WAIT_S * s, 0)) == "5:00"
+    assert clock(left_s(67 * s, 1)) == "1:07"
+    assert left_s(67 * s, 66 * s + 1) == 1
+    assert left_s(67 * s, 67 * s) == 0
+    assert left_s(67 * s, 90 * s) == 0
+}

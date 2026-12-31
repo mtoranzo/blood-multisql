@@ -2,6 +2,7 @@
 namespace bmsql.odbc
 
 pub const NO_REASON: str = "The ODBC driver didn't report the reason."
+pub const TOO_MANY: str = "The database has too many objects to compare it."
 
 /// Functions of odbc32.dll. Handles travel as u64: on Windows x64 they take the same space as a
 /// pointer. A list without `@ptr` is passed as (pointer, count).
@@ -30,18 +31,49 @@ pub shareable extern service Api {
 const NO_DATA: i16 = 100
 const MAX_ROWS: u64 = 500
 const MAX_CELL: u64 = 2000
+const WHOLE_PIECE: u64 = 16000
+/// What a cell takes besides its text.
+pub const CELL_COST: u64 = 40
 
-/// `line` is relative to the batch sent; 0 if the driver doesn't report it.
-pub enum Error { Sql { msg: str, line: u64, denied: bool } }
+/// `line` is relative to the batch sent; 0 if the driver doesn't report it. `state` and `code` are the first ones that the driver and the server give.
+pub enum Error { Sql { msg: str, line: u64, denied: bool, state: str, code: i64 } }
+
+/// The connection is no longer there: it isn't that the server refused something.
+pub fn is_lost(state: str) -> bool { state.starts_with("08") || one(state, ["57P01", "57P02", "57P03", "HYT01"]) }
+
+/// Someone else has locked what was asked for, and the time to wait for it ran out.
+pub fn is_lock(state: str, code: i64) -> bool { state == "55P03" || code == 1222 || code == 1205 }
+
+priv fn one(t: str, list: [str]) -> bool { for x in list { if x == t { return true } }; false }
 
 /// `until` is the time limit for what runs next, on the clock of `std.perf.now_ns`; 0 is no limit.
-@derive(Copy) pub struct Conn { priv env: u64, priv dbc: u64, pub until: u64 = 0 }
+/// `job` is the request it works for, if it has a number.
+@derive(Copy) pub struct Conn { priv env: u64, priv dbc: u64, pub until: u64 = 0, pub job: u64 = 0 }
 
 /// Statement in progress. Another thread cancels it on request or when its time runs out.
-@derive(Copy) pub struct Active { pub stmt: u64, pub until: u64 }
+@derive(Copy) pub struct Active { pub stmt: u64, pub until: u64, pub job: u64 = 0 }
 
-/// `numeric` tells which columns hold numbers; empty if unknown.
-pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<str>>, pub truncated: bool, pub numeric: Vec<bool> = [] }
+/// Statements of a request, among those in progress.
+pub fn of_job(v: Vec<Active>, job: u64) -> Vec<u64> { let out: Vec<u64> = []; for a in v { if job != 0 && a.job == job { out.push(a.stmt) } }; out }
+
+/// Cancels what a request has in progress, and nothing else: while the lock is held, no statement can start, end or change owner.
+pub fn cancel_job(active: std.sync.Mutex<Vec<Active>>, job: u64) needs { Api } { active.with { mut v => for st in of_job(v, job) { let _ = Api.cancel(st) } } }
+
+pub fn cancel_all(active: std.sync.Mutex<Vec<Active>>) needs { Api } { active.with { mut v => for a in v { let _ = Api.cancel(a.stmt) } } }
+
+/// Cancels what should have ended before `now`.
+pub fn cancel_late(active: std.sync.Mutex<Vec<Active>>, now: u64) needs { Api } { active.with { mut v => for a in v { if a.until != 0 && now >= a.until { let _ = Api.cancel(a.stmt) } } } }
+
+/// `numeric` tells which columns hold numbers; empty if unknown. `count` are the rows read, also those that weren't kept.
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<str>>, pub truncated: bool, pub numeric: Vec<bool> = [], pub count: u64 = 0 }
+
+/// What is kept of each result: rows, letters of a cell and bytes in all. `drain`: the rest is read all the same, because stopping halfway can undo what the batch changes.
+@derive(Copy) pub struct Reach { pub rows: u64, pub cell: u64 = MAX_CELL, pub bytes: u64 = NO_LIMIT, pub drain: bool = false }
+
+const NO_LIMIT: u64 = 1 << 60
+
+/// What a batch hands over while it runs. The rows affected are -1 when the server doesn't say how many.
+pub enum Got { Table(Table), Affected(i64), Messages(Vec<str>) }
 
 /// What a batch returned.
 pub struct Output { pub affected: i64 = 0, pub messages: Vec<str> = [], pub tables: Vec<Table> = [] }
@@ -65,7 +97,7 @@ pub fn strip_prefixes(s: str) -> str {
     t[0..cut].clone()
 }
 
-priv struct Diag { texts: Vec<str>, line: u64, denied: bool }
+priv struct Diag { texts: Vec<str>, line: u64, denied: bool, state: str = "", code: i64 = 0 }
 
 priv fn diagnostics(kind: i16, handle: u64) -> Diag needs { Api } {
     let d = Diag { texts: [], line: 0, denied: false }
@@ -77,6 +109,7 @@ priv fn diagnostics(kind: i16, handle: u64) -> Diag needs { Api } {
         let len: i16 = 0
         if !ok(Api.diag(kind, handle, rec, mut state, mut native, mut msg, mut len)) { break }
         let t = strip_prefixes(wide_text(msg, len.to_u64()))
+        if rec == 1 { d.state = wide_text(state, 5); d.code = native.to_i64() }
         // SQLSTATE 28xxx is a rejected login; the Postgres driver only says it in the text.
         if (state[0] == 50 && state[1] == 56) || t.contains("password authentication failed") { d.denied = true }
         if t.len() > 0 { d.texts.push(move t) }
@@ -92,7 +125,7 @@ priv fn diagnostics(kind: i16, handle: u64) -> Diag needs { Api } {
 priv fn failure(kind: i16, handle: u64) -> Error needs { Api } {
     let d = diagnostics(kind, handle)
     let msg = if d.texts.len() == 0 { NO_REASON } else { std.text.join(d.texts, " · ") }
-    Error.Sql { msg, line: d.line, denied: d.denied }
+    Error.Sql { msg, line: d.line, denied: d.denied, state: d.state.clone(), code: d.code }
 }
 
 /// Name of the installed MySQL driver; empty if there is none.
@@ -155,9 +188,33 @@ pub fn Conn.rollback(c: Conn) needs { Api } fails { Error } {
     if !ok(Api.end_tran(2, c.dbc, 1)) { fail failure(2, c.dbc) }
 }
 
+/// SQL Server sends the decimals under 1 without their zero: `.50`, `-.50`.
+priv fn with_zero(move x: str) -> str { if x.starts_with(".") { "0$x" } else if x.starts_with("-.") { "-0${x[1..x.len()]}" } else { x } }
+
 priv fn is_number(kind: i16) -> bool { (kind >= 2 && kind <= 8) || kind == -5 || kind == -6 }
 
-priv fn read_table(st: u64, cols: i16, limit: u64) -> Table needs { Api } fails { Error } {
+/// A cell of up to `most` letters, which the driver hands over in pieces. `.None` is NULL.
+priv fn read_whole(st: u64, col: u16, mut buf: Vec<u16>, most: u64) -> Option<str> needs { Api } fails { Error } {
+    let all: Vec<u16> = []
+    loop {
+        let got: i64 = 0
+        let room = (buf.len() * 2).to_i64()
+        let r = Api.get_data(st, col, -8, mut buf, room, mut got)
+        if r == NO_DATA { break }
+        if !ok(r) { fail failure(3, st) }
+        if got == -1 { return .None }
+        // While there is more, `got` is what was left, or -4 if the driver doesn't know.
+        let last = got >= 0 && got.to_u64() / 2 < buf.len()
+        let n = if last { got.to_u64() / 2 } else { buf.len() - 1 }
+        if last && all.len() == 0 { return .Some(wide_text(buf, n)) }
+        all.append_move(buf[0..n].to_vec())
+        if last { break }
+        if all.len() >= most { let t = wide_text(all, most); t.push("…"); return .Some(t) }
+    }
+    .Some(wide_text(all, all.len()))
+}
+
+priv fn read_table(st: u64, cols: i16, reach: Reach) -> Table needs { Api } fails { Error } {
     let t = Table { columns: [], rows: [], truncated: false }
     for i in 1..=cols.to_u64() {
         let name = Vec.filled<u16>(256, 0)
@@ -170,22 +227,26 @@ priv fn read_table(st: u64, cols: i16, limit: u64) -> Table needs { Api } fails 
         t.columns.push(wide_text(name, len.to_u64()))
         t.numeric.push(is_number(kind))
     }
-    let buf = Vec.filled<u16>(MAX_CELL, 0)
+    let whole = reach.cell > MAX_CELL
+    let bytes: u64 = 0
+    let buf = Vec.filled<u16>(if whole { WHOLE_PIECE } else { MAX_CELL }, 0)
     loop {
         let rc = Api.fetch(st)
         if rc == NO_DATA { break }
         if !ok(rc) { fail failure(3, st) }
-        if t.rows.len() >= limit { t.truncated = true; break }
+        if t.rows.len() >= reach.rows || bytes >= reach.bytes { t.truncated = true; if !reach.drain { break }; t.count += 1; continue }
+        t.count += 1
         let row: Vec<str> = []
         for i in 1..=cols.to_u64() {
+            if whole { let x = read_whole(st, i.to_u16(), mut buf, reach.cell)? ?? "NULL"; if t.numeric[i - 1] { x = with_zero(move x) }; bytes += x.len() + CELL_COST; row.push(move x); continue }
             let got: i64 = 0
             let r = Api.get_data(st, i.to_u16(), -8, mut buf, (MAX_CELL * 2).to_i64(), mut got)
             if !ok(r) { fail failure(3, st) }
             if got == -1 { row.push("NULL"); continue }
-            let whole = got >= 0 && got.to_u64() / 2 < MAX_CELL
-            let cell = wide_text(buf, if whole { got.to_u64() / 2 } else { MAX_CELL - 1 })
-            if !whole { cell.push("…") }
-            row.push(move cell)
+            let fits = got >= 0 && got.to_u64() / 2 < MAX_CELL
+            let cell = wide_text(buf, if fits { got.to_u64() / 2 } else { MAX_CELL - 1 })
+            if !fits { cell.push("…") }
+            row.push(if t.numeric[i - 1] { with_zero(move cell) } else { cell })
         }
         t.rows.push(move row)
     }
@@ -194,36 +255,53 @@ priv fn read_table(st: u64, cols: i16, limit: u64) -> Table needs { Api } fails 
 
 /// Sends a batch and goes through all its results: an error may come after the first one.
 /// `active` holds the running statement so another thread can cancel it.
-pub fn Conn.run(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>) -> Output needs { Api } fails { Error } { c.run_up_to(sql, active, MAX_ROWS)? }
+pub fn Conn.run(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>) -> Output needs { Api } fails { Error } { c.gather(sql, active, Reach { rows: MAX_ROWS })? }
 
 /// The same, with another limit of rows per result.
-pub fn Conn.run_up_to(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>, limit: u64) -> Output needs { Api } fails { Error } {
+pub fn Conn.run_up_to(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>, limit: u64) -> Output needs { Api } fails { Error } { c.gather(sql, active, Reach { rows: limit })? }
+
+/// The same, without cutting the long texts.
+pub fn Conn.run_whole(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>, limit: u64) -> Output needs { Api } fails { Error } { c.gather(sql, active, Reach { rows: limit, cell: NO_LIMIT })? }
+
+priv fn Conn.gather(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>, reach: Reach) -> Output needs { Api } fails { Error } {
+    let s = Output {}
+    c.send(sql, active, reach) { move got => {
+        match move got {
+            .Table(t) => s.tables.push(move t)
+            .Affected(n) => if n > 0 { s.affected += n }
+            .Messages(l) => for m in l { s.messages.push(m.clone()) }
+        }
+        true
+    } }?
+    s
+}
+
+/// Hands over each thing as soon as it is read, so what came before an error isn't lost. It stops when `each` says no.
+pub fn Conn.send(c: Conn, sql: str, active: std.sync.Mutex<Vec<Active>>, reach: Reach, each: |move Got| -> bool) needs { Api } fails { Error } {
     let st: u64 = 0
     if !ok(Api.alloc(3, c.dbc, mut st)) { fail failure(2, c.dbc) }
-    active.with { mut v => v.push(Active { stmt: st, until: c.until }) }
+    active.with { mut v => v.push(Active { stmt: st, until: c.until, job: c.job }) }
     defer {
         active.with { mut v =>
             for i in 0..v.len() { if v[i].stmt == st { let _ = try v.remove(i); break } }
         }
         let _ = Api.free(3, st)
     }
-    let s = Output {}
     let rc = Api.exec(st, std.utf16.utf8_to_utf16(sql))
     // SQL_NO_DATA in the first answer is an UPDATE or DELETE without rows, not the end of the batch.
     if rc == NO_DATA { rc = 0 }
     while rc != NO_DATA {
         if !ok(rc) { fail failure(3, st) }
-        if rc == 1 { for m in diagnostics(3, st).texts { s.messages.push(m.clone()) } }
+        if rc == 1 { let l = diagnostics(3, st).texts; if l.len() > 0 { if !each(.Messages(move l)) { return } } }
         let cols: i16 = 0
         let _ = Api.cols(st, mut cols)
-        if cols > 0 { s.tables.push(read_table(st, cols, limit)?) } else {
+        if cols > 0 { if !each(.Table(read_table(st, cols, reach)?)) { return } } else {
             let n: i64 = 0
             let _ = Api.row_count(st, mut n)
-            if n > 0 { s.affected += n }
+            if !each(.Affected(n)) { return }
         }
         rc = Api.more(st)
     }
-    s
 }
 
 /// First cell of a query; empty if there are no rows.

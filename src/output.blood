@@ -52,7 +52,10 @@ priv fn runs(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
                 v.on_click(.RunView(i))
                 v.describe_label("${c.kind.name(t.lang)} ${c.time_of_day}: ${c.text}")
                 icon(mut v, t, "i", if !c.finished { .Active } else if c.severe { .Bad } else { .Good })
-                cell(mut v, "n", "${c.kind.name(t.lang)} ${c.time_of_day}", own_w - 50.0, t.ink, ui.FACE_SEMIBOLD, false)
+                // In a small window the seconds go before the time is cut.
+                let whole = "${c.kind.name(t.lang)} ${c.time_of_day}"
+                let label = if c.time_of_day.len() > 5 && v.measure_text(whole, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) > own_w - 50.0 { whole[0..whole.len() - 3].clone() } else { whole }
+                cell(mut v, "n", label, own_w - 50.0, t.ink, ui.FACE_SEMIBOLD, false)
             }
         }
     }
@@ -87,13 +90,13 @@ priv fn ran_on(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
     }
 }
 
-priv fn tab_button(mut v: ui.View<Msg>, t: Theme, k: u64, label: str, selected: bool, margin: f32) {
+priv fn tab_button(mut v: ui.View<Msg>, t: Theme, k: u64, label: str, selected: bool, margin: f32, move msg: Msg) {
     let f = ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
     let w = v.measure_text(label, f) + margin
     v.stack("s$k", ui.Box { w: fixed(w), h: fixed(STRIP) }) { mut v =>
         let id = v.scope_id().child("b")
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hov), color: .Some(t.ink), font: f, text_align: .Some(.Center), pad: ui.Insets { top: center_pad(STRIP), left: 0.0, right: 0.0, bottom: center_pad(STRIP) }, focus_for: id })
-        v.button_box("b", label, .Fill, .Fill, st, .Tab(k))
+        v.button_box("b", label, .Fill, .Fill, st, move msg)
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         if selected {
             v.col("l", ui.Box { h: .Fill }) { mut v =>
@@ -116,16 +119,16 @@ priv fn details(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
         let compact = w < (if s.contrasts.len() > 0 { 900.0 } else { 790.0 })
         let margin: f32 = if compact { 14.0 } else { 22.0 }
         strip(mut v, t, "t", STRIP) { mut v =>
-            tab_button(mut v, t, 0, t.lang.tr("Messages", "Mensajes"), s.tab == 0, margin)
-            tab_button(mut v, t, 1, if rows > 0 { t.lang.tr("Results ($rows)", "Resultados ($rows)") } else { t.lang.tr("Results", "Resultados") }, s.tab == 1, margin)
-            tab_button(mut v, t, 2, t.lang.tr("Status", "Estado"), s.tab == 2, margin)
+            tab_button(mut v, t, 0, t.lang.tr("Messages", "Mensajes"), s.tab == 0, margin, .Tab(0))
+            tab_button(mut v, t, 1, if rows > 0 { t.lang.tr("Results ($rows)", "Resultados ($rows)") } else { t.lang.tr("Results", "Resultados") }, s.tab == 1, margin, .Tab(1))
+            tab_button(mut v, t, 2, t.lang.tr("Status", "Estado"), s.tab == 2, margin, .Tab(2))
             if compares {
                 let d = bmsql.run.different(s.runs[s.viewed].comparison())
-                tab_button(mut v, t, 3, if d > 0 { t.lang.tr("Comparison ($d)", "Comparación ($d)") } else { t.lang.tr("Comparison", "Comparación") }, s.tab == 3, margin)
+                tab_button(mut v, t, 3, if d > 0 { t.lang.tr("Comparison ($d)", "Comparación ($d)") } else { t.lang.tr("Comparison", "Comparación") }, s.tab == 3, margin, .Tab(3))
             }
             if s.contrasts.len() > 0 {
                 let d = s.odd_count()
-                tab_button(mut v, t, 4, if d > 0 { t.lang.tr("Differences ($d)", "Diferencias ($d)") } else { t.lang.tr("Differences", "Diferencias") }, s.tab == 4, margin)
+                tab_button(mut v, t, 4, if d > 0 { t.lang.tr("Differences ($d)", "Diferencias ($d)") } else { t.lang.tr("Differences", "Diferencias") }, s.tab == 4, margin, .Tab(4))
             }
             v.space()
             if exists && !(compact && s.tab == 1) { if s.runs[s.viewed].finished { button_of(mut v, t, "report", t.lang.tr("Report…", "Informe…"), "", "", .Plain, true, 28.0, .Report) } }

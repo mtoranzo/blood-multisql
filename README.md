@@ -7,31 +7,40 @@
 [![Release](https://img.shields.io/github/v/release/mtoranzo/blood-multisql?label=release)](https://github.com/mtoranzo/blood-multisql/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
-[![BLOOD 0.0.26](https://img.shields.io/badge/BLOOD-0.0.26-dc1f3a)](https://github.com/anomalyco/blood)
+[![BLOOD 0.0.28](https://img.shields.io/badge/BLOOD-0.0.28-dc1f3a)](https://github.com/anomalyco/blood)
 
-Windows desktop application that runs several SQL scripts on many databases at once. It validates first, without applying changes. If something fails during the run, it rolls back every database, or only the one that failed.
+Windows desktop application to explore databases, run several SQL scripts on many of them at once and compare their structures. It validates first, without applying changes. If something fails during the run, it rolls back every database, or only the one that failed.
 
-It is written in [BLOOD](https://blood.so) 0.0.26, a language in pre-alpha stage.
+It is written in [BLOOD](https://blood.so) 0.0.28, a language in pre-alpha stage.
 
-![Main window](docs/images/light.png)
+![Explore: servers, databases, a query and its results](docs/images/light.png)
 
-<details><summary>Dark theme</summary>
+<details><summary>More screenshots: running on many databases, comparing structures and the dark theme</summary>
 
-![Main window, dark theme](docs/images/dark.png)
+![Run on many databases: scripts, databases and the results of each one](docs/images/run.png)
+
+![Compare structures: the objects that differ and their SQL side by side](docs/images/compare.png)
+
+![Explore, dark theme](docs/images/dark.png)
 
 </details>
 
 ## What it does
 
-- **Distribution lists** with databases from different servers and engines, and an environment: Production, Test or Development.
+- **Explore** servers, databases, tables, views and code: sizes, last backup, columns, indexes, relations, definition and rows. It only reads. **Sessions** shows who is connected and who is blocking whom.
+- **Query** any database in tabs, with the results of every `SELECT` one below the other. It is read-only until you allow changes in that tab. Writing `USE` offers the databases of the server and moves the tab to the one you choose. Opens and saves `.sql` files, with the last 20 at hand, writes the `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `CREATE` of a table, and exports to Excel.
+- **Execution plan**: how the server would run a query, without running it, or with the real rows after running it. It points out the costliest step and the indexes the server suggests.
+- **Change data** from a query, with transactions: automatic, committed only if everything goes well, or manual, pending until you commit or roll back. What has no `WHERE` always waits for you.
+- **Distribution lists** with databases from different servers and engines. Each server has an environment: Production, Test or Development.
 - **Ordered scripts**, with a built-in editor and warnings about risky statements, such as a `DELETE` without `WHERE`.
 - **Validate**: runs everything inside a transaction and rolls it back.
 - **Run**: only enabled after a successful validation. If the affected rows don't match those of the validation, it asks before committing (in "every database" mode).
 - **Retry** only on the databases left unchanged, after an error.
 - **Instant results** per database, status per script, comparison with the validation and report (HTML, PDF or text). Export to Excel, CSV or text.
 - **Differences**: points out the databases that returned something different from the rest, row by row.
-- **Compare structures**: which tables, columns, procedures, functions and triggers each database lacks, has in excess or has differently.
-- **Completion** in the editor, with the tables and columns of the chosen database.
+- **Compare structures** of any two databases, or of several with one: which tables, views, procedures, functions and triggers each database lacks, has in excess or has differently, with the SQL of both side by side.
+- **Completion** in both editors: tables, columns and whole joins by foreign key, with their alias and condition. It doesn't ask the server while you type.
+- **History and snippets**: every query you ran, with its database and result, and pieces of SQL to use again.
 - **Time limit** per script, and a Windows notification when a long run ends.
 - **Projects** (`.bmsql`) with the scripts, the databases and the options, without passwords.
 - **Run history**. It doesn't repeat a script that was already run on a database, unless you ask for it.
@@ -47,6 +56,19 @@ It is written in [BLOOD](https://blood.so) 0.0.26, a language in pre-alpha stage
 
 This is a new project: try it on test databases before using it in production, and read the [limits](docs/guide.md#limits).
 
+## Performance
+
+| What | SQL Server | PostgreSQL |
+| --- | ---: | ---: |
+| Run a script of 4 statements on 1 database | 0.06 s | 0.06 s |
+| On 30 databases, one by one | 1.12 s | 1.68 s |
+| On 30 databases, 6 at once | 0.47 s | 0.52 s |
+| Query 50,000 rows | 0.17 s | 0.42 s |
+
+It opens in 0.22 s and is a single file of 5 MB. It uses 156 MB of memory when it has just been opened, 191 MB at the peak of that run, and 207 MB with 50,000 rows on screen. After closing them, 193 MB remain.
+
+Medians measured on 2026-12-30 with an AMD Ryzen 7 7445HS, 64 GB and an NVMe disk, on Windows 11. The databases were small and in containers on the same PC, so there is no network delay: with real servers it takes longer. The [guide](docs/guide.md#performance) has all the numbers and how to repeat them.
+
 ## Install
 
 Download `BloodMultiSQL-Setup.exe` from the [latest release](https://github.com/mtoranzo/blood-multisql/releases/latest). It installs for your user, without administrator rights, and is removed from Windows Settings. If you prefer not to install anything, `BloodMultiSQL.exe` works on its own.
@@ -59,7 +81,7 @@ You also need the ODBC driver of each engine you use: [ODBC Driver 18 for SQL Se
 
 You need 64-bit Windows 10 or 11 and:
 
-- BLOOD 0.0.26
+- BLOOD 0.0.28
 - LLVM
 - Visual Studio Build Tools 2022 with C++
 
@@ -82,9 +104,9 @@ The integration tests use Docker, with throwaway databases that only listen on y
 | Folder | Contents |
 | --- | --- |
 | `src` | BLOOD code, and in `src/native` what needs C: Windows dialogs, clipboard, language and credentials |
-| `docs` | [User guide](docs/guide.md) and images. `docs/es` has the [guide in Spanish](docs/es/guia.md) and the original interface prototype |
+| `docs` | [User guide](docs/guide.md) and images. `docs/es` has the [guide in Spanish](docs/es/guia.md) and the prototypes of the interface: [explore](docs/es/prototipo/explorador.html) and [run](docs/es/prototipo/index.html) |
 | `installer` | Source of the installer |
-| `tests` | Containers and script of the integration tests |
+| `tests` | Containers and script of the integration tests, and the script that measures the performance |
 
 ## Development
 

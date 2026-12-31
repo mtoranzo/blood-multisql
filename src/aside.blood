@@ -1,0 +1,206 @@
+/// Drawing of the panel next to the tabs of the explorer: properties, history of queries and snippets.
+namespace bmsql.window
+
+const PAST_ROW: f32 = 66.0
+const SHELF_BAR: f32 = 40.0
+/// Lines of SQL of each row, and letters to color of a long one.
+const SQL_LINES: u64 = 2
+const SHOWN_SQL: u64 = 400
+
+priv fn panel_name(p: Panel, lang: bmsql.lang.Lang) -> str { match p { .Properties => lang.tr("Properties", "Propiedades"), .History => lang.tr("History", "Historial"), .Snippets => lang.tr("Snippets", "Fragmentos") } }
+
+priv fn aside(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    panel(mut v, t, "properties", SIDE_W, height) { mut v =>
+        strip(mut v, t, "t", STRIP) { mut v =>
+            let i: u64 = 0
+            for p in [Panel.Properties, .History, .Snippets] { tab_button(mut v, t, i, panel_name(p, t.lang), s.aside.panel == p, 16.0, .Reuse(.Panel(p))); i += 1 }
+            v.space()
+            icon_button(mut v, t, "close", t.lang.tr("Close panel", "Cerrar panel"), "xmark", .Flat, true, .Explore(.Properties(false)))
+        }
+        rule(mut v, t, "r")
+        let free = height - STRIP - 3.0
+        match s.aside.panel { .Properties => properties(s, t, mut v, free), .History => past(s, t, mut v, free), .Snippets => shelf(s, t, mut v, free) }
+    }
+}
+
+/// The beginning of a query in one line, with its colors.
+priv fn outline(sql: str, engine: bmsql.sql.Engine) -> Vec<bmsql.sql.Span> {
+    let k = std.num.min(sql.len(), SHOWN_SQL)
+    while k < sql.len() && sql.byte(k) & 0xC0 == 0x80 { k -= 1 }
+    let out: Vec<bmsql.sql.Span> = []
+    for line in bmsql.sql.colorize(sql[0..k], engine) {
+        let first = true
+        for x in line {
+            let t = if first { x.text.trim_start().clone() } else { x.text.clone() }
+            if t.len() == 0 { continue }
+            if first && out.len() > 0 { out.push(bmsql.sql.Span { kind: .Normal, text: " " }) }
+            first = false
+            out.push(bmsql.sql.Span { kind: x.kind, text: t })
+        }
+    }
+    out
+}
+
+/// Row with a query and, below it, what it is.
+priv fn sql_row(mut v: ui.View<Msg>, s: State, t: Theme, i: u64, area: u64, shift: f32, sql: str, engine: bmsql.sql.Engine, detail: str, tone: ui.Color, label: str, menu: Option<u64>, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), hover_bg: .Some(t.hov), pad: ui.Insets { left: 10.0, right: 10.0, top: 6.0, bottom: 5.0 } })
+    // The bar of the scroller takes its place on the right.
+    let w = SIDE_W - 2.0 - 12.0 - 20.0
+    v.col_at("row", i, ui.Box { w: fixed(w + 20.0), h: fixed(PAST_ROW), style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        let cw = v.measure_text("00000000000000000000", ui.Font.sized(13.0, ui.FACE_MONO)) / 20.0
+        let n = (w / cw).to_u64()
+        let line = outline(sql, engine)
+        let flat = ""
+        for x in line { flat.push(x.text) }
+        let skip: u64 = 0
+        for k in 0..SQL_LINES {
+            // No line starts with the space between two words.
+            if k > 0 && slice_letters(flat, skip, 1) == " " { skip += 1 }
+            v.row_at("sql", k, ui.Box { h: fixed(17.0) }) { mut v => v.decorative(); spans(mut v, t, line, cw, skip, n, 17.0) }
+            skip += n
+        }
+        v.row("what", ui.Box { h: fixed(20.0), align: .Center }) { mut v =>
+            cell(mut v, "d", detail, w - (if menu is .None { 0.0 } else { 26.0 }), tone, ui.FACE_REGULAR, false)
+            if menu is .Some(k) {
+                v.space()
+                // Where it is drawn, for whoever opens it without the mouse.
+                button_of(mut v, t, "more", "…", t.lang.tr("Options of $detail", "Opciones de $detail"), "", .Flat, true, 20.0, .Reuse(.SnippetMenu { i: k, x: s.width - MARGIN - SIDE_W, y: s.height - FOOT_H - s.aside_height() + STRIP + SHELF_BAR + (i + 1).to_f32() * PAST_ROW - shift }))
+            }
+        }
+        rule(mut v, t, "r")
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button, .. } => if button == .Right { if menu is .Some(k) { .Send(.Reuse(.SnippetMenu { i: k, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass } } else { .Pass }
+        // A row that listens to the mouse doesn't let the wheel reach the list.
+        .Wheel { dx, dy, .. } => .Send(.Scroll { what: area, dx, dy: dy + shift - s.scroll[area] })
+        _ => .Pass
+    } }
+}
+
+fn State.aside_height(s: State) -> f32 { s.height - NAV_H - FOOT_H }
+
+/// What the list has really moved: `scroll` can be past the end.
+priv fn shift_of(s: State, area: u64, n: u64, height: f32) -> f32 { std.num.min(s.scroll[area], std.num.max(n.to_f32() * PAST_ROW - height, 0.0)) }
+
+/// How a query ended, and the color to say it in.
+priv fn ending(x: bmsql.past.Entry, t: Theme) -> (str, ui.Color) {
+    // The doubt goes before the error: it is what has to be looked at.
+    if x.fate == "unknown" { return (t.lang.tr("check manually", "revisá a mano"), t.err) }
+    if x.error.len() > 0 { return (t.lang.tr("error: ${x.error}", "error: ${x.error}"), t.err) }
+    if x.stopped { return (t.lang.tr("stopped", "detenida"), t.warn) }
+    if x.fate.len() > 0 {
+        let rows = if x.affected is .Some(n) { let k = bmsql.explore.thousands(n, t.lang); if n == 1 { t.lang.tr("1 row, ", "1 fila, ") } else { t.lang.tr("$k rows, ", "$k filas, ") } } else { "" }
+        return match x.fate {
+            "committed" => ("$rows${t.lang.tr("committed", "confirmado")}, ${seconds_fine(x.ms, t.lang)}", t.ok)
+            "undone" => ("$rows${t.lang.tr("rolled back", "volvió atrás")}", t.dim)
+            "expired" => ("$rows${t.lang.tr("rolled back by itself", "volvió atrás sola")}", t.warn)
+            "lost" => ("$rows${t.lang.tr("connection lost, rolled back", "se cortó, volvió atrás")}", t.warn)
+            _ => ("$rows${t.lang.tr("not committed", "sin confirmar")}", t.warn)
+        }
+    }
+    let n = bmsql.explore.thousands(x.rows, t.lang)
+    let rows = if x.rows == 1 { t.lang.tr("1 row", "1 fila") } else { t.lang.tr("$n rows", "$n filas") }
+    ("$rows${if x.more { "+" } else { "" }}, ${seconds_fine(x.ms, t.lang)}", t.dim)
+}
+
+priv fn past(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    let w = SIDE_W - 2.0
+    strip(mut v, t, "find", SHELF_BAR) { mut v => field(mut v, s, t, C_PAST, t.lang.tr("Search the history", "Buscar en el historial"), t.lang.tr("Search queries", "Buscar consultas"), .Fill) }
+    rule(mut v, t, "r1")
+    let note = if s.aside.past_error.len() > 0 { s.aside.past_error.clone() } else if !s.cfg.keep_queries { t.lang.tr("New queries aren't being saved.", "Las consultas nuevas no se guardan.") } else { "" }
+    let note_h = if note.len() > 0 { notice_height(note, w) } else { 0.0 }
+    if note.len() > 0 { v.col("note", ui.Box { h: fixed(note_h) }) { mut v => notice(mut v, t, "n", note, w) } }
+    let free = height - SHELF_BAR * 2.0 - 2.0 - note_h
+    let n = s.aside.found.len()
+    v.col("list", ui.Box { h: fixed(free) }) { mut v =>
+        if n == 0 { empty_state(mut v, t, if s.aside.past.entries.len() > 0 { t.lang.tr("No query has that text.", "Ninguna consulta tiene ese texto.") } else { t.lang.tr("The queries you run will be here.", "Acá van a estar las consultas que ejecutes.") }, w) }
+        else {
+            let shift = shift_of(s, R_PAST, n, free)
+            scroller(mut v, t, "rows", s, R_PAST, n, free, PAST_ROW) { mut v, i =>
+                let k = s.aside.found[i]
+                let x = s.aside.past.entries[k]
+                let (how, tone) = ending(x, t)
+                let when = if x.date.len() < 16 { x.date.clone() } else if x.date[0..10] == s.aside.today { x.date[11..16].clone() } else { x.date[0..16].clone() }
+                sql_row(mut v, s, t, i, R_PAST, shift, x.sql, s.engine_of(x.server), "$when · ${x.db} · $how", tone, t.lang.tr("Open in a new query: ${bmsql.run.flat(x.sql)}. $when, ${x.place}.${x.db}, $how", "Abrir en una consulta nueva: ${bmsql.run.flat(x.sql)}. $when, ${x.place}.${x.db}, $how"), .None, .Reuse(.Past(k)))
+            }
+        }
+    }
+    rule(mut v, t, "r2")
+    strip(mut v, t, "bottom", SHELF_BAR) { mut v =>
+        option(mut v, t, "keep", t.lang.tr("Save queries", "Guardar consultas"), mark(s.cfg.keep_queries), true, .Reuse(.KeepPast))
+        v.space()
+        button(mut v, t, "clear", t.lang.tr("Clear…", "Borrar…"), "", .Flat, s.aside.past.entries.len() > 0 || s.aside.past_broken, .Reuse(.ClearPast(false)))
+    }
+}
+
+priv fn shelf(s: State, t: Theme, mut v: ui.View<Msg>, height: f32) {
+    let w = SIDE_W - 2.0
+    strip(mut v, t, "new", SHELF_BAR) { mut v => button(mut v, t, "add", t.lang.tr("Save query as snippet…", "Guardar consulta como fragmento…"), "", .Plain, !s.aside.shelf_broken && s.snippet_text().trim().len() > 0, .Reuse(.SnippetNew)) }
+    rule(mut v, t, "r1")
+    let note = s.aside.shelf_error.clone()
+    let note_h = if note.len() > 0 { notice_height(note, w) } else { 0.0 }
+    if note.len() > 0 { v.col("note", ui.Box { h: fixed(note_h) }) { mut v => notice(mut v, t, "n", note, w) } }
+    let free = height - SHELF_BAR - 1.0 - note_h
+    let engine = s.query_engine()
+    let list = s.aside.shelf.for_engine(engine)
+    if list.len() == 0 { empty_state(mut v, t, t.lang.tr("There are no snippets. Write a query to save it here.", "No hay fragmentos. Escribí una consulta para guardarla acá."), w); return }
+    let shift = shift_of(s, R_SHELF, list.len(), free)
+    scroller(mut v, t, "rows", s, R_SHELF, list.len(), free, PAST_ROW) { mut v, i =>
+        let k = list[i]
+        let x = s.aside.shelf.list[k]
+        let only = match x.only { 1 => "SQL Server", 2 => "PostgreSQL", 3 => "MySQL", _ => "" }
+        // Without a query, the ones of every engine are seen.
+        let name = if engine is .None && only.len() > 0 { "${x.name} · $only" } else { x.name.clone() }
+        sql_row(mut v, s, t, i, R_SHELF, shift, x.sql, engine ?? .SqlServer, name, t.dim, t.lang.tr("Insert ${x.name}", "Insertar ${x.name}"), .Some(k), .Reuse(.Snippet(k)))
+    }
+}
+
+/// Menu of a snippet, where it was asked for.
+priv fn snippet_menu(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let i = s.aside.chosen
+    let w: f32 = 220.0
+    let x = clamp(s.x.x, 0.0, width - w - 8.0)
+    let y = clamp(s.x.y, 0.0, std.num.max(height - 4.0 * 30.0 - SEPARATOR_H - 14.0, 0.0))
+    v.row("snippet_menu", ui.Box { h: fixed(y) }) { mut v =>
+        v.spacer("x", fixed(x), fixed(1.0))
+        v.col("c", ui.Box { w: fixed(w), h: fixed(y) }) { mut v =>
+            v.spacer("y", fixed(1.0), fixed(y))
+            popup(mut v, t, "menu", w) { mut v =>
+                menu_entry(mut v, t, "insert", t.lang.tr("Insert at the cursor", "Insertar en el cursor"), "", true, .Reuse(.Snippet(i)))
+                menu_entry(mut v, t, "open", t.lang.tr("Open in a new query", "Abrir en una consulta nueva"), "", true, .Reuse(.SnippetOpen(i)))
+                separator(mut v, t, "s")
+                menu_entry(mut v, t, "rename", t.lang.tr("Rename…", "Cambiar nombre…"), "", !s.aside.shelf_broken, .Reuse(.SnippetRename(i)))
+                menu_entry(mut v, t, "delete", t.lang.tr("Delete…", "Eliminar…"), "", !s.aside.shelf_broken, .Reuse(.SnippetDelete { i, sure: false }))
+            }
+        }
+    }
+}
+
+priv fn snippet_dialogs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
+    let new = s.aside.chosen >= s.aside.shelf.list.len()
+    let name = if new { "" } else { s.aside.shelf.list[s.aside.chosen].name.clone() }
+    match s.dialog {
+        .Snippet => dialog_box(mut v, s, t, "d_snippet", if new { t.lang.tr("Save as snippet", "Guardar como fragmento") } else { t.lang.tr("Rename snippet", "Cambiar nombre del fragmento") }, w, { mut v =>
+            labeled(mut v, t, "name", t.lang.tr("Name", "Nombre"), w - 36.0) { mut v => field(mut v, s, t, C_SNIPPET, t.lang.tr("Name", "Nombre"), "", .Fill) }
+            problem(mut v, t, s.form_error, w - 36.0)
+            v.key(.Enter, ui.Mods {}, .Reuse(.SnippetNamed))
+        }) { mut v =>
+            v.space()
+            button(mut v, t, "save", t.lang.tr("Save", "Guardar"), "", .Primary, true, .Reuse(.SnippetNamed))
+            button(mut v, t, "close", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+        }
+        .DeleteSnippet => dialog_box(mut v, s, t, "d_delete_snippet", t.lang.tr("Delete snippet", "Eliminar fragmento"), w, { mut v => paragraph(mut v, t.ink, "p", t.lang.tr("$name will be deleted. This can't be undone.", "Se va a eliminar $name. No se puede deshacer."), w - 36.0) }) { mut v =>
+            v.space()
+            button(mut v, t, "yes", t.lang.tr("Delete", "Eliminar"), "", .Danger, true, .Reuse(.SnippetDelete { i: s.aside.chosen, sure: true }))
+            button(mut v, t, "no", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+        }
+        .ClearPast => dialog_box(mut v, s, t, "d_clear_past", t.lang.tr("Clear the query history", "Borrar el historial de consultas"), w, { mut v => paragraph(mut v, t.ink, "p", t.lang.tr("All the saved queries will be deleted. This can't be undone. The runs on many databases have their own history, which stays.", "Se van a borrar todas las consultas guardadas. No se puede deshacer. Las ejecuciones en varias bases tienen su propio historial, que no cambia."), w - 36.0) }) { mut v =>
+            v.space()
+            button(mut v, t, "yes", t.lang.tr("Clear", "Borrar"), "", .Danger, true, .Reuse(.ClearPast(true)))
+            button(mut v, t, "no", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+        }
+        _ => {}
+    }
+}

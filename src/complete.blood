@@ -1,93 +1,19 @@
-/// Suggests tables, columns and keywords while typing. Works on the text and on the structure of a database; it doesn't connect.
+/// Suggests what can go where the cursor is: joins by foreign key, tables, columns, functions and keywords.
+/// Works on the text and on the names of the database, already read; it doesn't connect.
 namespace bmsql.sql
 
-/// `insert` is what gets written, with quotes if the name needs them.
-pub struct Suggestion { pub text: str, pub insert: str, pub detail: str }
+/// `text` is what is shown and `insert` what gets written. `name` is what it is called, to remember what the user chooses.
+/// `db` is the database that the tab goes to, after a USE. `off`: it is only to be seen.
+pub struct Suggestion { pub text: str, pub insert: str, pub detail: str, pub name: str = "", pub db: str = "", pub off: bool = false }
 
 /// `typed` is how many bytes before the cursor get replaced.
-pub struct Completion { pub typed: u64, pub list: Vec<Suggestion> }
+/// `sure`: something is missing there, so Enter accepts the first one. If not, what was typed may be complete, and it has to be chosen.
+pub struct Completion { pub typed: u64 = 0, pub list: Vec<Suggestion> = [], pub sure: bool = true }
 
-/// Piece of the script. `quoted` if it was a name between quotes or brackets; `t` has them removed.
-priv struct Token { t: str, start: u64, quoted: bool }
-
-/// Table mentioned in the script, with its alias.
-priv struct Source { schema: str, table: str, alias: str, start: u64 }
-
-const MAX_SUGGESTIONS: u64 = 60
-/// Words that come after a table and aren't its alias.
-const NOT_ALIAS: [str; 14] = ["USING", "LIMIT", "OFFSET", "OUTPUT", "OPTION", "PIVOT", "UNPIVOT", "APPLY", "RETURNING", "FOR", "NATURAL", "EXCEPT", "INTERSECT", "FETCH"]
-
-/// Pieces up to `end`, or none if `end` falls inside a comment or a text.
-priv fn tokens(s: str, engine: Engine) -> Vec<Token> {
-    let out: Vec<Token> = []
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        let finish_at = opaque(s, i, engine)
-        if finish_at > i {
-            if b == '[' || b == '`' || (b == '"' && engine != .MySql) { out.push(Token { t: if finish_at > i + 1 { s[i + 1..finish_at - 1].clone() } else { "" }, start: i, quoted: true }) }
-            i = finish_at
-            continue
-        }
-        let j = i + 1
-        if is_word_byte(b) { while j < s.len() && is_word_byte(s.byte(j)) { j += 1 } }
-        if b > ' ' { out.push(Token { t: s[i..j].clone(), start: i, quoted: false }) }
-        i = j
-    }
-    out
-}
-
-/// The position is inside a comment, a text or a quoted name.
-fn inside_opaque(s: str, at: u64, engine: Engine) -> bool {
-    let i: u64 = 0
-    while i < at {
-        let finish_at = opaque(s, i, engine)
-        if finish_at > at { return true }
-        // A line comment ends at the line break, which is where the cursor is.
-        if finish_at == at { return s.byte(i) == '-' || (s.byte(i) == '#' && engine == .MySql) || at == s.len() && finish_at > i && !closed(s, i, finish_at) }
-        i = std.num.max(finish_at, i + 1)
-    }
-    false
-}
-
-/// A text or comment that ends exactly at the end of the script may be unfinished.
-priv fn closed(s: str, i: u64, end: u64) -> bool {
-    if end < i + 2 { return false }
-    let b = s.byte(i)
-    let z = s.byte(end - 1)
-    if b == '/' { return end >= i + 4 && z == '/' && s.byte(end - 2) == '*' }
-    if b == '[' { return z == ']' }
-    z == b
-}
-
-priv fn is_name(x: Token) -> bool { x.quoted || (is_word_byte(x.t.byte(0)) && !(x.t.byte(0) >= '0' && x.t.byte(0) <= '9')) }
-priv fn upper(x: Token) -> str { if x.quoted { "" } else { std.text.ascii_upper_str(x.t.clone()) } }
-
-priv fn sources(ps: Vec<Token>) -> Vec<Source> {
-    let out: Vec<Source> = []
-    let i: u64 = 0
-    while i < ps.len() {
-        let k = upper(ps[i])
-        i += 1
-        if !one_of(k, ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "MERGE", "USING"]) { continue }
-        loop {
-            if i >= ps.len() { break }
-            if !is_name(ps[i]) || one_of(upper(ps[i]), KEYWORDS) { break }
-            let s = Source { schema: "", table: ps[i].t.clone(), alias: "", start: ps[i].start }
-            i += 1
-            while i + 1 < ps.len() && ps[i].t == "." && !ps[i].quoted && is_name(ps[i + 1]) { s.schema = s.table.clone(); s.table = ps[i + 1].t.clone(); i += 2 }
-            if i < ps.len() && upper(ps[i]) == "AS" { i += 1 }
-            if i < ps.len() { if is_name(ps[i]) && !one_of(upper(ps[i]), KEYWORDS) && !one_of(upper(ps[i]), NOT_ALIAS) { s.alias = ps[i].t.clone(); i += 1 } }
-            out.push(move s)
-            // `FROM a, b`
-            if k == "FROM" && i < ps.len() && ps[i].t == "," { i += 1 } else { break }
-        }
-    }
-    out
-}
+const MOST: u64 = 200
 
 fn quote(name: str, engine: Engine) -> str {
-    let plain = name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9') && !one_of(std.text.ascii_upper_str(name.clone()), KEYWORDS)
+    let plain = name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9') && !is_reserved(std.text.ascii_upper_str(name.clone()), engine)
     for i in 0..name.len() {
         let b = name.byte(i)
         if !is_word_byte(b) || (engine == .Postgres && ((b >= 'A' && b <= 'Z') || b == '@' || b == '#')) { plain = false; break }
@@ -102,72 +28,524 @@ priv fn reference(x: bmsql.schema.Item, engine: Engine, always: bool) -> str {
     if x.schema.len() == 0 || (!always && (x.schema == "dbo" || x.schema == "public")) { quote(n, engine) } else { "${quote(x.schema, engine)}.${quote(n, engine)}" }
 }
 
-/// Suggestions in two groups: those that start with what was typed go before those that contain it.
-priv struct Finder { typed: str, first: Vec<Suggestion>, others: Vec<Suggestion>, seen: Vec<str> }
+// ---- Order
 
-priv fn Finder.offer(mut f: Finder, text: str, insert: str, detail: str) {
-    if f.first.len() >= MAX_SUGGESTIONS { return }
-    let t = std.text.lower(text)
-    let starts = t.starts_with(f.typed)
-    if !starts && (f.typed.len() < 2 || f.others.len() >= MAX_SUGGESTIONS || !t.contains(f.typed)) { return }
-    for x in f.seen { if x == t { return } }
-    f.seen.push(t)
-    let s = Suggestion { text: text.clone(), insert: insert.clone(), detail: detail.clone() }
-    if starts { f.first.push(move s) } else { f.others.push(move s) }
+/// `counts` says how many there are of each group and level. `exact`: what was typed is already one of the names.
+priv struct Finder { typed: str, asked: bool, found: Vec<(u64, Suggestion)>, counts: [u64; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], seen: u64 = 0, exact: bool = false }
+
+/// Place of a name in the list; the smallest goes first. None if it doesn't match, if it is what was typed, or if there are already too many like it.
+/// First the group, then how well it matches, then what the user chose the most and, last, the order of the database.
+priv fn Finder.rank(mut f: Finder, group: u64, name: str, used: Map<str, u64>) -> Option<u64> { let level = bmsql.names.level(f.typed, name); f.place(group, level, name, used) }
+
+priv fn Finder.place(mut f: Finder, group: u64, level: u64, name: str, used: Map<str, u64>) -> Option<u64> {
+    if level == bmsql.names.NO_MATCH { return .None }
+    if level == 0 && name.len() == f.typed.len() && name.len() > 0 { f.exact = true; if !f.asked { return .None } }
+    let k = group * 3 + level
+    let times: u64 = if used.is_empty() { 0 } else { std.num.min(used.lookup_str(name) ?? 0, 9999) }
+    if times == 0 && f.counts[k] >= MOST { return .None }
+    f.counts[k] += 1
+    f.seen += 1
+    .Some((k * 10000 + 9999 - times) * 1000000 + f.seen)
 }
 
-priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+priv fn Finder.add(mut f: Finder, rank: u64, move s: Suggestion) {
+    // Tables aren't repeated, and they are the only ones that can be many.
+    if f.found.len() < MOST { for x in f.found { if x.1.insert == s.insert { return } } }
+    f.found.push((rank, move s))
+}
 
-/// What can go where the cursor is, at byte `at`. `asked` if it was requested with Ctrl+Space.
-pub fn complete(s: str, at: u64, engine: Engine, items: Vec<bmsql.schema.Item>, asked: bool, lang: bmsql.lang.Lang) -> Completion {
-    let start = at
-    while start > 0 && is_word_byte(s.byte(start - 1)) { start -= 1 }
-    let r = Completion { typed: at - start, list: [] }
-    let after_dot = start > 0 && s.byte(start - 1) == '.'
-    if inside_opaque(s, start, engine) { return r }
-    if at - start < 2 && !after_dot && !asked { return r }
-    if at > start { if s.byte(start) >= '0' && s.byte(start) <= '9' || s.byte(start) == '@' || s.byte(start) == '#' { return r } }
-    let f = Finder { typed: std.text.lower(s[start..at]), first: [], others: [], seen: [] }
-    let ps = tokens(s, engine)
-    let k: u64 = 0
-    while k < ps.len() && ps[k].start < start { k += 1 }
-    let all = sources(ps)
-    if after_dot {
-        if k < 2 { return r }
-        let owner = ps[k - 2].t.clone()
-        if !is_name(ps[k - 2]) { return r }
-        // The closest alias counts: a script may use the same one for several tables.
-        let best: Option<u64> = .None
-        let distance: u64 = 0
-        for i in 0..all.len() {
-            if !same_name(all[i].alias, owner) && !same_name(all[i].table, owner) { continue }
-            let d = if all[i].start > at { all[i].start - at } else { at - all[i].start }
-            if best is .None || d < distance { best = .Some(i); distance = d }
+priv fn Finder.finish(move f: Finder, typed: u64, sure: bool) -> Completion {
+    let Finder { found, exact, asked, .. } = move f
+    // The word may be complete: only longer ones are of use.
+    if exact && !asked { found.retain { x => x.0 / 10000000000 % 3 == 0 } }
+    found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out = Completion { typed, sure: sure && !exact }
+    for x in move found { if out.list.len() == MOST { break }; let (_, y) = move x; out.list.push(move y) }
+    out
+}
+
+// ---- Tables and their columns
+
+/// What the name of a table stands for: one of the database, or the result of a subquery or of a WITH.
+priv enum Origin { Table(u64), Query { paren: u64, named: Vec<str> }, Unknown }
+
+/// `whole`: there are no other columns. If not, some couldn't be deduced.
+priv struct Shape { fields: Vec<Field>, whole: bool }
+
+/// How the other parts of the query call it.
+priv fn label(x: Source) -> str { if x.alias.len() > 0 { x.alias.clone() } else { x.table.clone() } }
+
+fn Scene.origin(c: Scene, names: bmsql.names.Names, engine: Engine, x: Source) -> Origin {
+    if x.inner != NONE { return .Query { paren: x.inner, named: x.named.clone() } }
+    if x.foreign { return .Unknown }
+    if x.schema.len() == 0 {
+        for w in c.ctes { if w.statement == c.blocks[x.block].statement && same_name(w.name, x.table) { return .Query { paren: w.paren, named: w.named.clone() } } }
+    }
+    if names.find(engine, x.schema, x.table) is .Some(t) { .Table(t) } else { .Unknown }
+}
+
+priv fn column_detail(names: bmsql.names.Names, i: u64, lang: bmsql.lang.Lang) -> str {
+    let x = names.columns[i]
+    "${x.kind}${if x.key { lang.tr(", key", ", clave") } else { "" }}${if x.to != bmsql.names.NONE { " → ${names.tables[x.to].name}" } else { "" }}"
+}
+
+/// A WITH can name itself, and each one can use the previous ones several times.
+const DEEPEST: u64 = 6
+const MOST_FIELDS: u64 = 2000
+
+fn Scene.shape(c: Scene, names: bmsql.names.Names, engine: Engine, lang: bmsql.lang.Lang, x: Origin, depth: u64) -> Shape {
+    let out = Shape { fields: [], whole: false }
+    match x {
+        .Unknown => {}
+        .Table(t) => {
+            let y = names.tables[t]
+            for i in y.first..y.first + y.count { out.fields.push(Field { name: names.columns[i].name.clone(), kind: column_detail(names, i, lang) }) }
+            out.whole = y.count > 0
         }
-        if best is .Some(i) { for x in items { if x.kind == .Column && same_name(x.parent, all[i].table) && (all[i].schema.len() == 0 || same_name(x.schema, all[i].schema)) { f.offer(x.name, quote(x.name, engine), x.detail) } } }
-        // `schema.`, also for a table named without mentioning it before.
-        for x in items { if x.kind != .Column && x.kind != .Trigger && same_name(x.schema, owner) { let bare = x.clone(); bare.schema = ""; f.offer(x.name, reference(bare, engine, false), x.kind.name(lang)) } }
-    } else {
-        let before = if k > 0 { upper(ps[k - 1]) } else { "" }
-        if one_of(before, ["EXEC", "EXECUTE", "CALL"]) {
-            for x in items { if x.kind == .Procedure { f.offer(x.name, reference(x, engine, false), x.kind.name(lang)) } }
-        } else {
-            let wants_table = one_of(before, ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "MERGE", "USING", "VIEW"])
-            if !wants_table {
-                for q in all { if q.alias.len() > 0 && !(q.start < at && q.start + q.table.len() >= start) { f.offer(q.alias, quote(q.alias, engine), q.table) } }
-                for q in all { for x in items { if x.kind == .Column && same_name(x.parent, q.table) { f.offer(x.name, quote(x.name, engine), "${x.parent} · ${x.detail}") } } }
-            }
-            for x in items { if x.kind == .Table || x.kind == .View { f.offer(x.name, reference(x, engine, false), if x.schema.len() == 0 { x.kind.name(lang) } else { "${x.kind.name(lang)} · ${x.schema}" }) } }
-            if !wants_table {
-                for x in items { if x.kind == .Function { f.offer(x.name, reference(x, engine, engine == .SqlServer), x.kind.name(lang)) } }
-                let small = at > start && s.byte(start) >= 'a' && s.byte(start) <= 'z'
-                if at - start >= 2 { for w in KEYWORDS { if std.text.lower(w).starts_with(f.typed) && !(w == "GO" && engine != .SqlServer) { let t = if small { std.text.lower(w) } else { w.clone() }; f.offer(t, t, "SQL") } } }
+        .Query { paren, named } => {
+            let select = c.blocks[c.parens[paren].block].select
+            if select != NONE && depth < DEEPEST { out = c.selected(names, engine, lang, paren, select, depth) }
+            if named.len() > 0 {
+                let alike = out.whole && out.fields.len() == named.len()
+                let fields: Vec<Field> = []
+                for i in 0..named.len() { fields.push(Field { name: named[i].clone(), kind: if alike { out.fields[i].kind.clone() } else { "" } }) }
+                out = Shape { fields: move fields, whole: true }
             }
         }
     }
-    // With the whole word already typed there is nothing to complete, and Enter must make a new line.
-    if !asked { for x in f.first { if std.text.lower(x.text) == f.typed { return r } } }
-    for x in f.first { r.list.push(x.clone()) }
-    for x in f.others { if r.list.len() < MAX_SUGGESTIONS { r.list.push(x.clone()) } }
-    r
+    out
+}
+
+/// First piece of the list of a SELECT, after DISTINCT or TOP.
+fn Scene.list_start(c: Scene, select: u64) -> u64 {
+    let i = select + 1
+    if one_of(up_at(c.ps, i), ["DISTINCT", "ALL"]) { i += 1; if up_at(c.ps, i) == "ON" && is_mark(c.ps, i + 1, "(") { i = c.parens[c.opened(i + 1)].close + 1 } }
+    if up_at(c.ps, i) == "TOP" {
+        i = if is_mark(c.ps, i + 1, "(") { c.parens[c.opened(i + 1)].close + 1 } else { i + 2 }
+        if up_at(c.ps, i) == "PERCENT" { i += 1 }
+        if up_at(c.ps, i) == "WITH" { i += 2 }
+    }
+    i
+}
+
+/// Columns that a SELECT returns.
+fn Scene.selected(c: Scene, names: bmsql.names.Names, engine: Engine, lang: bmsql.lang.Lang, paren: u64, select: u64, depth: u64) -> Shape {
+    let out = Shape { fields: [], whole: true }
+    let block = c.block_of[select]
+    let a = c.list_start(select)
+    let i = a
+    loop {
+        let last = i >= c.ps.len() || i >= c.parens[paren].close || (c.paren_of[i] == paren && (c.block_of[i] != block || one_of(c.ps[i].up, ["FROM", "INTO", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "FOR", "OPTION"])))
+        if last || (c.paren_of[i] == paren && is_mark(c.ps, i, ",")) {
+            if i > a { c.item(names, engine, lang, block, a, i, depth, mut out) }
+            a = i + 1
+        }
+        if last || out.fields.len() > MOST_FIELDS { break }
+        i += 1
+    }
+    if out.fields.len() == 0 || out.fields.len() > MOST_FIELDS { out.whole = false }
+    out
+}
+
+/// Columns of an item of a SELECT: its name, or those of its `*`.
+fn Scene.item(c: Scene, names: bmsql.names.Names, engine: Engine, lang: bmsql.lang.Lang, block: u64, a: u64, b: u64, depth: u64, mut out: Shape) {
+    let last = c.ps[b - 1]
+    if is_mark(c.ps, b - 1, "*") && (b - a == 1 || is_mark(c.ps, b - 2, ".")) {
+        let any = false
+        for x in c.sources {
+            if x.block != block || x.into || (b - a > 1 && !same_name(label(x), c.ps[b - 3].t)) { continue }
+            any = true
+            let s = c.shape(names, engine, lang, c.origin(names, engine, x), depth + 1)
+            if !s.whole { out.whole = false }
+            for f in s.fields { out.fields.push(f.clone()) }
+        }
+        if !any { out.whole = false }
+        return
+    }
+    if engine == .SqlServer && b - a > 2 && is_name(c.ps[a]) && is_mark(c.ps, a + 1, "=") { out.fields.push(Field { name: c.ps[a].t.clone(), kind: "" }); return }
+    // `a.b.c`
+    let path = is_name(last)
+    for i in a..b { if ((b - 1 - i) % 2 == 0) != !is_mark(c.ps, i, ".") { path = false } }
+    if path && (b - a) % 2 == 1 && (b - a > 1 || !is_keyword(last)) {
+        let kind = ""
+        for x in c.sources {
+            if x.block != block || x.into || (b - a > 1 && !same_name(label(x), c.ps[b - 3].t)) { continue }
+            for f in c.shape(names, engine, lang, c.origin(names, engine, x), depth + 1).fields { if kind.len() == 0 && same_name(f.name, last.t) { kind = f.kind.clone() } }
+        }
+        out.fields.push(Field { name: last.t.clone(), kind })
+        return
+    }
+    let named = is_name(last) && !is_keyword(last) && b - a > 1 && (up_at(c.ps, b - 2) == "AS" || ends_value(c.ps, b - 2))
+    if named { out.fields.push(Field { name: last.t.clone(), kind: "" }) } else { out.whole = false }
+}
+
+/// Something that is already a value ends at piece `i`: after it goes a keyword, an operator or an alias.
+priv fn ends_value(ps: Vec<Token>, i: u64) -> bool {
+    let x = ps[i]
+    if x.quoted || x.t == "'" || x.t == ")" { return true }
+    // The one of a SELECT, and not a product.
+    if x.t == "*" { return i > 0 && (!ends_value(ps, i - 1) || up_at(ps, std.num.max(i, 2) - 2) == "TOP") }
+    if !is_word_byte(x.t.byte(0)) { return false }
+    if one_of(x.up, ["END", "NULL", "DEFAULT"]) { return true }
+    !is_keyword(x) && !one_of(x.up, ["PERCENT", "RETURNING", "OUTPUT", "ILIKE", "REGEXP", "RLIKE", "DIV", "MOD", "XOR", "ANY", "SOME", "ESCAPE", "LIMIT", "OFFSET", "INTERVAL", "ANALYZE", "EXPLAIN", "CALL"])
+}
+
+/// Tables that can be used at piece `at`, the closest ones first. `typing`: that piece is what is being written.
+fn Scene.visible(c: Scene, at: u64, typing: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let b = c.block_at(at)
+    loop {
+        for i in 0..c.sources.len() {
+            let x = c.sources[i]
+            if x.block != b || (typing && x.first <= at && at <= x.last) { continue }
+            // The columns of INSERT aren't those of its SELECT.
+            if x.into && c.blocks[b].select != NONE && c.blocks[b].select < at { continue }
+            // `UPDATE c SET … FROM customers c`
+            if x.updated && c.renamed(x) != NONE { continue }
+            out.push(i)
+        }
+        if c.parens[c.blocks[b].paren].apart || c.blocks[b].parent == NONE { return out }
+        b = c.blocks[b].parent
+    }
+}
+
+/// The table whose alias is what UPDATE names, or NONE.
+fn Scene.renamed(c: Scene, u: Source) -> u64 { for i in 0..c.sources.len() { let x = c.sources[i]; if x.block == u.block && !x.updated && u.schema.len() == 0 && same_name(x.alias, u.table) { return i } }; NONE }
+
+// ---- Joins
+
+/// Alias for a table: the initials of its words, or something else if it is taken.
+priv fn alias_for(name: str, taken: Vec<str>, engine: Engine) -> str {
+    let initials = ""
+    let letters = ""
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower_str(if name.byte(i) < 128 { name[i..i + 1].clone() } else { "" })
+        if b.len() == 0 || !((b.byte(0) >= 'a' && b.byte(0) <= 'z') || (letters.len() > 0 && b.byte(0) >= '0' && b.byte(0) <= '9')) { continue }
+        if initials.len() == 0 || bmsql.names.starts_word(name, i) { initials.push(b) }
+        letters.push(b)
+    }
+    if letters.len() == 0 { initials = "t"; letters = "t" }
+    let options: Vec<str> = [initials.clone(), letters[0..std.num.min(letters.len(), 2)].clone(), letters[0..std.num.min(letters.len(), 3)].clone()]
+    for k in 2..100u64 { options.push("$initials$k") }
+    for x in options {
+        let u = std.text.ascii_upper_str(x.clone())
+        if is_reserved(u, engine) || one_of(u, KEYWORDS) || one_of(u, NOT_ALIAS) { continue }
+        let there = false
+        for y in taken { if y == x { there = true } }
+        if !there { return x.clone() }
+    }
+    "$initials${taken.len() + 100}"
+}
+
+/// `a.x = b.y`, for each column.
+priv fn condition(a: str, x: Vec<str>, b: str, y: Vec<str>, engine: Engine) -> str {
+    let out: Vec<str> = []
+    for i in 0..x.len() { out.push("${quote(a, engine)}.${quote(x[i], engine)} = ${quote(b, engine)}.${quote(y[i], engine)}") }
+    std.text.join(out, " AND ")
+}
+
+/// The text already compares those two columns.
+priv fn compared(ps: Vec<Token>, a: str, x: str, b: str, y: str) -> bool {
+    for i in 3..std.num.max(ps.len(), 6) - 3 {
+        if !is_mark(ps, i, "=") || !is_mark(ps, i - 2, ".") || !is_mark(ps, i + 2, ".") { continue }
+        let left = "${ps[i - 3].t}.${ps[i - 1].t}"
+        let right = "${ps[i + 1].t}.${ps[i + 3].t}"
+        if (same_name(left, "$a.$x") && same_name(right, "$b.$y")) || (same_name(left, "$b.$y") && same_name(right, "$a.$x")) { return true }
+    }
+    false
+}
+
+priv fn rows_text(x: bmsql.names.Table, engine: Engine, lang: bmsql.lang.Lang) -> str {
+    if x.is_view { return lang.tr("view", "vista") }
+    let .Some(r) = x.rows else { return lang.tr("table", "tabla") }
+    let n = bmsql.explore.thousands(r, lang)
+    // Only SQL Server counts them.
+    if engine == .SqlServer { if r == 1 { lang.tr("1 row", "1 fila") } else { lang.tr("$n rows", "$n filas") } } else { lang.tr("about $n rows", "unas $n filas") }
+}
+
+// ---- What goes in each place
+
+/// The cursor, seen from the text. `at` is the piece being written, or the one that follows, and `start` where its name begins, with what goes before its dots.
+priv struct Spot { at: u64, start: u64, typing: bool, dotted: bool, owners: Vec<str>, asked: bool, small: bool, next: u8 }
+
+/// What can go at byte `at` of the text. `used` is how many times the user chose each name, and `asked` if it was requested with Ctrl+Space.
+pub fn complete(s: str, at: u64, engine: Engine, names: bmsql.names.Names, used: Map<str, u64>, asked: bool, lang: bmsql.lang.Lang) -> Completion {
+    let start = at
+    while start > 0 && is_word_byte(s.byte(start - 1)) { start -= 1 }
+    let typed = at - start
+    if typed > 0 { if s.byte(start) >= '0' && s.byte(start) <= '9' || s.byte(start) == '@' || s.byte(start) == '#' || (s.byte(start) == '$' && engine == .Postgres) { return Completion {} } }
+    let .Some((from, to)) = extent(s, start, engine) else { return Completion {} }
+    let ps = tokens(s, from, to, engine)
+    let k: u64 = 0
+    while k < ps.len() && ps[k].start < start { k += 1 }
+    if typed == 0 && k > 0 && is_mark(ps, k - 1, "*") && ps[k - 1].start + 1 == at { return expand(move ps, k - 1, engine, names, lang) }
+    let c = Spot { at: k, start: k, typing: typed > 0, dotted: start > from && s.byte(start - 1) == '.', owners: [], asked, small: typed > 0 && s.byte(start) >= 'a' && s.byte(start) <= 'z', next: if at < s.len() { s.byte(at) } else { 0 } }
+    while c.start >= 2 && is_mark(ps, c.start - 1, ".") && is_name(ps[c.start - 2]) { c.start -= 2; c.owners.push(ps[c.start].t.clone()) }
+    if c.dotted && c.owners.len() == 0 { return Completion {} }
+    if !c.dotted && c.owners.len() > 0 { return Completion {} }
+    let sc = scene(move ps, c.start)
+    let before = if c.start > 0 { up_at(sc.ps, c.start - 1) } else { "" }
+    let f = Finder { typed: std.text.lower(s[start..at]), asked, found: [] }
+    // Nothing was typed yet: it opens by itself only where a name must follow.
+    let blank = typed == 0 && !c.dotted
+    let follows = c.at < sc.ps.len() && can_name(sc.ps[c.at])
+    if blank && !asked { if (sc.want == .Nothing && !(before == "ON" && sc.from)) || follows || (at > 0 && s.byte(at - 1) > ' ') { return Completion {} } }
+    let few = typed < 2 && !asked && !c.dotted
+    let sure = true
+    if one_of(before, ["EXEC", "EXECUTE", "CALL"]) { routines(names, c, engine, true, 0, used, lang, mut f) }
+    else if sc.want == .Function { routines(names, c, engine, false, 0, used, lang, mut f) }
+    else if sc.want != .Nothing { tables(sc, names, c, engine, used, lang, mut f) }
+    else if c.dotted { members(sc, names, c, engine, used, lang, mut f) }
+    else if before == "ON" && sc.from {
+        conditions(sc, names, c, engine, used, lang, mut f)
+        if typed > 0 { let _ = columns(sc, names, c, engine, used, lang, 1, mut f) }
+    }
+    else if few { return Completion {} }
+    else if before == "AS" && sc.blocks[sc.block_at(c.start)].verb != "CREATE" { return Completion {} }
+    else if c.start == 0 || one_of(before, NO_NAMES) || is_mark(sc.ps, c.start - 1, ";") || starts_block(sc, c.start) { vocabulary(c, engine, false, lang, mut f) }
+    else if ends_value(sc.ps, c.start - 1) && !after_top(sc, c.start - 1) {
+        vocabulary(c, engine, false, lang, mut f)
+        // On the same line it may be an alias.
+        let line = false
+        for i in sc.ps[c.start - 1].start..start { if s.byte(i) == '\n' { line = true } }
+        sure = line
+    }
+    else {
+        if columns(sc, names, c, engine, used, lang, 0, mut f) {
+            routines(names, c, engine, false, 0, used, lang, mut f)
+            vocabulary(c, engine, true, lang, mut f)
+        }
+    }
+    f.finish(typed, sure)
+}
+
+/// After these goes a keyword.
+const NO_NAMES: [str; 19] = ["GROUP", "ORDER", "INSERT", "DELETE", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "UNION", "EXCEPT", "INTERSECT", "IS", "CREATE", "ALTER", "DROP", "PRIMARY", "FOREIGN"]
+
+/// A statement starts there, inside another one.
+priv fn starts_block(c: Scene, i: u64) -> bool { one_of(up_at(c.ps, i - 1), ["BEGIN", "ELSE", "AS"]) && c.blocks[c.block_at(i)].select == NONE }
+
+/// `TOP 10` and `TOP (10)` aren't a column yet.
+priv fn after_top(c: Scene, i: u64) -> bool {
+    let k = if is_mark(c.ps, i, ")") { let o: u64 = 0; for p in c.parens { if p.close == i { o = p.open } }; o } else { i }
+    k > 0 && k < c.ps.len() && one_of(up_at(c.ps, k - 1), if is_mark(c.ps, i, ")") { ["TOP", "ON"] } else { ["TOP", "TOP"] }) && c.blocks[c.block_at(i)].select != NONE
+}
+
+priv fn tables(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, used: Map<str, u64>, lang: bmsql.lang.Lang, mut f: Finder) {
+    if c.owners.len() > 1 { return }
+    let owner = if c.owners.len() == 1 { std.text.lower(c.owners[0]) } else { "" }
+    let usual = bmsql.catalog.default_schema(engine)
+    let next = if c.typing { c.at + 1 } else { c.at }
+    let has_alias = up_at(sc.ps, next) == "AS" || (next < sc.ps.len() && can_name(sc.ps[next]))
+    let with_alias = sc.want != .Target && !has_alias
+    let with_on = sc.want == .Join && !has_alias && !one_of(up_at(sc.ps, next), ["ON", "USING"])
+    let block = sc.block_at(c.start)
+    let statement = sc.blocks[block].statement
+    let taken: Vec<str> = []
+    for x in sc.sources { if sc.blocks[x.block].statement == statement && x.first != c.start { if x.alias.len() > 0 { taken.push(std.text.lower(x.alias)) }; taken.push(std.text.lower(x.table)) } }
+    for w in sc.ctes { taken.push(std.text.lower(w.name)) }
+    if with_on {
+        // Tables written before, with what they are in the database.
+        let here: Vec<(u64, u64)> = []
+        for i in sc.visible(c.start, false) { if sc.sources[i].block == block && sc.sources[i].first < c.start { if sc.origin(names, engine, sc.sources[i]) is .Table(t) { here.push((i, t)) } } }
+        for h in here {
+            let mine = label(sc.sources[h.0])
+            for out in [true, false] {
+                for l in names.tables[h.1].links {
+                    let k = names.links[l]
+                    if (if out { k.from } else { k.to }) != h.1 { continue }
+                    let other = if out { k.to } else { k.from }
+                    let (my, their) = if out { (k.columns.clone(), k.others.clone()) } else { (k.others.clone(), k.columns.clone()) }
+                    let t = names.tables[other]
+                    if owner.len() > 0 && std.text.lower(t.schema) != owner { continue }
+                    let (present, done) = (false, false)
+                    for x in here { if x.1 == other && x.0 != h.0 { present = true; if compared(sc.ps, mine, my[0], label(sc.sources[x.0]), their[0]) { done = true } } }
+                    if done { continue }
+                    if f.rank(if present { 1 } else { 0 }, t.name, used) is .Some(rank) {
+                        let alias = alias_for(t.name, taken, engine)
+                        let on = condition(alias, their, mine, my, engine)
+                        let name = if owner.len() > 0 { quote(t.name, engine) } else { reference_of(t.schema, t.name, engine) }
+                        f.add(rank, Suggestion { text: "$name $alias ON $on", insert: "$name $alias ON $on", detail: lang.tr("by key", "por clave"), name: t.name.clone() })
+                    }
+                }
+            }
+        }
+    }
+    let group: u64 = if with_on { 2 } else { 0 }
+    let on = if with_on { " ON " } else { "" }
+    if owner.len() == 0 && sc.want != .Target {
+        for w in sc.ctes {
+            if w.statement != statement { continue }
+            if f.rank(group, w.name, used) is .Some(rank) { let t = "${quote(w.name, engine)}${if with_alias { " ${alias_for(w.name, taken, engine)}" } else { "" }}"; f.add(rank, Suggestion { text: t.clone(), insert: "$t$on", detail: "WITH", name: w.name.clone() }) }
+        }
+    }
+    // The texts are made only for the ones that will be seen.
+    let picked: Vec<(u64, u64)> = []
+    for i in 0..names.tables.len() {
+        let t = names.tables[i]
+        if owner.len() > 0 && !(t.schema.len() == owner.len() && std.text.lower(t.schema) == owner) { continue }
+        let level = bmsql.names.level(f.typed, t.name)
+        // Whoever starts with the schema also finds its tables.
+        if level != 0 && owner.len() == 0 && t.schema != usual { if bmsql.names.level(f.typed, t.schema) == 0 { level = std.num.min(level, 1) } }
+        if f.place(group, level, t.name, used) is .Some(rank) { picked.push((rank, i)) }
+    }
+    picked.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+    for k in 0..std.num.min(picked.len(), MOST) {
+        let t = names.tables[picked[k].1]
+        let name = if owner.len() > 0 { quote(t.name, engine) } else { reference_of(t.schema, t.name, engine) }
+        let text = if with_alias { "$name ${alias_for(t.name, taken, engine)}" } else { name }
+        f.found.push((picked[k].0, Suggestion { text: text.clone(), insert: "$text$on", detail: rows_text(t, engine, lang), name: t.name.clone() }))
+    }
+}
+
+priv fn reference_of(schema: str, name: str, engine: Engine) -> str { if schema.len() == 0 || schema == "dbo" || schema == "public" { quote(name, engine) } else { "${quote(schema, engine)}.${quote(name, engine)}" } }
+
+/// Conditions of the last table with the previous ones, by foreign key.
+priv fn conditions(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, used: Map<str, u64>, lang: bmsql.lang.Lang, mut f: Finder) {
+    let block = sc.block_at(c.start)
+    let here: Vec<(u64, u64)> = []
+    let last = NONE
+    for i in 0..sc.sources.len() { if sc.sources[i].block == block && sc.sources[i].first < c.start { last = i; if sc.origin(names, engine, sc.sources[i]) is .Table(t) { here.push((i, t)) } } }
+    if here.len() < 2 || here[here.len() - 1].0 != last { return }
+    let mine = here[here.len() - 1]
+    let a = label(sc.sources[mine.0])
+    for l in names.tables[mine.1].links {
+        let k = names.links[l]
+        for i in 0..here.len() - 1 {
+            let other = here[i]
+            let b = label(sc.sources[other.0])
+            for out in [true, false] {
+                if (if out { k.from } else { k.to }) != mine.1 || (if out { k.to } else { k.from }) != other.1 { continue }
+                let t = if out { condition(a, k.columns, b, k.others, engine) } else { condition(a, k.others, b, k.columns, engine) }
+                if f.rank(0, t, used) is .Some(rank) { f.add(rank, Suggestion { text: t.clone(), insert: t.clone(), detail: lang.tr("by key", "por clave"), name: t }) }
+            }
+        }
+    }
+}
+
+priv fn offer_columns(sc: Scene, names: bmsql.names.Names, engine: Engine, used: Map<str, u64>, lang: bmsql.lang.Lang, x: Source, before: str, group: u64, mut f: Finder) {
+    match sc.origin(names, engine, x) {
+        .Table(t) => { let y = names.tables[t]; for i in y.first..y.first + y.count { let n = names.columns[i].name; if f.rank(group, n, used) is .Some(rank) { let q = "$before${quote(n, engine)}"; f.add(rank, Suggestion { text: q.clone(), insert: q, detail: column_detail(names, i, lang), name: n.clone() }) } } }
+        .Unknown => {}
+        o => for y in sc.shape(names, engine, lang, o, 0).fields { if f.rank(group, y.name, used) is .Some(rank) { let q = "$before${quote(y.name, engine)}"; f.add(rank, Suggestion { text: q.clone(), insert: q, detail: y.kind.clone(), name: y.name.clone() }) } }
+    }
+}
+
+/// The table called `owner` there. If the text is so broken that it isn't seen from there, any other in it.
+fn Scene.called(c: Scene, seen: Vec<u64>, owners: Vec<str>) -> u64 {
+    let name = owners[0]
+    for all in [false, true] {
+        for k in 0..if all { c.sources.len() } else { seen.len() } {
+            let i = if all { k } else { seen[k] }
+            let x = c.sources[i]
+            if owners.len() == 1 && same_name(label(x), name) { return i }
+            if owners.len() == 2 && x.alias.len() == 0 && same_name(x.table, name) && same_name(x.schema, owners[1]) { return i }
+        }
+    }
+    NONE
+}
+
+/// After `alias.`, its columns; after a schema, its functions.
+priv fn members(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, used: Map<str, u64>, lang: bmsql.lang.Lang, mut f: Finder) {
+    let i = sc.called(sc.visible(c.start, false), c.owners)
+    if i != NONE {
+        let x = sc.sources[i]
+        if x.updated { let r = sc.renamed(x); if r != NONE { offer_columns(sc, names, engine, used, lang, sc.sources[r], "", 0, mut f); return } }
+        offer_columns(sc, names, engine, used, lang, x, "", 0, mut f)
+    } else if c.owners.len() == 1 { routines(names, c, engine, false, 0, used, lang, mut f) }
+}
+
+/// Columns of the tables that can be used there, with their alias if there is more than one, and the names of those tables. False if nothing else can go there.
+priv fn columns(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, used: Map<str, u64>, lang: bmsql.lang.Lang, group: u64, mut f: Finder) -> bool {
+    let p = sc.paren_at(c.start)
+    let open = sc.parens[p].open
+    // The list of INSERT, and what SET changes, are written without an alias.
+    if open != NONE { for x in sc.sources { if x.into && x.last + 1 == open { offer_columns(sc, names, engine, used, lang, x, "", group, mut f); return false } } }
+    let all = sc.visible(c.start, c.typing)
+    if assigns(sc, c.start, p) {
+        for i in 0..sc.sources.len() {
+            let x = sc.sources[i]
+            if !x.updated || x.block != sc.block_at(c.start) { continue }
+            let r = sc.renamed(x)
+            offer_columns(sc, names, engine, used, lang, sc.sources[if r != NONE { r } else { i }], "", group, mut f)
+            return false
+        }
+    }
+    for i in all { let x = sc.sources[i]; offer_columns(sc, names, engine, used, lang, x, if all.len() > 1 && label(x).len() > 0 { "${quote(label(x), engine)}." } else { "" }, group, mut f) }
+    if c.typing { for i in all { let n = label(sc.sources[i]); if n.len() > 0 && n.byte(0) != '#' && n.byte(0) != '@' { if f.rank(group, n, used) is .Some(rank) { let q = quote(n, engine); f.add(rank, Suggestion { text: q.clone(), insert: q, detail: sc.sources[i].table.clone(), name: n }) } } } }
+    true
+}
+
+/// The name of a column to be changed goes there: after SET, or after a comma of its list.
+priv fn assigns(c: Scene, at: u64, p: u64) -> bool {
+    if at == 0 || !(up_at(c.ps, at - 1) == "SET" || is_mark(c.ps, at - 1, ",")) { return false }
+    let i = at
+    while i > 0 {
+        i -= 1
+        if c.paren_of[i] == p && one_of(c.ps[i].up, ["SET", "SELECT", "FROM", "WHERE", "VALUES", "UPDATE", "ORDER", "GROUP"]) { return c.ps[i].up == "SET" }
+    }
+    false
+}
+
+priv fn routines(names: bmsql.names.Names, c: Spot, engine: Engine, procedures: bool, group: u64, used: Map<str, u64>, lang: bmsql.lang.Lang, mut f: Finder) {
+    if c.owners.len() > 1 { return }
+    for x in names.routines {
+        if x.procedure != procedures || (c.owners.len() == 1 && !same_name(x.schema, c.owners[0])) { continue }
+        if f.rank(group, x.name, used) is .Some(rank) {
+            // SQL Server asks for the schema of a function, even if it is the usual one.
+            let name = if c.owners.len() == 1 { quote(x.name, engine) } else if !procedures && engine == .SqlServer { "${quote(x.schema, engine)}.${quote(x.name, engine)}" } else { reference_of(x.schema, x.name, engine) }
+            f.add(rank, Suggestion { text: name.clone(), insert: if procedures || c.next == '(' { name } else { "$name(" }, detail: if procedures { lang.tr("procedure", "procedimiento") } else { lang.tr("function", "función") }, name: x.name.clone() })
+        }
+    }
+}
+
+/// Keywords, and the functions of the engine if a value can go there. They follow the case being typed, and only match by their beginning.
+priv fn vocabulary(c: Spot, engine: Engine, values: bool, lang: bmsql.lang.Lang, mut f: Finder) {
+    let none: Map<str, u64> = Map.new()
+    if values {
+        for x in functions(engine) {
+            let bare = if x.ends_with("()") { x[0..x.len() - 2].clone() } else { x.clone() }
+            if bmsql.names.level(f.typed, bare) != 0 { continue }
+            let t = if !c.typing { bare } else if c.small { std.text.lower(bare) } else { std.text.ascii_upper_str(bare) }
+            if f.place(0, 0, t, none) is .Some(rank) { f.add(rank, Suggestion { text: t.clone(), insert: if c.next == '(' { t } else if x.ends_with("()") { "$t()" } else { "$t(" }, detail: lang.tr("function", "función"), name: "" }) }
+        }
+    }
+    let more = more_words(engine)
+    for i in 0..KEYWORDS.len() + more.len() {
+        let w = if i < KEYWORDS.len() { KEYWORDS[i].clone() } else { more[i - KEYWORDS.len()].clone() }
+        if bmsql.names.level(f.typed, w) != 0 || (engine != .SqlServer && one_of(w, ["GO", "TOP", "TRY", "CATCH", "EXEC", "PRINT", "PROC"])) { continue }
+        let t = if c.small { std.text.lower(w) } else { w }
+        if f.place(0, 0, t, none) is .Some(rank) { f.add(rank, Suggestion { text: t.clone(), insert: t, detail: "SQL", name: "" }) }
+    }
+}
+
+/// Replaces the `*` of a SELECT, at piece `star`, with the columns it stands for. Only if all of them are known.
+priv fn expand(move ps: Vec<Token>, star: u64, engine: Engine, names: bmsql.names.Names, lang: bmsql.lang.Lang) -> Completion {
+    let owned = star >= 2 && is_mark(ps, star - 1, ".") && is_name(ps[star - 2])
+    let first = if owned { star - 2 } else { star }
+    let end = ps[star].start + 1
+    let sc = scene(move ps, first)
+    let select = sc.blocks[sc.block_at(first)].select
+    if select == NONE || first == 0 { return Completion {} }
+    if sc.list_start(select) != first && !(is_mark(sc.ps, first - 1, ",") && sc.paren_of[first] == sc.paren_of[select] && !sc.from) { return Completion {} }
+    let block = sc.block_at(first)
+    let mine: Vec<u64> = []
+    for i in 0..sc.sources.len() { let x = sc.sources[i]; if x.block == block && !x.into && (!owned || same_name(label(x), sc.ps[first].t)) { mine.push(i) } }
+    let out: Vec<str> = []
+    for i in mine {
+        let x = sc.sources[i]
+        let shape = sc.shape(names, engine, lang, sc.origin(names, engine, x), 0)
+        if !shape.whole || (mine.len() > 1 && label(x).len() == 0) { return Completion {} }
+        for y in shape.fields { out.push("${if owned || mine.len() > 1 { "${quote(label(x), engine)}." } else { "" }}${quote(y.name, engine)}") }
+    }
+    if out.len() == 0 { return Completion {} }
+    // In lines of a comfortable width.
+    let t = ""
+    let line: u64 = 0
+    for i in 0..out.len() {
+        if i > 0 { if line + out[i].len() > 100 { t.push(",\n    "); line = 4 } else { t.push(", "); line += 2 } }
+        t.push(out[i])
+        line += out[i].len()
+    }
+    Completion { typed: end - sc.ps[first].start, list: [Suggestion { text: lang.tr("The ${out.len()} columns", "Las ${out.len()} columnas"), insert: t, detail: std.text.join(out, ", ") }], sure: false }
 }

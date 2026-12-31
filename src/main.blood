@@ -1,4 +1,4 @@
-/// Blood MultiSQL: runs SQL scripts on many databases at once, validating first without applying changes.
+/// Blood MultiSQL: explores databases, runs SQL scripts on many of them at once, validating first, and compares their structures.
 namespace bmsql
 
 priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, bmsql.odbc.Api, bmsql.credentials.Api, bmsql.system.Api, ui.WindowHost } {
@@ -9,6 +9,11 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
     scope {
         let t = fork { bmsql.worker.serve(desk, false) }
         let t2 = fork { bmsql.worker.serve(desk, true) }
+        let t3 = fork { bmsql.reader.serve(desk.reader) }
+        let t4 = fork { bmsql.reader.serve(desk.queries) }
+        let t5 = fork { bmsql.worker.serve_looks(desk) }
+        let t6 = fork { bmsql.worker.serve_looks(desk) }
+        bmsql.system.watch_menu_key()
         let r = ui.app.Runner.open<ui.app.Main, bmsql.window.Msg>()
         let alive = true
         while alive {
@@ -22,6 +27,8 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
                     sh.on_close(.AskClose)
                     sh.on_change { w => .Window { focused_now: w.focused, width: w.w, height: w.h } }
                     if s.running || s.listing() { sh.every("tic", std.time.millis(60), .Tick) }
+                    // Only the clock of what is pending moves.
+                    else if s.undecided() { sh.every("clock", std.time.millis(250), .Tick) }
                 } },
                 { _w, s, mut v => bmsql.window.draw(s, mut v) },
                 { mut s, move msg, mut cmds => bmsql.window.act(mut s, desk, move msg, mut cmds) },
@@ -29,9 +36,15 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
         }
         if r.open_error_count() > 0 { output = 2 }
         r.close()
+        // A connection in progress, or a shared folder that doesn't answer, can delay the end by 15 seconds.
+        s.save()
         desk.quit()
         std.tasks.Task.join_ok(move t)
         std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
+        std.tasks.Task.join_ok(move t4)
+        std.tasks.Task.join_ok(move t5)
+        std.tasks.Task.join_ok(move t6)
         bmsql.window.close_down(mut s, desk)
     }
     bmsql.worker.Desk.close(move desk)

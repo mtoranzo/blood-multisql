@@ -25,3 +25,9 @@ test "one sheet per script or per database" {
     let x = xml(sheets(c, .None, false, false)[0])
     assert x.contains("<v>1</v>") && x.contains("&lt;a&gt;&amp;</t>")
 }
+
+test "a cell longer than what Excel opens is cut" {
+    let s = Sheet { name: "a", rows: [Row { cells: ["ñ".repeat(40000)], numeric: [] }], columns: [10], table: true }
+    let x = xml(s)
+    assert x.len() < 34000 && x.contains("ñ…</t>")
+}

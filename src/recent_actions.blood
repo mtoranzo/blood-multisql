@@ -1,0 +1,245 @@
+/// The list of the last .sql files, before the dialog of Windows: which ones there are, which ones are still where they were, and opening them.
+namespace bmsql.window
+
+pub enum Files {
+    /// Opens one, or marks it if others are marked.
+    Open(u64)
+    Mark(u64)
+    /// Up or down in the list.
+    Move(bool)
+    /// Opens the marked ones, or the one that is highlighted.
+    Accept
+    /// The dialog of Windows.
+    Browse
+    Forget(u64)
+}
+
+/// `scripts`: they are for "Run on many databases". `looks` is what is known of each file, and `asked` the roots that didn't answer yet.
+/// `found` are positions in the settings, and `at` one of `found`. `wanted` was chosen before knowing whether it is there.
+pub struct Picker {
+    pub scripts: bool = false
+    pub looks: Vec<(str, bmsql.recent.Look)> = []
+    pub asked: Vec<str> = []
+    pub found: Vec<u64> = []
+    pub marked: Vec<str> = []
+    pub at: u64 = 0
+    pub wanted: Vec<str> = []
+}
+
+pub fn State.look_of(s: State, path: str) -> bmsql.recent.Look { for x in s.picker.looks { if bmsql.recent.same(x.0, path) { return x.1 } }; .Asking }
+
+pub fn State.is_marked(s: State, path: str) -> bool { for x in s.picker.marked { if bmsql.recent.same(x, path) { return true } }; false }
+
+/// It can be opened, as far as it is known.
+fn openable(x: bmsql.recent.Look) -> bool { x == .There || x == .Asking }
+
+const FILE_ROWS: f32 = 12.0
+
+priv fn files_field() -> ui.Id { ui.Id.root().child("root").child("d_files").child("select_all").child("panel").child("body").child("campo$C_FILES").child("f") }
+
+/// Shows the list, or the dialog of Windows if there is nothing in it.
+fn State.choose_files(mut s: State, m: bmsql.worker.Desk, scripts: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let asked = std.mem.take(mut s.picker.asked)
+    s.picker = Picker { scripts, asked: move asked }
+    if s.cfg.scripts.len() == 0 { s.browse(m, mut cmds); return }
+    s.fields[C_FILES].set("")
+    s.today()
+    s.find_files()
+    s.ask_looks(m)
+    s.dialog = .OpenFiles
+    cmds.focus(files_field())
+}
+
+/// The day of the dates that only show their time.
+priv fn State.today(mut s: State) needs { std.sys.Clock } { let (d, _) = bmsql.history.now(); s.aside.today = d[0..10].clone() }
+
+fn State.find_files(mut s: State) {
+    s.picker.found = bmsql.recent.search(s.cfg.scripts, s.fields[C_FILES].value)
+    s.picker.at = 0
+    s.scroll[R_RECENT] = 0.0
+}
+
+/// Asks on another thread whether the files are there. A root that didn't answer yet isn't asked again.
+priv fn State.ask_looks(mut s: State, m: bmsql.worker.Desk) {
+    let paths: Vec<str> = []
+    for f in s.cfg.scripts { if s.look_of(f.path) == .Asking { paths.push(f.path.clone()) } }
+    for g in bmsql.recent.by_root(paths) {
+        let root = std.text.lower(bmsql.recent.root(g[0]))
+        let waiting = false
+        for x in s.picker.asked { if x == root { waiting = true } }
+        if waiting { continue }
+        s.picker.asked.push(root.clone())
+        m.looks.with { mut v => v.push(bmsql.worker.Glance { root, paths: g.clone() }) }
+    }
+}
+
+/// Puts in the list what the threads saw.
+fn State.take_looks(mut s: State, m: bmsql.worker.Desk, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let seen = m.seen.with { mut v => std.mem.take(mut v) }
+    if seen.len() == 0 { return }
+    for x in seen {
+        let left: Vec<str> = []
+        for a in s.picker.asked { if a != x.root { left.push(a.clone()) } }
+        s.picker.asked = move left
+        for l in x.looks { if s.look_of(l.0) == .Asking { s.picker.looks.push(l.clone()) } }
+    }
+    if s.dialog != .OpenFiles { return }
+    let kept: Vec<str> = []
+    for p in s.picker.marked { if openable(s.look_of(p)) { kept.push(p.clone()) } }
+    s.picker.marked = move kept
+    // A file that was added while its drive was being asked about.
+    s.ask_looks(m)
+    if s.picker.wanted.len() > 0 { let w = s.picker.wanted.clone(); s.open_recent(m, w, mut cmds) }
+}
+
+/// Opens files of the list. If it isn't known yet whether they are there, it waits: reading them could freeze the window.
+priv fn State.open_recent(mut s: State, m: bmsql.worker.Desk, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.picker.wanted = []
+    let there: Vec<str> = []
+    for p in paths {
+        let x = s.look_of(p)
+        if x == .Asking { s.picker.wanted = paths.clone(); return }
+        if x == .There { there.push(p.clone()) }
+    }
+    if there.len() == 0 { return }
+    s.dialog = .NoneOpen
+    s.open_chosen(m, there, mut cmds)
+}
+
+priv fn State.open_chosen(mut s: State, m: bmsql.worker.Desk, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if paths.len() == 0 { return }
+    if s.picker.scripts { s.add_scripts(paths) } else { s.open_paths(m, paths); cmds.focus(editor_id()) }
+}
+
+priv fn State.browse(mut s: State, m: bmsql.worker.Desk, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.dialog = .NoneOpen
+    let title = if s.picker.scripts { s.lang.tr("Open scripts", "Abrir scripts") } else { s.lang.tr("Open .sql files", "Abrir archivos .sql") }
+    let paths = bmsql.system.open() catch { bmsql.system.Error.Failed => { s.notify(title, [s.lang.tr("Windows couldn't open the file dialog, or too many files were selected.", "Windows no pudo abrir el cuadro de archivos, o se eligieron demasiados.")]); return } }
+    s.open_chosen(m, paths, mut cmds)
+}
+
+/// Remembers a file that was opened or saved. Without a server, it keeps the database it had.
+fn State.note_file(mut s: State, path: str, spot: bmsql.explore.Spot) needs { std.sys.Clock } {
+    let (date, _) = bmsql.history.now()
+    s.cfg.scripts = bmsql.recent.note(s.cfg.scripts, path, date, if spot.db.len() > 0 { spot.server } else { 0 }, spot.db)
+}
+
+/// The database that a file was last used on, if its server is still there.
+fn State.remembered(s: State, path: str) -> Option<bmsql.explore.Spot> {
+    let .Some(f) = bmsql.recent.find(s.cfg.scripts, path) else { return .None }
+    if f.db.len() == 0 || s.cfg.server(f.server) is .None { return .None }
+    .Some(bmsql.explore.Spot { server: f.server, db: f.db.clone() })
+}
+
+fn State.picking(mut s: State, m: bmsql.worker.Desk, move msg: Files, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
+    match msg {
+        .Open(k) => {
+            if k >= s.picker.found.len() { return }
+            if s.picker.marked.len() > 0 { s.picking(m, .Mark(k), mut cmds); return }
+            s.picker.at = k
+            let p = s.cfg.scripts[s.picker.found[k]].path.clone()
+            s.open_recent(m, [p], mut cmds)
+        }
+        .Mark(k) => {
+            if k >= s.picker.found.len() { return }
+            s.picker.at = k
+            s.picker.wanted = []
+            let p = s.cfg.scripts[s.picker.found[k]].path.clone()
+            if !openable(s.look_of(p)) { return }
+            let others: Vec<str> = []
+            for x in s.picker.marked { if !bmsql.recent.same(x, p) { others.push(x.clone()) } }
+            if others.len() == s.picker.marked.len() { others.push(move p) }
+            s.picker.marked = move others
+            // The arrows and Enter go on from there.
+            cmds.focus(files_field())
+        }
+        .Move(down) => {
+            let n = s.picker.found.len()
+            if n == 0 { return }
+            s.picker.at = if down { std.num.min(s.picker.at + 1, n - 1) } else if s.picker.at > 0 { s.picker.at - 1 } else { 0 }
+            let y = s.picker.at.to_f32() * ROW
+            s.scroll[R_RECENT] = into_view(s.scroll[R_RECENT], y, y + ROW, FILE_ROWS * ROW)
+        }
+        .Accept => {
+            let paths = s.picker.marked.clone()
+            if paths.len() == 0 && s.picker.at < s.picker.found.len() { paths.push(s.cfg.scripts[s.picker.found[s.picker.at]].path.clone()) }
+            s.open_recent(m, paths, mut cmds)
+        }
+        .Browse => s.browse(m, mut cmds)
+        .Forget(k) => {
+            if k >= s.picker.found.len() { return }
+            let p = s.cfg.scripts[s.picker.found[k]].path.clone()
+            s.cfg.scripts = bmsql.recent.without(s.cfg.scripts, p)
+            s.save()
+            let y = s.scroll[R_RECENT]
+            s.find_files()
+            s.picker.at = std.num.min(k, std.num.max(s.picker.found.len(), 1) - 1)
+            s.scroll[R_RECENT] = y
+            cmds.focus(files_field())
+        }
+    }
+}
+
+// ---- Drawing
+
+/// Why a file can't be opened, or when it was last used.
+priv fn file_state(s: State, t: Theme, f: bmsql.recent.File) -> str {
+    match s.look_of(f.path) {
+        .Gone => t.lang.tr("Moved or deleted", "Movido o eliminado")
+        .Away => t.lang.tr("Its drive doesn't answer", "Su unidad no responde")
+        _ => if f.date.len() < 16 { f.date.clone() } else if f.date[0..10] == s.aside.today { f.date[11..16].clone() } else { f.date[0..16].clone() }
+    }
+}
+
+/// The end of a folder is what tells it from the others: if it doesn't fit, the beginning is left out.
+priv fn folder_text(mut v: ui.View<Msg>, folder: str, w: f32) -> str {
+    let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let t = folder.clone()
+    let from: u64 = 0
+    while v.measure_text(t, f) > w {
+        let next = folder.find_from("\\", from + 1) ?? folder.len()
+        if next >= folder.len() { break }
+        from = next
+        t = "…${folder[from..folder.len()]}"
+    }
+    t
+}
+
+priv fn files_dialog(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, room: f32) {
+    let u = w - 36.0
+    let n = s.picker.found.len()
+    let marked = s.picker.marked.len()
+    let height = std.num.min(FILE_ROWS * ROW, room)
+    let title = if s.picker.scripts { t.lang.tr("Open scripts", "Abrir scripts") } else { t.lang.tr("Open .sql files", "Abrir archivos .sql") }
+    let ready = marked > 0 || (s.picker.at < n && openable(s.look_of(s.cfg.scripts[s.picker.found[s.picker.at]].path)))
+    dialog_box(mut v, s, t, "d_files", title, w, { mut v =>
+        field(mut v, s, t, C_FILES, t.lang.tr("Search recent files", "Buscar en los archivos recientes"), t.lang.tr("Search by name or folder", "Buscar por nombre o carpeta"), .Fill)
+        panel(mut v, t, "list", u, height + 2.0) { mut v =>
+            if n == 0 { empty_state(mut v, t, if s.cfg.scripts.len() == 0 { t.lang.tr("There are no recent files.", "No hay archivos recientes.") } else { t.lang.tr("No recent file has that text.", "Ningún archivo reciente tiene ese texto.") }, u); return }
+            scroller(mut v, t, "rows", s, R_RECENT, n, height, ROW) { mut v, i =>
+                let f = s.cfg.scripts[s.picker.found[i]]
+                let name = bmsql.file.name(f.path)
+                let look = s.look_of(f.path)
+                let can = openable(look)
+                let state = file_state(s, t, f)
+                let there = s.is_marked(f.path)
+                let st = v.style(ui.Style { bg: .Some(if i == s.picker.at { t.sel } else { t.pane }), hover_bg: .Some(if i == s.picker.at { t.sel } else { t.hov }), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(ROW), gap: 8.0, align: .Center, style: st }) { mut v =>
+                    if can { v.on_click(.Files(.Open(i))) }
+                    v.describe_label(if can { t.lang.tr("Open $name", "Abrir $name") } else { "$name. $state" })
+                    checkbox(mut v, t, "m", t.lang.tr("Mark $name", "Marcar $name"), mark(there), can, .Files(.Mark(i)))
+                    v.system_symbol("i", "doc.text", 16.0, 13.0, 0u8, .Color { color: if can { t.dim } else { t.dim.with_alpha(0.5) } })
+                    cell(mut v, "n", name, 210.0, if can { t.ink } else { t.dim }, ui.FACE_REGULAR, false)
+                    cell(mut v, "f", folder_text(mut v, bmsql.recent.folder(f.path), u - 510.0), u - 510.0, t.dim, ui.FACE_REGULAR, false)
+                    cell(mut v, "d", state, 160.0, t.dim, ui.FACE_REGULAR, false)
+                    if can { v.spacer("x", fixed(28.0), fixed(1.0)) } else { icon_button(mut v, t, "x", t.lang.tr("Remove $name from the list", "Quitar $name de la lista"), "xmark", .Flat, true, .Files(.Forget(i))) }
+                }
+            }
+        }
+    }) { mut v =>
+        button(mut v, t, "browse", t.lang.tr("Browse…", "Examinar…"), "folder", .Plain, true, .Files(.Browse))
+        v.space()
+        button(mut v, t, "select", if s.picker.wanted.len() > 0 { t.lang.tr("Opening…", "Abriendo…") } else if marked > 1 { t.lang.tr("Open $marked files", "Abrir $marked archivos") } else { t.lang.tr("Open", "Abrir") }, "", .Primary, ready, .Files(.Accept))
+        button(mut v, t, "close", t.lang.tr("Cancel", "Cancelar"), "", .Plain, true, .Close)
+    }
+}

@@ -1,0 +1,41 @@
+/// SQL written from the columns of a table. What the user has to fill in goes between `<` and `>`.
+namespace bmsql.sql
+
+@derive(Copy, Eq) pub enum Template { Select, Insert, Update, Delete, Create }
+
+pub fn Template.word(k: Template) -> str { match k { .Select => "SELECT", .Insert => "INSERT", .Update => "UPDATE", .Delete => "DELETE", .Create => "CREATE" } }
+
+/// `key`: it is part of the primary key. `automatic`: the server fills it in, so it can't be written.
+pub struct Field { pub name: str, pub kind: str, pub key: bool = false, pub automatic: bool = false }
+
+/// What stands for the WHERE of a table without a primary key, in both languages.
+const SEARCH: (str, str) = ("search condition", "condición de búsqueda")
+
+/// The name of a table as it is written in a query: with its schema only if it isn't the usual one.
+pub fn table_name(engine: Engine, schema: str, name: str) -> str { reference(bmsql.schema.Item { kind: .Table, schema: schema.clone(), parent: "", name: name.clone(), detail: "" }, engine, false) }
+
+/// CREATE isn't here: it is the definition of the table.
+pub fn template(k: Template, engine: Engine, table: str, columns: Vec<Field>, lang: bmsql.lang.Lang) -> str {
+    let names: Vec<str> = []
+    let written: Vec<str> = []
+    let values: Vec<str> = []
+    let sets: Vec<str> = []
+    let keys: Vec<str> = []
+    for c in columns {
+        let n = quote(c.name, engine)
+        let v = "<${c.name}, ${c.kind}>"
+        names.push(n.clone())
+        if !c.automatic { written.push(n.clone()); values.push(v.clone()) }
+        if !c.automatic && !c.key { sets.push("$n = $v") }
+        if c.key { keys.push("$n = $v") }
+    }
+    let filter = if keys.len() == 0 { "<${lang.tr(SEARCH.0, SEARCH.1)}>" } else { std.text.join(keys, "\n  AND ") }
+    // In a table where everything is key, that is what can be changed.
+    if sets.len() == 0 { for i in 0..written.len() { sets.push("${written[i]} = ${values[i]}") } }
+    match k {
+        .Insert => if written.len() == 0 { if engine == .MySql { "INSERT INTO $table () VALUES ();" } else { "INSERT INTO $table DEFAULT VALUES;" } } else { "INSERT INTO $table (\n  ${std.text.join(written, ",\n  ")}\n)\nVALUES (\n  ${std.text.join(values, ",\n  ")}\n);" }
+        .Update => "UPDATE $table\nSET ${std.text.join(sets, ",\n    ")}\nWHERE $filter;"
+        .Delete => "DELETE FROM $table\nWHERE $filter;"
+        _ => "SELECT ${if names.len() == 0 { "*" } else { std.text.join(names, ", ") }}\nFROM $table;"
+    }
+}

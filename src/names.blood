@@ -1,0 +1,170 @@
+/// Names of a database, prepared to look them up while typing: tables with their columns, foreign keys and routines.
+/// It is built once, on the thread that reads them, and later only consulted.
+namespace bmsql.names
+
+/// `first` and `count` are its place in `Names.columns`.
+pub struct Table { pub schema: str, pub name: str, pub is_view: bool = false, pub rows: Option<u64> = .None, pub first: u64 = 0, pub count: u64 = 0, pub links: Vec<u64> = [] }
+
+/// `kind` is the type, with "null" if it takes nulls. `to` is the table it points to, or NONE.
+pub struct Column { pub name: str, pub kind: str, pub key: bool = false, pub to: u64 = NONE }
+
+/// Foreign key: each of `columns`, of the table `from`, points to the one in the same place of `others`, of the table `to`.
+pub struct Link { pub from: u64, pub to: u64, pub columns: Vec<str>, pub others: Vec<str> }
+
+pub struct Routine { pub schema: str, pub name: str, pub procedure: bool }
+
+pub struct Names { pub tables: Vec<Table> = [], pub columns: Vec<Column> = [], pub links: Vec<Link> = [], pub routines: Vec<Routine> = [], pub by_name: Map<str, Vec<u64>> = Map.new() }
+
+pub const NONE: u64 = 999999999
+
+priv fn key(schema: str, name: str) -> str { "$schema\u{1F}$name" }
+
+/// `items` are ordered by table. `keys` are the columns of the primary keys: schema, table and column.
+/// `links` have a row for each column of a foreign key: its name, schema, table and column, and the schema, table and column it points to. `space` has the rows of each table.
+pub fn build(items: Vec<bmsql.schema.Item>, keys: Vec<Vec<str>>, links: Vec<Vec<str>>, space: Vec<Vec<str>>) -> Names {
+    let n = Names {}
+    let at: Map<str, u64> = Map.new()
+    for x in items {
+        match x.kind {
+            .Table | .View => {
+                let i = n.tables.len()
+                at.insert(key(x.schema, x.name), i)
+                n.by_name.push_entry(std.text.lower(x.name), i)
+                n.tables.push(Table { schema: x.schema.clone(), name: x.name.clone(), is_view: x.kind == .View })
+            }
+            // PostgreSQL gives them with their arguments.
+            .Procedure | .Function => n.routines.push(Routine { schema: x.schema.clone(), name: x.name[0..x.name.find("(") ?? x.name.len()].clone(), procedure: x.kind == .Procedure })
+            _ => {}
+        }
+    }
+    let (schema, parent) = ("", "")
+    let table = NONE
+    for x in items {
+        if x.kind != .Column { continue }
+        if table == NONE || x.parent != parent || x.schema != schema {
+            schema = x.schema.clone()
+            parent = x.parent.clone()
+            table = at.index_or_none(key(schema, parent))
+            if table != NONE { n.tables[table].first = n.columns.len() }
+        }
+        if table == NONE { continue }
+        n.tables[table].count += 1
+        n.columns.push(Column { name: x.name.clone(), kind: if x.detail.ends_with(" not null") { x.detail[0..x.detail.len() - 9].clone() } else { x.detail.clone() } })
+    }
+    for r in keys {
+        let t = at.index_or_none(key(r[0], r[1]))
+        if t != NONE { if n.column(t, r[2]) is .Some(c) { n.columns[c].key = true } }
+    }
+    let last = ""
+    for r in links {
+        let (from, to) = (at.index_or_none(key(r[1], r[2])), at.index_or_none(key(r[4], r[5])))
+        if from == NONE || to == NONE { continue }
+        let k = "${r[0]}\u{1F}${r[1]}\u{1F}${r[2]}"
+        if k != last || n.links.len() == 0 {
+            n.tables[from].links.push(n.links.len())
+            if to != from { n.tables[to].links.push(n.links.len()) }
+            n.links.push(Link { from, to, columns: [], others: [] })
+            last = k
+        }
+        let i = n.links.len() - 1
+        n.links[i].columns.push(r[3].clone())
+        n.links[i].others.push(r[6].clone())
+        if n.column(from, r[3]) is .Some(c) { n.columns[c].to = to }
+    }
+    for r in space {
+        let t = at.index_or_none(key(r[0], r[1]))
+        if t != NONE { n.tables[t].rows = bmsql.catalog.number(r[2]) }
+    }
+    n
+}
+
+priv fn std.Map.index_or_none(m: Map<str, u64>, k: str) -> u64 { if m.lookup_str(k) is .Some(i) { i } else { NONE } }
+
+/// Position of a column of a table, with that exact name.
+priv fn Names.column(n: Names, table: u64, name: str) -> Option<u64> {
+    let t = n.tables[table]
+    for i in t.first..t.first + t.count { if n.columns[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The table that a query names. Without its schema, the usual one goes first; if several others have it, there is no way to know.
+pub fn Names.find(n: Names, engine: bmsql.sql.Engine, schema: str, name: str) -> Option<u64> {
+    let .Some(all) = n.by_name.get_view_str(std.text.lower(name)) else { return .None }
+    let wanted = std.text.lower(if schema.len() > 0 { schema } else { bmsql.catalog.default_schema(engine) })
+    let found = NONE
+    let others: u64 = 0
+    for i in all {
+        if std.text.lower(n.tables[i].schema) == wanted {
+            if n.tables[i].name == name { return .Some(i) }
+            if found == NONE { found = i }
+        } else { others += 1 }
+    }
+    if found != NONE { return .Some(found) }
+    if schema.len() == 0 && others == 1 && all.len() == 1 { .Some(all[0]) } else { .None }
+}
+
+// ---- Matching
+
+priv fn fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_letter(b: u8) -> bool { is_upper(b) || is_digit(b) || (b >= 'a' && b <= 'z') || b >= 128 }
+
+/// A word of the name starts at `i`: after `_` or a space, or at a capital in the middle.
+pub fn starts_word(name: str, i: u64) -> bool {
+    if !is_letter(name.byte(i)) { return false }
+    if i == 0 { return true }
+    let before = name.byte(i - 1)
+    !is_letter(before) || (is_upper(name.byte(i)) && !is_upper(before)) || (is_digit(name.byte(i)) && !is_digit(before))
+}
+
+pub const NO_MATCH: u64 = 9
+
+/// How well a name answers to what was typed, which is in lower case: 0 it starts with it, 1 its words do (`cid`, `customer_id`), 2 it contains it.
+pub fn level(typed: str, name: str) -> u64 {
+    if typed.len() == 0 { return 0 }
+    // Out of ASCII, the capitals of the words are lost, and nothing else.
+    for i in 0..name.len() { if name.byte(i) >= 128 { return level_in(typed, std.text.lower(name)) } }
+    level_in(typed, name)
+}
+
+priv fn found_at(typed: str, name: str, at: u64) -> bool {
+    if at + typed.len() > name.len() { return false }
+    for i in 0..typed.len() { if fold(name.byte(at + i)) != typed.byte(i) { return false } }
+    true
+}
+
+priv fn level_in(typed: str, name: str) -> u64 {
+    if found_at(typed, name, 0) { return 0 }
+    if typed.len() < 2 || name.len() < 2 { return NO_MATCH }
+    if in_words(typed, name) { return 1 }
+    let first = typed.byte(0)
+    for i in 1..name.len() { if fold(name.byte(i)) == first { if found_at(typed, name, i) { return 2 } } }
+    NO_MATCH
+}
+
+/// What was typed is made of beginnings of words of the name, in their order.
+priv fn in_words(typed: str, name: str) -> bool {
+    let n = typed.len()
+    if n > 60 { return false }
+    // Each bit is how much of `typed` can be covered so far.
+    let covered: u64 = 1
+    let end: u64 = 1u64 << n
+    for i in 0..name.len() {
+        if !starts_word(name, i) { continue }
+        let now = covered
+        for k in 0..n {
+            if covered & (1u64 << k) == 0 { continue }
+            let j: u64 = 0
+            while k + j < n && i + j < name.len() {
+                // The separators don't have to be typed, and can be.
+                if typed.byte(k + j) != fold(name.byte(i + j)) { break }
+                j += 1
+                now = now | (1u64 << (k + j))
+            }
+        }
+        covered = now
+        if covered & end != 0 { return true }
+    }
+    false
+}

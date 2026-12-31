@@ -1,0 +1,56 @@
+namespace bmsql.past
+
+priv fn entry(sql: str) -> Entry { Entry { sql: sql.clone(), server: 1, place: "sql-server-1", db: "customers", date: "2026-01-02 03:04:05", ms: 20, rows: 3 } }
+
+test "saves and reads the history, and an older file is still read" {
+    provide { std.sys.MemFs } {
+        let p = Past {}
+        let _ = p.add(entry("SELECT 'ñ'\nFROM t"))
+        let failed = entry("SELECT x")
+        failed.error = "No x"
+        let _ = p.add(move failed)
+        assert (try { save("cfg", p, .En)?; load("cfg", .En)? == p } catch { Error.Failed { .. } => false })
+        let _ = try std.sys.Fs.write_atomic("cfg\\queries.json", std.bytes.of_str("{\"entries\":[{\"sql\":\"SELECT 1\"}]}"))
+        assert (try { load("cfg", .En)?.entries[0] == Entry { sql: "SELECT 1" } } catch { Error.Failed { .. } => false })
+    }
+}
+
+test "a damaged history is told apart from an empty one" {
+    provide { std.sys.MemFs } {
+        assert (try { load("cfg", .En)?.entries.len() == 0 } catch { Error.Failed { .. } => false })
+        let _ = try std.sys.Fs.make_dir_all("cfg")
+        let _ = try std.sys.Fs.write_atomic("cfg\\queries.json", std.bytes.of_str("{\"entries\":[{"))
+        assert (try { load("cfg", .En)?; false } catch { Error.Failed { .. } => true })
+    }
+}
+
+test "only the last ones stay, by number and by size" {
+    let p = Past {}
+    for i in 0..MOST + 20 { let _ = p.add(entry("SELECT $i")) }
+    assert p.entries.len() == MOST && p.entries[0].sql == "SELECT 20" && p.entries[MOST - 1].sql == "SELECT ${MOST + 19}"
+    let long = "x".repeat(400_000)
+    for i in 0..6u64 { let _ = p.add(entry("$i$long")) }
+    assert p.entries.len() == 4 && p.entries[3].sql.starts_with("5")
+    assert !p.add(entry("x".repeat(MOST_TEXT + 1))) && p.entries.len() == 4
+    let e = entry("SELECT 1")
+    e.error = "ñ".repeat(400)
+    let _ = p.add(move e)
+    assert p.entries[p.entries.len() - 1].error.ends_with("ñ…")
+}
+
+test "searches in the text and in the database, the newest first" {
+    let p = Past {}
+    for x in ["SELECT * FROM Orders", "SELECT 1", "select id from orders"] { let _ = p.add(entry(x)) }
+    assert p.search("ORDERS") == [2u64, 0] && p.search("") == [2u64, 1, 0] && p.search("1.customers").len() == 3 && p.search("nothing").len() == 0
+}
+
+test "the runs that were waiting say what became of them" {
+    let p = Past {}
+    for tab in [0u64, 7, 7, 8] { let x = entry("UPDATE t"); x.waits = tab; x.fate = if tab == 0 { "" } else { "pending" }; let _ = p.add(move x) }
+    assert p.settle(7, "committed") && !p.settle(7, "undone") && !p.settle(0, "undone")
+    assert p.entries[0].fate == "" && p.entries[1].fate == "committed" && p.entries[2].fate == "committed" && p.entries[3].fate == "pending"
+    provide { std.sys.MemFs } {
+        // A tab of another day may have the same number.
+        assert (try { save("cfg", p, .En)?; let q = load("cfg", .En)?; q.entries[3].waits == 0 && q.entries[3].fate == "pending" } catch { Error.Failed { .. } => false })
+    }
+}

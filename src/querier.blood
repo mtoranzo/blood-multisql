@@ -1,0 +1,163 @@
+/// Runs the queries of a tab inside a transaction that is always rolled back.
+/// `bmsql.sql.refusal` tells the user what isn't sent; this is what guarantees it. PostgreSQL and MySQL refuse to write in a read-only transaction.
+/// SQL Server has none, so a mark is made inside the transaction: if it is still there after the ROLLBACK, something committed it.
+namespace bmsql.querier
+
+/// `real`: the plan of each query is wanted too, with the rows that there were.
+pub struct Asked { pub job: u64, pub engine: bmsql.sql.Engine, pub conn_str: str, pub pieces: Vec<bmsql.sql.Piece>, pub limit: u64, pub real: bool = false }
+
+/// Something that a query returned: a result, messages or its plan. `ms` is what it took.
+pub struct Part { pub piece: u64, pub ms: u64, pub table: Option<bmsql.odbc.Table> = .None, pub messages: Vec<str> = [], pub plans: Vec<bmsql.plan.Plan> = [] }
+
+/// How it ended. Without `error` and without `stopped`, well. `piece` is the query that failed, or how many were run; NONE if it couldn't connect.
+/// `rows` are the ones that this run changed, and `change` how its transaction was left, in a tab that can change data.
+/// `line` is the one of the error in the text. `unsure`: something ended the transaction with a COMMIT.
+pub struct Ending { pub ms: u64 = 0, pub piece: u64 = NONE, pub error: str = "", pub line: u64 = 0, pub stopped: bool = false, pub unsure: bool = false, pub crowded: bool = false, pub change: Option<Change> = .None, pub rows: bmsql.sql.Count = .Nothing }
+
+/// What a run of a tab that can change data left. `until` is when it goes back by itself, on the clock of `std.perf.now_ns`.
+/// `risk` is the word that asks for a look before committing; empty if there is none.
+pub struct Change { pub state: bmsql.transaction.State, pub count: bmsql.sql.Count = .Nothing, pub risk: str = "", pub until: u64 = 0, pub structure: bool = false }
+
+pub const NONE: u64 = 999999
+
+/// Results shown per run: a loop can return thousands of them.
+pub const MOST_RESULTS: u64 = 100
+/// Letters of a cell that are kept, and bytes of all the results of a run.
+pub const MOST_CELL: u64 = 1_000_000
+pub const MOST_BYTES: u64 = 400_000_000
+/// Seconds that the check after a run can take, so that it never waits forever for a server that stopped answering.
+pub const CHECK_S: u64 = 10
+
+@derive(Copy, Eq) enum Verdict { Clean, Committed, Lost }
+
+/// The query has more options: PostgreSQL doesn't hand over the rows that nobody will see, and MySQL runs one statement at a time.
+fn tuned(conn_str: str, engine: bmsql.sql.Engine) -> str { match engine { .SqlServer => conn_str.clone(), .Postgres => "$conn_str;UseDeclareFetch=1;Fetch=500", .MySql => conn_str.replace("MULTI_STATEMENTS=1", "MULTI_STATEMENTS=0") } }
+
+priv fn open(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> bmsql.odbc.Conn needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let c = bmsql.odbc.Conn.open(tuned(q.conn_str, q.engine))?
+    try {
+        match q.engine {
+            .SqlServer => {}
+            .Postgres => { let _ = c.run("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", active)? }
+            .MySql => { let _ = c.run("SET SESSION TRANSACTION READ ONLY", active)? }
+        }
+        c.begin()?
+    } catch { e => { c.close(); fail e } }
+    c
+}
+
+/// Opens the transaction and leaves the mark in it.
+priv fn start(c: bmsql.odbc.Conn, q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    match q.engine {
+        .SqlServer => { let _ = c.run("CREATE TABLE #bmsql_mark (x int)", active)? }
+        // The value of a setting goes back with a ROLLBACK, and stays with a COMMIT.
+        .Postgres => { let _ = c.run("SET TRANSACTION READ ONLY", active)?; let _ = c.scalar("SELECT set_config('bmsql.mark', 'on', false)", active)? }
+        .MySql => { let _ = c.run("SET SESSION sql_select_limit = ${q.limit + 1}", active)?; let _ = c.run("SAVEPOINT bmsql_mark", active)? }
+    }
+}
+
+/// Rolls back, and checks that nothing had been committed before.
+priv fn finish(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, failed: bool, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Verdict needs { bmsql.odbc.Api } {
+    let k = c
+    // The user can no longer cancel it, but it doesn't wait forever.
+    k.job = 0
+    k.until = std.perf.now_ns() + CHECK_S * 1_000_000_000
+    let survived = false
+    // An error may have rolled back the transaction by itself, and then the mark isn't there either.
+    if engine == .MySql && !failed { survived = try { let _ = k.run("RELEASE SAVEPOINT bmsql_mark", active)?; false } catch { bmsql.odbc.Error.Sql { .. } => true } }
+    try {
+        k.rollback()?
+        let left = k.scalar(match engine { .SqlServer => "SELECT CASE WHEN OBJECT_ID('tempdb..#bmsql_mark') IS NULL THEN '' ELSE 'on' END", .Postgres => "SELECT current_setting('bmsql.mark')", .MySql => "SELECT ''" }, active)?
+        k.rollback()?
+        if survived || left == "on" { Verdict.Committed } else { Verdict.Clean }
+    } catch { bmsql.odbc.Error.Sql { .. } => .Lost }
+}
+
+/// What a run has returned so far. `crowded`: there were more results than can be shown.
+priv struct Sum { results: u64 = 0, bytes: u64 = 0, crowded: bool = false }
+
+/// Sends a query, and hands over what it returns.
+priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut sum: Sum, tell: (move Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let t = std.perf.now_ns()
+    let p = q.pieces[i]
+    let sql = if q.real { bmsql.sql.measure_sql(p, q.engine) } else { p.sql.clone() }
+    let reach = bmsql.odbc.Reach { rows: q.limit, cell: MOST_CELL, bytes: std.num.max(MOST_BYTES, sum.bytes) - sum.bytes }
+    c.send(sql, active, reach) { move got => {
+        let ms = (std.perf.now_ns() - t) / 1_000_000
+        match move got {
+            .Table(x) => {
+                if q.real && bmsql.planner.is_plan(x, q.engine) { tell(Part { piece: i, ms, plans: bmsql.planner.measured(x, q.engine, p, lang) }); return true }
+                if sum.results == MOST_RESULTS { sum.crowded = true; return false }
+                sum.results += 1
+                for r in x.rows { for v in r { sum.bytes += v.len() + bmsql.odbc.CELL_COST } }
+                let whole = !x.truncated
+                tell(Part { piece: i, ms, table: .Some(move x) })
+                // What nobody will see isn't read: with a single result there is nothing after it, except for its plan.
+                whole || !p.single || q.real
+            }
+            .Messages(l) => { tell(Part { piece: i, ms, messages: move l }); true }
+            .Affected(_) => true
+        }
+    } }?
+}
+
+/// Runs the queries in order, up to the first error. `tell` receives each thing as soon as it is read. Returns the connection if it can be used again.
+/// `before` is the one of the last time: if it no longer responds, another is opened.
+pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Option<bmsql.odbc.Conn>, lang: bmsql.lang.Lang, tell: (move Part) -> (), stopped: () -> bool) -> (Ending, Option<bmsql.odbc.Conn>) needs { bmsql.odbc.Api } {
+    let t0 = std.perf.now_ns()
+    let e = Ending {}
+    let ready = false
+    let c: bmsql.odbc.Conn = try {
+        let k: Option<bmsql.odbc.Conn> = .None
+        if before is .Some(kept) {
+            let old = kept
+            old.job = q.job
+            try { start(old, q, active)?; ready = true; k = .Some(old) } catch { bmsql.odbc.Error.Sql { .. } => old.close() }
+        }
+        k ?? open(q, active)?
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => {
+        e.stopped = stopped()
+        e.error = bmsql.config.with_hint(lang.odbc(msg), q.conn_str, lang)
+        e.ms = (std.perf.now_ns() - t0) / 1_000_000
+        return (e, .None)
+    } }
+    c.job = q.job
+    let keep = true
+    let sum = Sum {}
+    e.piece = 0
+    try {
+        if !ready { start(c, q, active)? }
+        // It would go on for the following runs, so this connection isn't kept.
+        if q.real && q.engine == .SqlServer { keep = false; let _ = c.run("SET STATISTICS XML ON", active)? }
+        for i in 0..q.pieces.len() {
+            if sum.crowded { break }
+            let p = q.pieces[i]
+            e.piece = i
+            if bmsql.sql.sets_options(p, q.engine) { keep = false }
+            for _ in 0..p.times {
+                if stopped() { e.stopped = true; break }
+                if sum.crowded { break }
+                send(c, q, i, lang, active, mut sum, tell)?
+            }
+            if e.stopped { break }
+            e.piece = i + 1
+        }
+    } catch { bmsql.odbc.Error.Sql { msg, line, .. } => {
+        e.stopped = stopped()
+        if !e.stopped {
+            e.error = bmsql.planner.explained(msg, lang)
+            e.line = if e.piece < q.pieces.len() { bmsql.sql.error_line(q.pieces[e.piece], msg, line) } else { 0 }
+        }
+    } }
+    e.crowded = sum.crowded
+    let v = finish(c, q.engine, e.error.len() > 0 || e.stopped, active)
+    e.ms = (std.perf.now_ns() - t0) / 1_000_000
+    e.unsure = v == .Committed
+    if v == .Lost && !e.stopped {
+        let lost = lang.tr("The connection was lost. The next run connects again.", "Se perdió la conexión. La próxima ejecución se conecta de nuevo.")
+        e.error = if e.error.len() > 0 { "$lost ${e.error}" } else { lost }
+    }
+    if v == .Clean && keep { return (e, .Some(c)) }
+    c.close()
+    (e, .None)
+}

@@ -1,0 +1,353 @@
+/// What the explorer reads of servers, databases and objects. It only reads: every query runs inside a transaction that can't be kept.
+namespace bmsql.catalog
+
+/// `Never` is a database without backups; `Unknown`, that the engine doesn't record them or they can't be seen.
+@derive(Copy, Eq) pub enum Backup { Ago { hours: u64 }, Never, Unknown }
+
+/// What isn't known is `None`: because of the engine or because of the permissions. The size includes the log.
+pub struct Db { pub name: str, pub kb: Option<u64> = .None, pub log_kb: Option<u64> = .None, pub backup: Backup = .Unknown }
+
+/// Why a database can't be used: it is offline, it is restoring or damaged, or the user has no permission.
+@derive(Copy, Eq) pub enum Shut { Offline, Unready, Denied }
+
+pub struct Closed { pub name: str, pub why: Shut }
+
+/// `closed` are the databases that are there and can't be used.
+pub struct Server { pub version: str, pub dbs: Vec<Db>, pub closed: Vec<Closed> = [] }
+
+/// Table, view, procedure, function or trigger. `parent` is the table of a trigger.
+pub struct Entry { pub kind: bmsql.schema.Kind, pub schema: str, pub parent: str, pub name: str, pub rows: Option<u64> = .None, pub data_kb: Option<u64> = .None, pub index_kb: Option<u64> = .None }
+
+/// `permissions` is one of the codes of the ledger; empty if unknown.
+pub struct Contents { pub entries: Vec<Entry>, pub kb: Option<u64> = .None, pub log_kb: Option<u64> = .None, pub connections: Option<u64> = .None, pub permissions: str = "" }
+
+/// `automatic`: the server fills it in, because it is an identity or is calculated.
+pub struct Column { pub name: str, pub kind: str, pub nullable: bool, pub automatic: bool = false }
+pub struct Index { pub name: str, pub columns: Vec<str>, pub unique: bool, pub primary: bool, pub kb: Option<u64> }
+
+/// Foreign key. `out`: it goes from this table to `other`; if not, `other` is the one that points here.
+pub struct Relation { pub name: str, pub out: bool, pub other: str, pub columns: Vec<str>, pub other_columns: Vec<str> }
+
+/// `lines` is the SQL, in color. `known`: the server let it be seen whole.
+pub struct Detail { pub columns: Vec<Column> = [], pub indexes: Option<Vec<Index>> = .None, pub relations: Option<Vec<Relation>> = .None, pub lines: Vec<Vec<bmsql.sql.Span>> = [], pub longest: u64 = 0, pub known: bool = true }
+
+const MAX_ROWS: u64 = 200000
+
+// ---- SQL
+
+/// A name as the engine wants it, whatever letters it has.
+pub fn quoted(m: bmsql.sql.Engine, name: str) -> str {
+    match m {
+        .SqlServer => "[${name.replace("]", "]]")}]"
+        .Postgres => "\"${name.replace("\"", "\"\"")}\""
+        .MySql => "`${name.replace("`", "``")}`"
+    }
+}
+
+/// A text inside a query.
+pub fn literal(m: bmsql.sql.Engine, t: str) -> str {
+    let x = t.replace("'", "''")
+    match m { .SqlServer => "N'$x'", .Postgres => "'$x'", .MySql => "'${x.replace("\\", "\\\\")}'" }
+}
+
+/// Name of an object with its schema.
+pub fn full(m: bmsql.sql.Engine, schema: str, name: str) -> str { if schema.len() > 0 { "${quoted(m, schema)}.${quoted(m, name)}" } else { quoted(m, name) } }
+
+pub fn object_id(schema: str, name: str) -> str { "OBJECT_ID(${literal(.SqlServer, full(.SqlServer, schema, name))})" }
+
+/// The first rows of a table or view. It asks for one more, to know whether there are others.
+pub fn rows_sql(m: bmsql.sql.Engine, schema: str, name: str, limit: u64) -> str {
+    let from = full(m, schema, name)
+    match m { .SqlServer => "SELECT TOP (${limit + 1}) * FROM $from", _ => "SELECT * FROM $from LIMIT ${limit + 1}" }
+}
+
+priv fn names_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND database_id > 4 ORDER BY name"
+        .Postgres => "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY datname"
+        .MySql => "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY schema_name"
+    }
+}
+
+/// The ones that `names_sql` leaves out, except for those of the server: name, and 0 if only the permission is missing. MySQL only tells about the ones that can be seen.
+priv fn closed_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT name, state FROM sys.databases WHERE database_id > 4 AND (state <> 0 OR COALESCE(HAS_DBACCESS(name), 0) = 0) ORDER BY name"
+        .Postgres => "SELECT datname::text, CASE WHEN datallowconn THEN 0 ELSE 1 END FROM pg_database WHERE NOT datistemplate AND NOT (datallowconn AND has_database_privilege(datname, 'CONNECT')) ORDER BY datname"
+        .MySql => ""
+    }
+}
+
+pub fn Shut.text(x: Shut, lang: bmsql.lang.Lang) -> str {
+    match x { .Offline => lang.tr("Offline", "Fuera de línea"), .Unready => lang.tr("Not available", "No disponible"), .Denied => lang.tr("No access", "Sin acceso") }
+}
+
+/// The rows of `closed_sql`. 6 is the state of a database that was taken offline.
+priv fn closed(rows: Vec<Vec<str>>) -> Vec<Closed> { let out: Vec<Closed> = []; for r in rows { out.push(Closed { name: r[0].clone(), why: if r[1] == "0" { .Denied } else if r[1] == "6" { .Offline } else { .Unready } }) }; out }
+
+/// The databases that the server keeps for itself. `name` is in lower case.
+pub fn is_own(m: bmsql.sql.Engine, name: str) -> bool {
+    match m {
+        .SqlServer => name == "master" || name == "model" || name == "msdb" || name == "tempdb"
+        .Postgres => name == "template0" || name == "template1"
+        .MySql => name == "information_schema" || name == "mysql" || name == "performance_schema" || name == "sys"
+    }
+}
+
+/// Database, size and log, in KB.
+priv fn sizes_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT DB_NAME(database_id), SUM(CONVERT(bigint, size)) * 8, SUM(CASE WHEN type = 1 THEN CONVERT(bigint, size) ELSE 0 END) * 8 FROM sys.master_files GROUP BY database_id"
+        .Postgres => "SELECT datname::text, pg_database_size(oid) / 1024, NULL FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT')"
+        .MySql => "SELECT table_schema, SUM(data_length + index_length) DIV 1024, NULL FROM information_schema.tables GROUP BY table_schema"
+    }
+}
+
+const BACKUPS: str = "SELECT database_name, DATEDIFF(hour, MAX(backup_finish_date), GETDATE()) FROM msdb.dbo.backupset WHERE type = 'D' GROUP BY database_name"
+
+/// Schema, table, rows, and KB of its data and of its indexes. Only SQL Server counts the rows exactly.
+priv fn space_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT sc.name, o.name, (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)), s.d, s.i
+FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id LEFT JOIN (SELECT p.object_id, SUM(CASE WHEN p.index_id IN (0, 1) THEN a.total_pages ELSE 0 END) * 8 AS d, SUM(CASE WHEN p.index_id IN (0, 1) THEN 0 ELSE a.total_pages END) * 8 AS i
+ FROM sys.partitions p JOIN sys.allocation_units a ON a.container_id = p.partition_id GROUP BY p.object_id) s ON s.object_id = o.object_id
+WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0"
+        // `reltuples` is only trusted when it says something: a table that was never analyzed has 0 or -1.
+        .Postgres => "SELECT ns.nspname::text, c.relname::text, CASE WHEN c.relkind = 'p' THEN NULL WHEN c.reltuples > 0 THEN c.reltuples::bigint WHEN COALESCE(s.n_live_tup, 0) > 0 THEN s.n_live_tup WHEN pg_relation_size(c.oid) = 0 THEN 0 ELSE NULL END,
+ CASE WHEN c.relkind = 'p' THEN NULL ELSE pg_table_size(c.oid) / 1024 END, CASE WHEN c.relkind = 'p' THEN NULL ELSE pg_indexes_size(c.oid) / 1024 END
+FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
+WHERE c.relkind IN ('r', 'p', 'm') AND ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema'"
+        .MySql => "SELECT '', table_name, table_rows, data_length DIV 1024, index_length DIV 1024 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+    }
+}
+
+/// Without that permission SQL Server only shows one's own sessions, and the number would be false.
+priv fn connections_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') = 1 OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE') = 1 THEN (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID() AND is_user_process = 1 AND session_id <> @@SPID) END"
+        .Postgres => "SELECT COUNT(*) FROM pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND COALESCE(to_jsonb(a)->>'backend_type', 'client backend') = 'client backend'"
+        .MySql => "SELECT COUNT(*) FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID()"
+    }
+}
+
+const LOG: str = "SELECT SUM(CONVERT(bigint, size)) * 8 FROM sys.database_files WHERE type = 1"
+
+/// Conditions that choose a table or view of PostgreSQL, called `c` in schema `ns`.
+priv fn relation(schema: str, name: str) -> str { "ns.nspname = ${literal(.Postgres, schema)} AND c.relname = ${literal(.Postgres, name)}" }
+
+/// Name, type, whether it takes nulls and whether the server fills it in.
+priv fn columns_sql(m: bmsql.sql.Engine, schema: str, name: str) -> str {
+    match m {
+        .SqlServer => "SELECT c.name, ${bmsql.schema.SQL_SERVER_TYPE}, c.is_nullable, CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 THEN 1 ELSE 0 END FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = ${object_id(schema, name)} ORDER BY c.column_id"
+        .Postgres => "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN 0 ELSE 1 END, CASE WHEN COALESCE(to_jsonb(a)->>'attidentity', '') <> '' OR COALESCE(to_jsonb(a)->>'attgenerated', '') <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%' THEN 1 ELSE 0 END FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE ${relation(schema, name)} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+        .MySql => "SELECT column_name, column_type, CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END, CASE WHEN extra LIKE '%auto_increment%' OR extra LIKE '%VIRTUAL GENERATED%' OR extra LIKE '%STORED GENERATED%' THEN 1 ELSE 0 END FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ${literal(m, name)} ORDER BY ordinal_position"
+    }
+}
+
+/// One row per column of each index: index, unique, primary, KB and column.
+priv fn indexes_sql(m: bmsql.sql.Engine, schema: str, name: str) -> str {
+    match m {
+        .SqlServer => "SELECT i.name, i.is_unique, i.is_primary_key, (SELECT SUM(a.total_pages) * 8 FROM sys.partitions p JOIN sys.allocation_units a ON a.container_id = p.partition_id WHERE p.object_id = i.object_id AND p.index_id = i.index_id), c.name
+FROM sys.indexes i LEFT JOIN sys.index_columns x ON x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 LEFT JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id
+WHERE i.object_id = ${object_id(schema, name)} AND i.type > 0 AND i.is_hypothetical = 0 ORDER BY i.is_primary_key DESC, i.name, x.key_ordinal"
+        .Postgres => "SELECT ic.relname::text, CASE WHEN i.indisunique THEN 1 ELSE 0 END, CASE WHEN i.indisprimary THEN 1 ELSE 0 END, pg_relation_size(i.indexrelid) / 1024, COALESCE(a.attname::text, pg_get_indexdef(i.indexrelid, k.n, true))
+FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace CROSS JOIN LATERAL generate_series(1, COALESCE((to_jsonb(i)->>'indnkeyatts')::int, i.indnatts::int)) k(n) LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k.n - 1] AND a.attnum > 0
+WHERE ${relation(schema, name)} ORDER BY i.indisprimary DESC, ic.relname, k.n"
+        .MySql => "SELECT index_name, CASE WHEN non_unique = 0 THEN 1 ELSE 0 END, CASE WHEN index_name = 'PRIMARY' THEN 1 ELSE 0 END, NULL, COALESCE(column_name, '?') FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ${literal(m, name)} ORDER BY index_name <> 'PRIMARY', index_name, seq_in_index"
+    }
+}
+
+/// One row per column of each foreign key: its name, 1 if it goes out, schema and name of the other table, column here and column there.
+priv fn relations_sql(m: bmsql.sql.Engine, schema: str, name: str) -> str {
+    let sides: Vec<str> = []
+    for out in [true, false] {
+        let mine = if out { "parent" } else { "referenced" }
+        let other = if out { "referenced" } else { "parent" }
+        sides.push(match m {
+            .SqlServer => "SELECT fk.name AS k, ${if out { "1" } else { "0" }} AS o, sc.name AS s, t.name AS t, a.name AS a, b.name AS b, x.constraint_column_id AS n FROM sys.foreign_keys fk JOIN sys.foreign_key_columns x ON x.constraint_object_id = fk.object_id JOIN sys.objects t ON t.object_id = fk.${other}_object_id JOIN sys.schemas sc ON sc.schema_id = t.schema_id
+ JOIN sys.columns a ON a.object_id = x.${mine}_object_id AND a.column_id = x.${mine}_column_id JOIN sys.columns b ON b.object_id = x.${other}_object_id AND b.column_id = x.${other}_column_id WHERE fk.${mine}_object_id = ${object_id(schema, name)}"
+            .Postgres => {
+                let (here, there, my_cols, their_cols) = if out { ("conrelid", "confrelid", "conkey", "confkey") } else { ("confrelid", "conrelid", "confkey", "conkey") }
+                "SELECT k.conname::text AS k, ${if out { "1" } else { "0" }} AS o, os.nspname::text AS s, t.relname::text AS t, a.attname::text AS a, b.attname::text AS b, u.n AS n FROM pg_constraint k JOIN pg_class c ON c.oid = k.$here JOIN pg_namespace ns ON ns.oid = c.relnamespace JOIN pg_class t ON t.oid = k.$there JOIN pg_namespace os ON os.oid = t.relnamespace
+ CROSS JOIN LATERAL unnest(k.$my_cols, k.$their_cols) WITH ORDINALITY u(x, y, n) JOIN pg_attribute a ON a.attrelid = k.$here AND a.attnum = u.x JOIN pg_attribute b ON b.attrelid = k.$there AND b.attnum = u.y WHERE k.contype = 'f' AND ${relation(schema, name)}"
+            }
+            .MySql => if out { "SELECT constraint_name AS k, 1 AS o, '' AS s, referenced_table_name AS t, column_name AS a, referenced_column_name AS b, ordinal_position AS n FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND table_name = ${literal(m, name)} AND referenced_table_name IS NOT NULL" }
+                else { "SELECT constraint_name, 0, '', table_name, referenced_column_name, column_name, ordinal_position FROM information_schema.key_column_usage WHERE referenced_table_schema = DATABASE() AND referenced_table_name = ${literal(m, name)}" }
+        })
+    }
+    "SELECT k, o, s, t, a, b FROM (${std.text.join(sides, " UNION ALL ")}) z ORDER BY o DESC, t, k, n"
+}
+
+/// Columns of every primary key: schema, table and column.
+priv fn keys_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT sc.name, o.name, c.name FROM sys.indexes i JOIN sys.index_columns x ON x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id WHERE i.is_primary_key = 1"
+        .Postgres => "SELECT ns.nspname::text, t.relname::text, a.attname::text FROM pg_constraint k JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey) WHERE k.contype = 'p'"
+        .MySql => "SELECT '', table_name, column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = 'PRIMARY'"
+    }
+}
+
+/// One row per column of every foreign key: its name; schema, table and column where it is; and those it points to.
+priv fn links_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT fk.name, sa.name, ta.name, a.name, sb.name, tb.name, b.name FROM sys.foreign_keys fk JOIN sys.foreign_key_columns x ON x.constraint_object_id = fk.object_id JOIN sys.objects ta ON ta.object_id = fk.parent_object_id JOIN sys.schemas sa ON sa.schema_id = ta.schema_id JOIN sys.objects tb ON tb.object_id = fk.referenced_object_id JOIN sys.schemas sb ON sb.schema_id = tb.schema_id
+ JOIN sys.columns a ON a.object_id = x.parent_object_id AND a.column_id = x.parent_column_id JOIN sys.columns b ON b.object_id = x.referenced_object_id AND b.column_id = x.referenced_column_id ORDER BY sa.name, ta.name, fk.name, x.constraint_column_id"
+        .Postgres => "SELECT k.conname::text, sa.nspname::text, ta.relname::text, a.attname::text, sb.nspname::text, tb.relname::text, b.attname::text FROM pg_constraint k JOIN pg_class ta ON ta.oid = k.conrelid JOIN pg_namespace sa ON sa.oid = ta.relnamespace JOIN pg_class tb ON tb.oid = k.confrelid JOIN pg_namespace sb ON sb.oid = tb.relnamespace
+ CROSS JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY u(x, y, n) JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.x JOIN pg_attribute b ON b.attrelid = k.confrelid AND b.attnum = u.y WHERE k.contype = 'f' ORDER BY sa.nspname, ta.relname, k.conname, u.n"
+        .MySql => "SELECT constraint_name, '', table_name, column_name, '', referenced_table_name, referenced_column_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND referenced_table_schema = DATABASE() ORDER BY table_name, constraint_name, ordinal_position"
+    }
+}
+
+// ---- From rows to data
+
+/// A number; none if the server said NULL.
+pub fn number(t: str) -> Option<u64> { try { .Some(std.num.parse_u64(t)?) } catch { _ => .None } }
+
+/// Schema that isn't written, because it is the usual one.
+pub fn default_schema(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "dbo", .Postgres => "public", .MySql => "" } }
+
+/// Name for people: with its schema only if it isn't the usual one.
+pub fn short_name(m: bmsql.sql.Engine, schema: str, parent: str, name: str) -> str { bmsql.schema.full_name(if schema == default_schema(m) { "" } else { schema }, parent, name) }
+
+/// Joins what each query says about the databases. Without the list of backups, none is known.
+pub fn databases(names: Vec<str>, sizes: Vec<Vec<str>>, backups: Option<Vec<Vec<str>>>) -> Vec<Db> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Db> = []
+    for n in names { at.insert(n.clone(), out.len()); out.push(Db { name: n.clone(), backup: if backups is .None { .Unknown } else { .Never } }) }
+    for r in sizes { if at.lookup(r[0]) is .Some(i) { out[i].kb = number(r[1]); out[i].log_kb = number(r[2]) } }
+    if backups is .Some(l) { for r in l { if at.lookup(r[0]) is .Some(i) { if number(r[1]) is .Some(hours) { out[i].backup = .Ago { hours } } } } }
+    out
+}
+
+/// Adds to each table its rows and what it takes.
+pub fn with_space(items: Vec<bmsql.schema.Item>, space: Vec<Vec<str>>) -> Vec<Entry> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Entry> = []
+    for x in items {
+        if x.kind == .Table || x.kind == .View { at.insert("${x.schema}\u{1F}${x.name}", out.len()) }
+        out.push(Entry { kind: x.kind, schema: x.schema.clone(), parent: x.parent.clone(), name: x.name.clone() })
+    }
+    for r in space { if at.lookup("${r[0]}\u{1F}${r[1]}") is .Some(i) { out[i].rows = number(r[2]); out[i].data_kb = number(r[3]); out[i].index_kb = number(r[4]) } }
+    out
+}
+
+/// Groups the rows, which come one per column.
+pub fn indexes(rows: Vec<Vec<str>>) -> Vec<Index> {
+    let out: Vec<Index> = []
+    for r in rows {
+        let n = out.len()
+        if n == 0 || out[std.num.max(n, 1) - 1].name != r[0] { out.push(Index { name: r[0].clone(), columns: [], unique: r[1] == "1", primary: r[2] == "1", kb: number(r[3]) }); n += 1 }
+        if r[4] != "NULL" { out[n - 1].columns.push(r[4].clone()) }
+    }
+    out
+}
+
+pub fn relations(rows: Vec<Vec<str>>, m: bmsql.sql.Engine) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    let last = ""
+    for r in rows {
+        let k = "${r[0]}\u{1F}${r[1]}\u{1F}${r[2]}\u{1F}${r[3]}"
+        if k != last || out.len() == 0 { out.push(Relation { name: r[0].clone(), out: r[1] == "1", other: short_name(m, r[2], "", r[3]), columns: [], other_columns: [] }); last = k }
+        let i = out.len() - 1
+        out[i].columns.push(r[4].clone())
+        out[i].other_columns.push(r[5].clone())
+    }
+    out
+}
+
+// ---- Reading
+
+/// Names of the databases of a server.
+pub fn names(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<str> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let out: Vec<str> = []
+    for r in rows_of(c, names_sql(engine), active)? { out.push(r[0].clone()) }
+    out
+}
+
+/// Opens a connection that can't change anything: PostgreSQL and MySQL refuse it, and whatever is done in SQL Server is rolled back on closing.
+/// It doesn't wait long for what others have locked. `until` is the time limit for everything it does, and `job` the request it is for.
+pub fn open(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, until: u64, job: u64) -> bmsql.odbc.Conn needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let c = bmsql.odbc.Conn.open(conn_str)?
+    c.until = until
+    c.job = job
+    try {
+        match engine {
+            .SqlServer => { let _ = c.run("SET LOCK_TIMEOUT 10000", active)? }
+            .Postgres => { let _ = c.run("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", active)?; let _ = c.run("SET lock_timeout = '10s'", active)? }
+            .MySql => { let _ = c.run("SET SESSION TRANSACTION READ ONLY", active)?; let _ = c.run("SET SESSION lock_wait_timeout = 10", active)? }
+        }
+        c.begin()?
+    } catch { e => { c.close(); fail e } }
+    c
+}
+
+fn rows_of(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let s = c.run_up_to(sql, active, MAX_ROWS)?
+    for t in move s.tables { return t.rows.clone() }
+    []
+}
+
+/// What may not be allowed: without it, the rest is shown all the same.
+fn optional(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<Vec<Vec<str>>> needs { bmsql.odbc.Api } {
+    try { .Some(rows_of(c, sql, active)?) } catch { bmsql.odbc.Error.Sql { .. } => {
+        // In PostgreSQL, after an error the transaction accepts nothing else.
+        let _ = try c.rollback()
+        .None
+    } }
+}
+
+/// First cell of what may not be allowed.
+priv fn optional_number(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<u64> needs { bmsql.odbc.Api } {
+    let r = optional(c, sql, active) ?? []
+    if r.len() > 0 { number(r[0][0]) } else { .None }
+}
+
+pub fn server(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Server needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let version = c.scalar(match engine { .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion'))", .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1)", .MySql => "SELECT VERSION()" }, active)?
+    let all = names(c, engine, active)?
+    let sizes = optional(c, sizes_sql(engine), active) ?? []
+    let backups: Option<Vec<Vec<str>>> = if engine == .SqlServer { optional(c, BACKUPS, active) } else { .None }
+    Server { version: bmsql.runner.version_name(engine, version), dbs: databases(all, sizes, backups), closed: if engine == .MySql { [] } else { closed(optional(c, closed_sql(engine), active) ?? []) } }
+}
+
+pub fn contents(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Contents needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let items = bmsql.schema.read_on(c, engine, active, false)?
+    let out = Contents { entries: with_space(items, optional(c, space_sql(engine), active) ?? []) }
+    let facts = optional(c, bmsql.runner.facts_sql(engine), active) ?? []
+    if facts.len() > 0 {
+        if number(facts[0][1]) is .Some(mb) { out.kb = .Some(mb * 1024) }
+        out.permissions = bmsql.runner.permissions_code(engine, facts[0])
+    }
+    if engine == .SqlServer { out.log_kb = optional_number(c, LOG, active) }
+    out.connections = optional_number(c, connections_sql(engine), active)
+    out
+}
+
+/// Everything that is suggested while typing. Without permission to see the keys or the rows, the names are enough.
+pub fn structure(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> bmsql.names.Names needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let items = bmsql.schema.read_on(c, engine, active, true)?
+    bmsql.names.build(items, optional(c, keys_sql(engine), active) ?? [], optional(c, links_sql(engine), active) ?? [], optional(c, space_sql(engine), active) ?? [])
+}
+
+pub fn detail(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, kind: bmsql.schema.Kind, schema: str, parent: str, name: str) -> Detail needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let out = Detail {}
+    if kind == .Table || kind == .View { for r in rows_of(c, columns_sql(engine, schema, name), active)? { out.columns.push(Column { name: r[0].clone(), kind: r[1].clone(), nullable: r[2] == "1", automatic: r[3] == "1" }) } }
+    if kind == .Table {
+        if optional(c, indexes_sql(engine, schema, name), active) is .Some(r) { out.indexes = .Some(indexes(r)) }
+        if optional(c, relations_sql(engine, schema, name), active) is .Some(r) { out.relations = .Some(relations(r, engine)) }
+    }
+    let x = bmsql.definition.read_one(c, engine, active, kind, schema, parent, name)?
+    if x is .None { return out }
+    if x is .Some(o) { out.known = o.known }
+    // Against nothing, the comparison gives the whole SQL of the object.
+    let s = bmsql.compare.sides(x, .None, engine, bmsql.sql.Ignore {})
+    out.lines = s.left.clone()
+    out.longest = s.longest
+    out
+}
+
+pub fn first_rows(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, schema: str, name: str, limit: u64) -> bmsql.odbc.Table needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let s = c.run_up_to(rows_sql(engine, schema, name, limit), active, limit)?
+    for t in move s.tables { return t.clone() }
+    bmsql.odbc.Table { columns: [], rows: [], truncated: false }
+}

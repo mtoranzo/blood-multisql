@@ -8,6 +8,7 @@ pub extern service Api {
     fn paste(mut out: [u16]) -> i64 = "bmsql_paste"
     fn dark() -> i32 = "bmsql_dark"
     fn spanish() -> i32 = "bmsql_spanish"
+    fn watch_menu_key() = "bmsql_menu_key"
     fn notify(title: [u16], text: [u16]) -> i32 = "bmsql_notify"
 }
 
@@ -38,7 +39,7 @@ pub fn open() -> Vec<str> needs { Api } fails { Error } {
     if r == 0 { [] } else { split_paths(buf) }
 }
 
-@derive(Copy, Eq) pub enum Purpose { OpenProject, SaveProject, SaveScript, Export, Report }
+@derive(Copy, Eq) pub enum Purpose { OpenProject, SaveProject, SaveScript, Export, Report, Comparison, Workbook }
 
 /// A single path, with a suggested name. Empty if canceled.
 pub fn select(what: Purpose, suggested: str) -> str needs { Api } fails { Error } { select_type(what, suggested)?.0 }
@@ -48,7 +49,7 @@ pub fn select_type(what: Purpose, suggested: str) -> (str, i32) needs { Api } fa
     let buf = Vec.filled<u16>(4096, 0)
     let w = std.utf16.utf8_to_utf16(suggested)
     if w.len() < 4000 { for i in 0..w.len() { buf[i] = w[i] } }
-    let r = Api.open(match what { .OpenProject => 1, .SaveProject => 2, .SaveScript => 3, .Export => 4, .Report => 5 }, mut buf)
+    let r = Api.open(match what { .OpenProject => 1, .SaveProject => 2, .SaveScript => 3, .Export => 4, .Report => 5, .Comparison => 6, .Workbook => 7 }, mut buf)
     if r < 0 { fail Error.Failed }
     if r == 0 { return ("", 0) }
     let p = split_paths(buf)
@@ -71,6 +72,9 @@ pub fn paste() -> str needs { Api } {
 
 /// Windows is in dark mode.
 pub fn dark() -> bool needs { Api } { Api.dark() != 0 }
+
+/// The menu key arrives as F10, which `ui` does tell apart.
+pub fn watch_menu_key() needs { Api } { Api.watch_menu_key() }
 
 pub fn reveal(path: str) -> bool needs { Api } { Api.reveal(std.utf16.utf8_to_utf16(path)) == 1 }
 

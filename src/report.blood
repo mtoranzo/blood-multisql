@@ -3,6 +3,9 @@ namespace bmsql.report
 
 fn seconds(ms: u64, lang: bmsql.lang.Lang) -> str { lang.tr("${ms / 1000}.${(ms % 1000) / 100} s", "${ms / 1000},${(ms % 1000) / 100} s") }
 
+/// In Spanish some states agree with the number of databases.
+fn plural(state: str) -> str { if state == "volvió atrás" { "volvieron atrás" } else if state.ends_with("a") { "${state}s" } else { state } }
+
 pub fn text(c: bmsql.run.Run) -> str {
     let o: Vec<str> = []
     o.push(c.lang.tr("${c.kind.name(c.lang)} of ${c.date}", "${c.kind.name(c.lang)} del ${c.date}"))
@@ -22,7 +25,7 @@ pub fn text(c: bmsql.run.Run) -> str {
         count_of[k] += 1
     }
     let parts: Vec<str> = []
-    for i in 0..names.len() { parts.push("${count_of[i]} ${names[i]}") }
+    for i in 0..names.len() { parts.push("${count_of[i]} ${if count_of[i] > 1 { plural(names[i]) } else { names[i].clone() }}") }
     o.push(c.lang.tr("Databases (${c.dbs.len()}): ${std.text.join(parts, ", ")}", "Bases (${c.dbs.len()}): ${std.text.join(parts, ", ")}"))
     if c.scripts.len() > 0 {
         o.push("")

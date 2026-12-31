@@ -1,0 +1,288 @@
+/// SQL of each object of a database, to compare it with another. Reading names for the editor is in `bmsql.schema`.
+namespace bmsql.definition
+
+@derive(Copy, Eq) pub enum PartKind { Column, Primary, Key, Index }
+
+/// Column, key, constraint or index of a table. In `text`, a name chosen by the engine goes between two `AUTO`.
+pub struct Part { pub kind: PartKind, pub name: str, pub text: str }
+
+/// `parent` is the table of a trigger. `text` is the whole definition; for a table, only how it starts, and the rest is in `parts`.
+pub struct Object {
+    pub kind: bmsql.schema.Kind
+    pub schema: str
+    pub parent: str
+    pub name: str
+    pub text: str
+    pub parts: Vec<Part> = []
+    /// The server gave the whole definition: it isn't encrypted and the user may see it.
+    pub known: bool = true
+    /// Mark that surrounds the body of a PostgreSQL function, when that body is SQL.
+    pub tag: str = ""
+    /// Identifies the object inside its database, and sorts it.
+    pub key: str = ""
+    /// Fingerprint of the text as it is.
+    pub source: str = ""
+    /// Fingerprints of what matters, for each combination of `Ignore`.
+    pub prints: Vec<[u8; 32]> = []
+}
+
+const AUTO: str = "\u{1}"
+
+/// Rows per query. A database with more isn't compared by halves: it is reported.
+const MAX_ROWS: u64 = 500000
+
+/// Each query returns: what it is, schema, table, name, SQL, and `N` if the SQL can't be seen (in a function, its language).
+const SQL_SERVER: [str; 5] = [
+"SELECT CASE WHEN o.type = 'U' THEN 'T' WHEN o.type = 'V' THEN 'V' WHEN o.type IN ('P', 'PC') THEN 'P' WHEN o.type = 'TR' THEN 'R' ELSE 'F' END, sc.name,
+ CASE WHEN o.type = 'TR' THEN OBJECT_NAME(o.parent_object_id) ELSE '' END, o.name,
+ CASE WHEN o.type = 'U' THEN 'CREATE TABLE ' + QUOTENAME(sc.name) + '.' + QUOTENAME(o.name) ELSE ISNULL(m.definition, '') END, CASE WHEN o.type <> 'U' AND m.definition IS NULL THEN 'N' ELSE '' END
+FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
+WHERE o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT', 'TR') AND o.is_ms_shipped = 0",
+"SELECT 'C', sc.name, o.name, c.name, QUOTENAME(c.name) + CASE WHEN c.is_computed = 1 THEN ' AS ' + ISNULL(cc.definition, '(?)') + CASE WHEN cc.is_persisted = 1 THEN ' PERSISTED' + CASE WHEN c.is_nullable = 0 THEN ' NOT NULL' ELSE '' END ELSE '' END
+ ELSE ' ' + @TYPE + CASE WHEN c.collation_name <> CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN ' COLLATE ' + c.collation_name ELSE '' END
+ + CASE WHEN c.is_identity = 1 THEN ' IDENTITY(' + CONVERT(varchar(40), ISNULL(ic.seed_value, 1)) + ',' + CONVERT(varchar(40), ISNULL(ic.increment_value, 1)) + ')' ELSE '' END
+ + CASE WHEN c.is_nullable = 1 THEN ' NULL' ELSE ' NOT NULL' END
+ + CASE WHEN dc.object_id IS NULL THEN '' ELSE ' ' + CASE WHEN dc.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'CONSTRAINT ' + QUOTENAME(dc.name) + ' ' + CASE WHEN dc.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'DEFAULT ' + ISNULL(dc.definition, '(?)') END END,
+ CASE WHEN (c.is_computed = 1 AND cc.definition IS NULL) OR (dc.object_id IS NOT NULL AND dc.definition IS NULL) THEN 'N' ELSE '' END
+FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+ LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+ LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+WHERE o.type = 'U' AND o.is_ms_shipped = 0 ORDER BY c.object_id, c.column_id",
+"SELECT CASE WHEN kc.type = 'PK' THEN 'Y' ELSE 'K' END, sc.name, o.name, kc.name, CASE WHEN kc.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'CONSTRAINT ' + QUOTENAME(kc.name) + ' ' + CASE WHEN kc.is_system_named = 1 THEN NCHAR(1) ELSE '' END
+ + CASE WHEN kc.type = 'PK' THEN 'PRIMARY KEY' ELSE 'UNIQUE' END + CASE WHEN i.type = 1 THEN ' CLUSTERED (' ELSE ' NONCLUSTERED (' END
+ + STUFF((SELECT ', ' + QUOTENAME(c.name) + CASE WHEN x.is_descending_key = 1 THEN ' DESC' ELSE '' END FROM sys.index_columns x JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id
+ WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 ORDER BY x.key_ordinal FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') + ')', ''
+FROM sys.key_constraints kc JOIN sys.objects o ON o.object_id = kc.parent_object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id JOIN sys.indexes i ON i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id
+WHERE o.type = 'U' AND o.is_ms_shipped = 0",
+"SELECT 'K', sc.name, o.name, fk.name, CASE WHEN fk.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'CONSTRAINT ' + QUOTENAME(fk.name) + ' ' + CASE WHEN fk.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'FOREIGN KEY ('
+ + STUFF((SELECT ', ' + QUOTENAME(c.name) FROM sys.foreign_key_columns x JOIN sys.columns c ON c.object_id = x.parent_object_id AND c.column_id = x.parent_column_id
+ WHERE x.constraint_object_id = fk.object_id ORDER BY x.constraint_column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '')
+ + ') REFERENCES ' + QUOTENAME(rs.name) + '.' + QUOTENAME(r.name) + ' ('
+ + STUFF((SELECT ', ' + QUOTENAME(c.name) FROM sys.foreign_key_columns x JOIN sys.columns c ON c.object_id = x.referenced_object_id AND c.column_id = x.referenced_column_id
+ WHERE x.constraint_object_id = fk.object_id ORDER BY x.constraint_column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') + ')'
+ + CASE fk.delete_referential_action WHEN 1 THEN ' ON DELETE CASCADE' WHEN 2 THEN ' ON DELETE SET NULL' WHEN 3 THEN ' ON DELETE SET DEFAULT' ELSE '' END
+ + CASE fk.update_referential_action WHEN 1 THEN ' ON UPDATE CASCADE' WHEN 2 THEN ' ON UPDATE SET NULL' WHEN 3 THEN ' ON UPDATE SET DEFAULT' ELSE '' END, ''
+FROM sys.foreign_keys fk JOIN sys.objects o ON o.object_id = fk.parent_object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id JOIN sys.objects r ON r.object_id = fk.referenced_object_id JOIN sys.schemas rs ON rs.schema_id = r.schema_id
+WHERE o.type = 'U' AND o.is_ms_shipped = 0
+UNION ALL
+SELECT 'K', sc.name, o.name, ck.name, CASE WHEN ck.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'CONSTRAINT ' + QUOTENAME(ck.name) + ' ' + CASE WHEN ck.is_system_named = 1 THEN NCHAR(1) ELSE '' END + 'CHECK ' + ISNULL(ck.definition, '(?)'), CASE WHEN ck.definition IS NULL THEN 'N' ELSE '' END
+FROM sys.check_constraints ck JOIN sys.objects o ON o.object_id = ck.parent_object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id
+WHERE o.type = 'U' AND o.is_ms_shipped = 0",
+"SELECT 'I', sc.name, o.name, i.name, 'CREATE ' + CASE WHEN i.is_unique = 1 THEN 'UNIQUE ' ELSE '' END + CASE i.type WHEN 1 THEN 'CLUSTERED ' WHEN 2 THEN 'NONCLUSTERED ' WHEN 3 THEN 'XML ' WHEN 4 THEN 'SPATIAL ' WHEN 5 THEN 'CLUSTERED COLUMNSTORE ' WHEN 6 THEN 'NONCLUSTERED COLUMNSTORE ' ELSE 'HASH ' END
+ + 'INDEX ' + QUOTENAME(i.name) + ' ON ' + QUOTENAME(sc.name) + '.' + QUOTENAME(o.name)
+ + ISNULL(' (' + STUFF((SELECT ', ' + QUOTENAME(c.name) + CASE WHEN x.is_descending_key = 1 THEN ' DESC' ELSE '' END FROM sys.index_columns x JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id
+ WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 ORDER BY x.key_ordinal FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') + ')', '')
+ + ISNULL(CASE WHEN i.type = 6 THEN ' (' ELSE ' INCLUDE (' END + STUFF((SELECT ', ' + QUOTENAME(c.name) FROM sys.index_columns x JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id
+ WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 1 AND i.type <> 5 ORDER BY c.name FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') + ')', '')
+ + ISNULL(' WHERE ' + i.filter_definition, ''), CASE WHEN i.has_filter = 1 AND i.filter_definition IS NULL THEN 'N' ELSE '' END
+FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id
+WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND i.type > 0 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.is_hypothetical = 0",
+]
+
+/// PostgreSQL doesn't say which names it chose. They are recognized because they are exactly the ones it would give: table, columns and what it is.
+const POSTGRES: [str; 4] = [
+"SELECT CASE WHEN c.relkind IN ('v', 'm') THEN 'V' ELSE 'T' END, ns.nspname::text, '', c.relname::text,
+ CASE c.relkind WHEN 'v' THEN 'CREATE VIEW ' WHEN 'm' THEN 'CREATE MATERIALIZED VIEW ' WHEN 'f' THEN 'CREATE FOREIGN TABLE ' ELSE 'CREATE TABLE ' END || quote_ident(ns.nspname) || '.' || quote_ident(c.relname) || CASE WHEN c.relkind IN ('v', 'm') THEN ' AS' || chr(10) || pg_get_viewdef(c.oid) ELSE '' END, ''
+FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND @OWN(c)
+UNION ALL
+SELECT CASE WHEN to_jsonb(f)->>'prokind' = 'p' THEN 'P' ELSE 'F' END, ns.nspname::text, '', f.proname::text || '(' || pg_get_function_identity_arguments(f.oid) || ')',
+ CASE WHEN g.aggfnoid IS NULL THEN pg_get_functiondef(f.oid) ELSE 'CREATE AGGREGATE ' || quote_ident(ns.nspname) || '.' || quote_ident(f.proname) || '(' || pg_get_function_identity_arguments(f.oid) || ') (SFUNC = ' || g.aggtransfn::text || ', STYPE = ' || format_type(g.aggtranstype, NULL)
+ || CASE WHEN g.aggfinalfn::oid <> 0 THEN ', FINALFUNC = ' || g.aggfinalfn::text ELSE '' END || COALESCE(', INITCOND = ' || quote_literal(g.agginitval), '') || ')' END, l.lanname::text
+FROM pg_proc f JOIN pg_namespace ns ON ns.oid = f.pronamespace JOIN pg_language l ON l.oid = f.prolang LEFT JOIN pg_aggregate g ON g.aggfnoid = f.oid WHERE @OWN(f)
+UNION ALL
+SELECT 'R', ns.nspname::text, c.relname::text, t.tgname::text, pg_get_triggerdef(t.oid), '' FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE NOT t.tgisinternal AND @OWN(c)",
+"SELECT 'C', ns.nspname::text, c.relname::text, a.attname::text, quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) || COALESCE(' COLLATE ' || quote_ident(co.collname), '')
+ || CASE to_jsonb(a)->>'attidentity' WHEN 'a' THEN ' GENERATED ALWAYS AS IDENTITY' WHEN 'd' THEN ' GENERATED BY DEFAULT AS IDENTITY' ELSE '' END
+ || CASE to_jsonb(a)->>'attgenerated' WHEN 's' THEN ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') STORED' WHEN 'v' THEN ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ')' ELSE COALESCE(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '') END
+ || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, ''
+FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace JOIN pg_type ty ON ty.oid = a.atttypid LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> ty.typcollation LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'f') AND @OWN(c) ORDER BY a.attrelid, a.attnum",
+"SELECT CASE WHEN x.contype = 'p' THEN 'Y' ELSE 'K' END, x.s, x.t, x.conname::text, CASE WHEN x.own THEN chr(1) ELSE '' END || 'CONSTRAINT ' || quote_ident(x.conname) || ' ' || CASE WHEN x.own THEN chr(1) ELSE '' END || pg_get_constraintdef(x.oid), ''
+FROM (SELECT k.oid, k.contype, k.conname, ns.nspname::text AS s, c.relname::text AS t, regexp_replace(k.conname, '[0-9]+$', '') = c.relname || '_' || CASE k.contype WHEN 'p' THEN 'pkey' WHEN 'c' THEN CASE WHEN cardinality(k.conkey) = 1 THEN n.cols || '_' ELSE '' END || 'check' ELSE n.cols || '_' || CASE k.contype WHEN 'u' THEN 'key' WHEN 'f' THEN 'fkey' ELSE 'excl' END END AS own
+FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace CROSS JOIN LATERAL (SELECT COALESCE(string_agg(a.attname, '_' ORDER BY u.pos), '') AS cols FROM unnest(k.conkey) WITH ORDINALITY u(num, pos) JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.num) n
+WHERE k.contype IN ('p', 'u', 'f', 'c', 'x') AND @OWN(c)) x",
+"SELECT 'I', ns.nspname::text, c.relname::text, ic.relname::text, CASE WHEN regexp_replace(ic.relname, '[0-9]+$', '') = c.relname || '_' || (SELECT string_agg(a.attname, '_' ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = i.indexrelid) || '_idx'
+ THEN replace(pg_get_indexdef(i.indexrelid), ' INDEX ' || quote_ident(ic.relname) || ' ON ', ' INDEX ' || chr(1) || quote_ident(ic.relname) || ' ' || chr(1) || 'ON ') ELSE pg_get_indexdef(i.indexrelid) END, ''
+FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace
+WHERE @OWN(c) AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x'))",
+]
+
+/// Leaves out the system and what belongs to an extension. Replaces `@OWN(x)`.
+const POSTGRES_OWN: str = "ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = @X.oid AND e.deptype = 'e')"
+
+/// MySQL has never been tested against a real server. The last query needs version 8.0.16: before it there were no checks.
+const MYSQL: [str; 5] = [
+"SELECT 'T', '', '', table_name, CONCAT('CREATE TABLE `', table_name, '`'), '' FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
+UNION ALL SELECT 'V', '', '', table_name, CONCAT('CREATE VIEW `', table_name, '` AS ', REPLACE(COALESCE(view_definition, ''), CONCAT('`', DATABASE(), '`.'), '')), CASE WHEN COALESCE(view_definition, '') = '' THEN 'N' ELSE '' END FROM information_schema.views WHERE table_schema = DATABASE()
+UNION ALL SELECT 'R', '', event_object_table, trigger_name, CONCAT('CREATE TRIGGER `', trigger_name, '` ', action_timing, ' ', event_manipulation, ' ON `', event_object_table, '` FOR EACH ROW ', action_statement), '' FROM information_schema.triggers WHERE trigger_schema = DATABASE()
+UNION ALL SELECT CASE WHEN r.routine_type = 'PROCEDURE' THEN 'P' ELSE 'F' END, '', '', r.routine_name, CONCAT('CREATE ', r.routine_type, ' `', r.routine_name, '`(', COALESCE((SELECT GROUP_CONCAT(CONCAT(CASE WHEN r.routine_type = 'PROCEDURE' THEN CONCAT(p.parameter_mode, ' ') ELSE '' END, '`', p.parameter_name, '` ', p.dtd_identifier) ORDER BY p.ordinal_position SEPARATOR ', ')
+ FROM information_schema.parameters p WHERE p.specific_schema = r.routine_schema AND p.specific_name = r.specific_name AND p.routine_type = r.routine_type AND p.ordinal_position > 0), ''), ')', CASE WHEN r.routine_type = 'FUNCTION' THEN CONCAT(' RETURNS ', r.dtd_identifier) ELSE '' END, CASE WHEN r.is_deterministic = 'YES' THEN ' DETERMINISTIC' ELSE '' END, CHAR(10 USING utf8mb4), COALESCE(r.routine_definition, '')),
+ CASE WHEN r.routine_definition IS NULL THEN 'N' ELSE '' END FROM information_schema.routines r WHERE r.routine_schema = DATABASE()",
+"SELECT 'C', '', c.table_name, c.column_name, CONCAT('`', c.column_name, '` ', c.column_type, CASE WHEN c.collation_name <> s.default_collation_name THEN CONCAT(' COLLATE ', c.collation_name) ELSE '' END,
+ CASE WHEN COALESCE(c.generation_expression, '') <> '' THEN CONCAT(' GENERATED ALWAYS AS (', c.generation_expression, ')') ELSE '' END, CASE WHEN c.is_nullable = 'YES' THEN ' NULL' ELSE ' NOT NULL' END,
+ CASE WHEN c.column_default IS NULL THEN '' WHEN c.extra LIKE '%DEFAULT_GENERATED%' OR c.column_default LIKE 'CURRENT_TIMESTAMP%' THEN CONCAT(' DEFAULT ', c.column_default) ELSE CONCAT(' DEFAULT ', QUOTE(c.column_default)) END,
+ CASE WHEN TRIM(REPLACE(c.extra, 'DEFAULT_GENERATED', '')) <> '' THEN CONCAT(' ', TRIM(REPLACE(c.extra, 'DEFAULT_GENERATED', ''))) ELSE '' END), ''
+FROM information_schema.columns c JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name AND t.table_type = 'BASE TABLE' JOIN information_schema.schemata s ON s.schema_name = c.table_schema WHERE c.table_schema = DATABASE() ORDER BY c.table_name, c.ordinal_position",
+"SELECT CASE WHEN index_name = 'PRIMARY' THEN 'Y' ELSE 'I' END, '', table_name, index_name, CONCAT(CASE WHEN index_name = 'PRIMARY' THEN 'PRIMARY KEY (' ELSE CONCAT('CREATE ', CASE WHEN non_unique = 0 THEN 'UNIQUE ' WHEN index_type IN ('FULLTEXT', 'SPATIAL') THEN CONCAT(index_type, ' ') ELSE '' END, 'INDEX ',
+ CASE WHEN LEFT(index_name, CHAR_LENGTH(table_name) + 6) = CONCAT(table_name, '_ibfk_') THEN CONCAT(CHAR(1 USING utf8mb4), '`', index_name, '` ', CHAR(1 USING utf8mb4)) ELSE CONCAT('`', index_name, '` ') END, 'ON `', table_name, '` (') END,
+ GROUP_CONCAT(CONCAT('`', COALESCE(column_name, '?'), '`', CASE WHEN sub_part IS NULL THEN '' ELSE CONCAT('(', sub_part, ')') END, CASE WHEN collation = 'D' THEN ' DESC' ELSE '' END) ORDER BY seq_in_index SEPARATOR ', '), ')'), CASE WHEN COUNT(*) > COUNT(column_name) THEN 'N' ELSE '' END
+FROM information_schema.statistics WHERE table_schema = DATABASE() GROUP BY table_name, index_name, non_unique, index_type",
+"SELECT 'K', '', k.table_name, k.constraint_name, CONCAT(CASE WHEN LEFT(k.constraint_name, CHAR_LENGTH(k.table_name) + 6) = CONCAT(k.table_name, '_ibfk_') THEN CONCAT(CHAR(1 USING utf8mb4), 'CONSTRAINT `', k.constraint_name, '` ', CHAR(1 USING utf8mb4)) ELSE CONCAT('CONSTRAINT `', k.constraint_name, '` ') END,
+ 'FOREIGN KEY (', GROUP_CONCAT(CONCAT('`', k.column_name, '`') ORDER BY k.ordinal_position SEPARATOR ', '), ') REFERENCES `', k.referenced_table_name, '` (', GROUP_CONCAT(CONCAT('`', k.referenced_column_name, '`') ORDER BY k.ordinal_position SEPARATOR ', '), ')',
+ CASE WHEN r.delete_rule = 'NO ACTION' THEN '' ELSE CONCAT(' ON DELETE ', r.delete_rule) END, CASE WHEN r.update_rule = 'NO ACTION' THEN '' ELSE CONCAT(' ON UPDATE ', r.update_rule) END), ''
+FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON r.constraint_schema = k.constraint_schema AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name
+WHERE k.table_schema = DATABASE() AND k.referenced_table_name IS NOT NULL GROUP BY k.table_name, k.constraint_name, k.referenced_table_name, r.delete_rule, r.update_rule",
+"SELECT 'K', '', t.table_name, t.constraint_name, CONCAT(CASE WHEN LEFT(t.constraint_name, CHAR_LENGTH(t.table_name) + 5) = CONCAT(t.table_name, '_chk_') THEN CONCAT(CHAR(1 USING utf8mb4), 'CONSTRAINT `', t.constraint_name, '` ', CHAR(1 USING utf8mb4)) ELSE CONCAT('CONSTRAINT `', t.constraint_name, '` ') END, 'CHECK (', k.check_clause, ')'), ''
+FROM information_schema.table_constraints t JOIN information_schema.check_constraints k ON k.constraint_schema = t.constraint_schema AND k.constraint_name = t.constraint_name WHERE t.table_schema = DATABASE() AND t.constraint_type = 'CHECK'",
+]
+
+priv fn owned(sql: str, table: str, function: str) -> str {
+    let t = sql.clone()
+    for x in [("c", table.clone()), ("f", function.clone())] { t = t.replace("@OWN(${x.0})", "${POSTGRES_OWN.replace("@X", x.0)}${if x.1.len() > 0 { " AND ${x.1}" } else { "" }}") }
+    t
+}
+
+/// Reads everything that is compared. Changes nothing.
+pub fn read(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Object> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let c = bmsql.odbc.Conn.open(conn_str)?
+    defer c.close()
+    gather(c, engine, active, "", "")?
+}
+
+/// Reads a single object, over an open connection. None if it doesn't exist any more.
+pub fn read_one(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, kind: bmsql.schema.Kind, schema: str, parent: str, name: str) -> Option<Object> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let (table, function) = match engine {
+        .SqlServer => ("o.object_id = ${bmsql.catalog.object_id(schema, name)}", "")
+        .Postgres => {
+            let place = "ns.nspname = ${bmsql.catalog.literal(engine, schema)}"
+            let routine = kind == .Procedure || kind == .Function
+            // A trigger comes with its table.
+            (if routine { "false" } else { "$place AND c.relname = ${bmsql.catalog.literal(engine, if parent.len() > 0 { parent } else { name })}" }, if routine { "$place AND f.proname::text || '(' || pg_get_function_identity_arguments(f.oid) || ')' = ${bmsql.catalog.literal(engine, name)}" } else { "false" })
+        }
+        // Without filter: these views are quick enough.
+        .MySql => ("", "")
+    }
+    let k = key(kind, schema, parent, name, engine)
+    for x in move gather(c, engine, active, table, function)? { if x.key == k { return .Some(x.clone()) } }
+    .None
+}
+
+/// `table` and `function` are the conditions that choose what is read; empty is everything.
+priv fn gather(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, table: str, function: str) -> Vec<Object> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let rows: Vec<Vec<str>> = []
+    match engine {
+        .SqlServer => for q in SQL_SERVER {
+            let t = q.replace("@TYPE", bmsql.schema.SQL_SERVER_TYPE)
+            c.collect(if table.len() > 0 { t.replace("o.is_ms_shipped = 0", "o.is_ms_shipped = 0 AND $table") } else { t }, active, mut rows)?
+        }
+        .Postgres => for q in POSTGRES { c.collect(owned(q, table, function), active, mut rows)? }
+        .MySql => {
+            // Without this, MySQL cuts the lists of columns.
+            let _ = c.run("SET SESSION group_concat_max_len = 1000000", active)?
+            for i in 0..4u64 { c.collect(MYSQL[i], active, mut rows)? }
+            c.collect(MYSQL[4], active, mut rows) catch { bmsql.odbc.Error.Sql { .. } => {} }
+        }
+    }
+    assemble(move rows, engine)
+}
+
+priv fn bmsql.odbc.Conn.collect(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut rows: Vec<Vec<str>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let s = c.run_whole(sql, active, MAX_ROWS)?
+    for t in move s.tables {
+        if t.truncated { fail bmsql.odbc.Error.Sql { msg: bmsql.odbc.TOO_MANY, line: 0, denied: false, state: "", code: 0 } }
+        rows.append_move(move t.rows)
+    }
+}
+
+/// A table and a view can't share a name: if one became the other, it counts as missing plus extra.
+pub fn key(kind: bmsql.schema.Kind, schema: str, parent: str, name: str, engine: bmsql.sql.Engine) -> str {
+    let k: u64 = match kind { .Table => 0, .View => 1, .Procedure => 2, .Function => 3, .Trigger => 4, .Column => 5 }
+    let t = "$k\u{1F}$schema\u{1F}$parent\u{1F}$name"
+    if engine == .Postgres { t } else { std.text.lower(t) }
+}
+
+/// Puts together the rows of the queries: first the objects, then what belongs to each table. Sorted by key.
+pub fn assemble(move rows: Vec<Vec<str>>, engine: bmsql.sql.Engine) -> Vec<Object> {
+    let out: Vec<Object> = []
+    let places: Map<str, u64> = Map.new()
+    for r in rows {
+        let kind: bmsql.schema.Kind = match r[0].trim() { "T" => .Table, "V" => .View, "P" => .Procedure, "F" => .Function, "R" => .Trigger, _ => .Column }
+        let hidden = r[5].trim() == "N"
+        if kind != .Column {
+            let k = key(kind, r[1], r[2], r[3], engine)
+            places.insert(k.clone(), out.len())
+            out.push(Object { kind, schema: r[1].clone(), parent: r[2].clone(), name: r[3].clone(), text: r[4].clone(), known: !hidden, tag: if engine == .Postgres { body_tag(r[4], r[5]) } else { "" }, key: k })
+            continue
+        }
+        let at = places.lookup(key(.Table, r[1], "", r[2], engine)) ?? places.lookup(key(.View, r[1], "", r[2], engine)) ?? out.len()
+        // The table was created between two queries.
+        if at >= out.len() { continue }
+        let part: PartKind = match r[0].trim() { "Y" => .Primary, "K" => .Key, "I" => .Index, _ => .Column }
+        out[at].parts.push(Part { kind: part, name: r[3].clone(), text: r[4].clone() })
+        if hidden { out[at].known = false }
+    }
+    for x in mut out { x.sign(engine) }
+    out.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    out
+}
+
+/// PostgreSQL ends the definition with the mark that surrounds the body, and chooses one that isn't inside it.
+priv fn body_tag(text: str, language: str) -> str {
+    if language != "sql" && language != "plpgsql" { return "" }
+    let t = std.text.trim_end(text)
+    if !t.ends_with("$") { return "" }
+    let start = std.text.rfind(t[0..t.len() - 1], "$") ?? return ""
+    t[start..].clone()
+}
+
+/// Without the names the engine chose. With `false`, only without the marks.
+priv fn unnamed(t: str, remove: bool) -> str {
+    if !t.contains(AUTO) { return t.clone() }
+    let out = ""
+    let inside = false
+    for x in t.split(AUTO) {
+        if !inside || !remove { out.push(x) }
+        inside = !inside
+    }
+    out
+}
+
+/// The text as it is shown.
+pub fn Part.shown(p: Part) -> str { unnamed(p.text, false) }
+
+/// What counts of a part when comparing it.
+pub fn Part.form(p: Part, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> str { std.text.join(bmsql.sql.normal(unnamed(p.text, ignore.names), engine, ignore, "", engine != .Postgres), "") }
+
+/// Identifies a part inside its table: by its name or, if the engine chose it, by what it says. There is a single primary key.
+pub fn Part.key(p: Part, engine: bmsql.sql.Engine) -> str {
+    let k: u64 = match p.kind { .Column => 0, .Primary => 1, .Key => 2, .Index => 3 }
+    let n = if p.kind == .Primary { "" } else if p.kind != .Column && p.text.contains(AUTO) { "\u{1F}${unnamed(p.text, true)}" } else { p.name.clone() }
+    "$k${if engine == .Postgres { n } else { std.text.lower(n) }}"
+}
+
+/// Position of a combination in `prints`.
+pub fn combination(i: bmsql.sql.Ignore) -> u64 { (if i.spaces { 1 } else { 0 }) + (if i.comments { 2 } else { 0 }) + (if i.names { 4 } else { 0 }) }
+
+/// Computes the fingerprints, so that comparing or changing an option doesn't go through the texts again.
+priv fn Object.sign(mut x: Object, engine: bmsql.sql.Engine) {
+    let whole: Vec<u8> = []
+    for b in std.hash.blake3(std.bytes.of_str(x.text).view_of()) { whole.push(b) }
+    x.source = std.text.to_hex(whole)
+    for n in 0..8u64 {
+        // The names only matter in the parts.
+        if n >= 4 && x.parts.len() == 0 { x.prints.push(x.prints[n - 4]); continue }
+        let ignore = bmsql.sql.Ignore { spaces: n % 2 == 1, comments: n / 2 % 2 == 1, names: n >= 4 }
+        let b = std.bytes.Bytes.new()
+        // How a table starts only says its name.
+        if x.kind != .Table { for l in bmsql.sql.normal(x.text, engine, ignore, x.tag, false) { b.push_str(l) } }
+        let forms: Vec<str> = []
+        for p in x.parts { forms.push("${p.key(engine)}\u{1E}${p.form(engine, ignore)}") }
+        // The order of the columns isn't compared.
+        forms.sort()
+        for f in forms { b.push_str("\u{1D}"); b.push_str(f) }
+        x.prints.push(std.hash.blake3(b.view_of()))
+    }
+}
+
+/// Name with its schema and table, as it is written in SQL.
+pub fn Object.full_name(x: Object) -> str { bmsql.schema.full_name(x.schema, x.parent, x.name) }

@@ -1,0 +1,54 @@
+namespace bmsql.sessions
+
+/// Sessions written as `number state milliseconds blockers`.
+priv fn some(l: Vec<str>) -> Vec<Session> {
+    let rows: Vec<Vec<str>> = []
+    for x in l { let p = x.split(" "); rows.push([p[0].clone(), "app", "sales", p[1].clone(), p[2].clone(), if p.len() > 3 { p[3].replace(",", " ") } else { "" }, "0", "SELECT 1\nFROM  orders"]) }
+    build(rows)
+}
+
+/// Each session in its order, with a dot for each level and how many it blocks.
+priv fn order(l: Vec<str>) -> str {
+    let v = some(l)
+    let out: Vec<str> = []
+    for x in arrange(v) { out.push("${".".repeat(x.level)}${v[x.session].id}${if x.blocks > 0 { "(${x.blocks})" } else { "" }}") }
+    std.text.join(out, " ")
+}
+
+test "the one that starts a blocking goes first, with those that wait below it" {
+    assert order(["51 active 400", "57 active 12100 63", "63 open 184000", "70 active 1200"]) == "63(1) .57 70 51"
+    assert order(["1 active 5 2", "2 active 9 3", "3 open 1", "4 active 7 3", "5 idle 9", "6 open 9"]) == "3(2) .2(1) ..1 .4 6 5"
+    // Someone who waits for two is seen once, and the one that nobody sees doesn't hide it.
+    assert order(["1 open 5", "2 open 4", "3 active 9 1,2"]) == "1(1) .3 2(1)"
+    assert order(["1 active 5", "2 active 4 99"]) == "2 1"
+    assert order([]) == ""
+}
+
+test "those that block each other in a circle are all seen" {
+    assert order(["1 active 5 2", "2 active 9 1", "3 active 7"]) == "2(1) .1(1) 3"
+    assert order(["1 active 5 3", "2 active 9 1", "3 active 7 2", "4 active 1 3"]) == "2(1) .3(2) ..1(1) ..4"
+    // A chain that hangs from a circle, and one of a single link.
+    assert order(["1 active 5 1", "2 active 3"]) == "1 2"
+    let long: Vec<str> = []
+    for i in 1u64..2001 { long.push("$i active 1 ${i % 2000 + 1}") }
+    assert arrange(some(long)).len() == 2000
+}
+
+test "what each session does and who holds it up" {
+    let v = some(["57 active 100 63,63,0,57", "57 active 100 64", "63 open x", "64 what -5"])
+    assert v.len() == 3 && v[0].by == [63, 64] && v[0].doing == .Waiting && v[0].sql == "SELECT 1 FROM  orders"
+    assert v[1].doing == .Open && v[1].ms is .None && v[2].doing == .Unseen && v[2].ms is .None && blocked(v) == 1
+    let l = arrange(v)
+    assert blocking_text(v[l[0].session], l[0], .En) == "blocks 1" && blocking_text(v[0], Line { session: 0 }, .Es) == "la bloquean 63, 64"
+    assert blocking_text(some(["1 active 1 2"])[0], Line { session: 0, blocks: 3 }, .Es) == "la bloquea 2, bloquea a 3"
+    assert build([["7", "NULL", "NULL", "idle", "NULL", "NULL", "1", "NULL"]])[0].sql == ""
+    for d in [Doing.Waiting, .Active, .Open, .Idle, .Unseen] { assert d.text(.En) != d.text(.Es) }
+}
+
+test "without permission SQL Server isn't asked for the texts" {
+    assert list_sql(.SqlServer, true).contains("dm_exec_sql_text") && !list_sql(.SqlServer, false).contains("dm_exec_sql_text") && !list_sql(.SqlServer, false).contains("dm_exec_connections")
+    let rows: Vec<Vec<str>> = [["8", "app", "sales", "idle", "0", "", "0", "NULL"], ["9", "app", "sales", "active", "3000", "", "0", "UPDATE orders"]]
+    complete_mysql(mut rows, [["8", "7000"], ["9", "4000"]], [["9", "8"]], [["8", "1"]])
+    let v = build(rows)
+    assert v[0].doing == .Open && v[0].ms == .Some(7000) && v[0].own && v[1].by == [8] && !v[1].own
+}

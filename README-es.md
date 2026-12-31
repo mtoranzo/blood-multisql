@@ -7,25 +7,40 @@
 [![Release](https://img.shields.io/github/v/release/mtoranzo/blood-multisql?label=versi%C3%B3n)](https://github.com/mtoranzo/blood-multisql/releases/latest)
 [![License: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 ![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
-[![BLOOD 0.0.26](https://img.shields.io/badge/BLOOD-0.0.26-dc1f3a)](https://github.com/anomalyco/blood)
+[![BLOOD 0.0.28](https://img.shields.io/badge/BLOOD-0.0.28-dc1f3a)](https://github.com/anomalyco/blood)
 
-Aplicación de escritorio para Windows que ejecuta varios scripts SQL en muchas bases de datos a la vez. Primero valida sin aplicar cambios. Si algo falla al ejecutar, vuelve atrás en todas las bases o solo en la que falló.
+Aplicación de escritorio para Windows que explora bases de datos, ejecuta varios scripts SQL en muchas a la vez y compara sus estructuras. Primero valida sin aplicar cambios. Si algo falla al ejecutar, vuelve atrás en todas las bases o solo en la que falló.
 
-Está escrita en [BLOOD](https://blood.so) 0.0.26, un lenguaje en etapa pre-alfa.
+Está escrita en [BLOOD](https://blood.so) 0.0.28, un lenguaje en etapa pre-alfa.
 
-![Ventana principal](docs/images/light-es.png)
+![Explorar: servidores, bases, una consulta y sus resultados](docs/images/light-es.png)
+
+<details><summary>Más capturas: ejecutar en varias bases, comparar estructuras y el tema oscuro</summary>
+
+![Ejecutar en varias bases: scripts, bases y los resultados de cada una](docs/images/run-es.png)
+
+![Comparar estructuras: los objetos distintos y su SQL lado a lado](docs/images/compare-es.png)
+
+![Explorar, tema oscuro](docs/images/dark-es.png)
+
+</details>
 
 ## Qué hace
 
-- **Listas de distribución** con bases de distintos servidores y motores, y un ambiente: Producción, Prueba o Desarrollo.
+- **Explorar** servidores, bases, tablas, vistas y código: tamaños, último backup, columnas, índices, relaciones, definición y filas. Solo lee. **Sesiones** muestra quién está conectado y quién bloquea a quién.
+- **Consultar** cualquier base en pestañas, con los resultados de cada `SELECT` uno debajo del otro. Es de solo lectura hasta que permitas cambios en esa pestaña. Al escribir `USE` ofrece las bases del servidor y pasa la pestaña a la que elijas. Abre y guarda archivos `.sql`, con los últimos 20 a mano, escribe el `SELECT`, `INSERT`, `UPDATE`, `DELETE` o `CREATE` de una tabla, y exporta a Excel.
+- **Plan de ejecución**: cómo ejecutaría el servidor una consulta, sin ejecutarla, o con las filas reales después de ejecutarla. Señala el paso más costoso y los índices que sugiere el servidor.
+- **Cambiar datos** desde una consulta, con transacciones: automáticas, que se confirman solo si todo sale bien, o manuales, pendientes hasta que confirmes o vuelvas atrás. Lo que no tiene `WHERE` siempre te espera.
+- **Listas de distribución** con bases de distintos servidores y motores. Cada servidor tiene un ambiente: Producción, Prueba o Desarrollo.
 - **Scripts ordenados**, con editor propio y aviso de sentencias riesgosas, como un `DELETE` sin `WHERE`.
-- **Validar**: corre todo dentro de una transacción y la revierte.
+- **Validar**: corre todo dentro de una transacción y vuelve todo atrás.
 - **Ejecutar**: se habilita solo después de una validación correcta. Si las filas afectadas no coinciden con las de la validación, pregunta antes de confirmar (en el modo "todas las bases").
 - **Reintentar** solo en las bases que quedaron sin cambios, después de un error.
 - **Resultados al instante** por base, estado por script, comparación con la validación e informe (HTML, PDF o texto). Exporta a Excel, CSV o texto.
 - **Diferencias**: señala las bases que devolvieron algo distinto del resto, fila por fila.
-- **Comparar estructuras**: qué tablas, columnas, procedimientos, funciones y triggers le faltan a cada base, tiene de más o tiene distintos.
-- **Autocompletado** en el editor, con las tablas y columnas de la base elegida.
+- **Comparar estructuras** de dos bases cualesquiera, o de varias con una: qué tablas, vistas, procedimientos, funciones y triggers le faltan a cada base, tiene de más o tiene distintos, con el SQL de las dos lado a lado.
+- **Autocompletado** en los dos editores: tablas, columnas y uniones completas por clave foránea, con su alias y su condición. No le pregunta nada al servidor mientras escribís.
+- **Historial y fragmentos**: cada consulta que ejecutaste, con su base y su resultado, y partes de SQL para volver a usar.
 - **Tiempo máximo** por script, y aviso de Windows cuando termina una ejecución larga.
 - **Proyectos** `.bmsql` con los scripts, las bases y las opciones, sin contraseñas.
 - **Historial** de ejecuciones. No repite un script que ya se ejecutó en una base, salvo que lo pidas.
@@ -41,6 +56,19 @@ Está escrita en [BLOOD](https://blood.so) 0.0.26, un lenguaje en etapa pre-alfa
 
 Es un proyecto nuevo: probalo con bases de prueba antes de usarlo en producción, y leé los [límites](docs/es/guia.md#límites).
 
+## Rendimiento
+
+| Qué | SQL Server | PostgreSQL |
+| --- | ---: | ---: |
+| Ejecutar un script de 4 sentencias en 1 base | 0,06 s | 0,06 s |
+| En 30 bases, una por una | 1,12 s | 1,68 s |
+| En 30 bases, de a 6 | 0,47 s | 0,52 s |
+| Consultar 50.000 filas | 0,17 s | 0,42 s |
+
+Se abre en 0,22 s y es un solo archivo de 5 MB. Usa 156 MB de memoria recién abierta, 191 MB en el pico de esa ejecución y 207 MB con 50.000 filas en pantalla. Después de cerrarlas quedan 193 MB.
+
+Son medianas medidas el 30/12/2026 con un AMD Ryzen 7 7445HS, 64 GB y un disco NVMe, en Windows 11. Las bases eran chicas y estaban en contenedores en la misma PC, así que no hay demora de red: con servidores reales tarda más. La [guía](docs/es/guia.md#rendimiento) tiene todos los números y cómo repetirlos.
+
 ## Instalar
 
 Descargá `BloodMultiSQL-Setup.exe` de la [última versión](https://github.com/mtoranzo/blood-multisql/releases/latest). Se instala para tu usuario, sin permisos de administrador, y se quita desde la Configuración de Windows. Si preferís no instalar nada, `BloodMultiSQL.exe` funciona solo.
@@ -53,7 +81,7 @@ También hace falta el driver ODBC de cada motor que uses: [ODBC Driver 18 for S
 
 Hace falta Windows 10 u 11 de 64 bits y:
 
-- BLOOD 0.0.26
+- BLOOD 0.0.28
 - LLVM
 - Visual Studio Build Tools 2022 con C++
 
@@ -76,9 +104,9 @@ Las pruebas de integración usan Docker, con bases descartables que solo escucha
 | Carpeta | Contenido |
 | --- | --- |
 | `src` | Código en BLOOD, y en `src/native` lo que necesita C: cuadros de Windows, portapapeles, idioma y credenciales |
-| `docs` | [Guía en inglés](docs/guide.md) e imágenes. En `docs/es` están la [guía en español](docs/es/guia.md) y el [prototipo](docs/es/prototipo/index.html) original de la interfaz |
+| `docs` | [Guía en inglés](docs/guide.md) e imágenes. En `docs/es` están la [guía en español](docs/es/guia.md) y los prototipos de la interfaz: [explorar](docs/es/prototipo/explorador.html) y [ejecutar](docs/es/prototipo/index.html) |
 | `installer` | Código del instalador |
-| `tests` | Contenedores y script de las pruebas de integración |
+| `tests` | Contenedores y script de las pruebas de integración, y el script que mide el rendimiento |
 
 ## Desarrollo
 

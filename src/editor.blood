@@ -29,6 +29,13 @@ pub fn Editor.of(sql: str) -> Editor {
 
 pub fn Editor.text(e: Editor) -> str { std.text.join(e.lines, if e.crlf { "\r\n" } else { "\n" }) }
 
+/// The text, always with \n, and the byte of it where the cursor is.
+pub fn Editor.text_to_cursor(e: Editor) -> (str, u64) {
+    let at = e.cursor.col
+    for i in 0..e.cursor.row { at += e.lines[i].len() + 1 }
+    (std.text.join(e.lines, "\n"), at)
+}
+
 priv fn less_than(a: Pos, b: Pos) -> bool { a.row < b.row || (a.row == b.row && a.col < b.col) }
 
 /// Ends of the selection, in order.

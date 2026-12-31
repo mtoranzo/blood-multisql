@@ -1,0 +1,78 @@
+/// The transaction of a query tab that can change data: where it is, what can happen to it and what is done after each run.
+/// It decides without touching the database: `bmsql.changer` does what it says, and the window shows it.
+namespace bmsql.transaction
+
+/// `Running` is a run that opened the transaction, and `Adding` one that joined what was already pending.
+/// `Open` waits for the user. `Broken` too, but the server only accepts going back.
+/// The last six are ends. `Lost`: the connection fell, and the server undid it. `Unknown`: nobody can say what remained in the database.
+@derive(Copy, Eq) pub enum State { Running, Adding, Open, Broken, Committing, Undoing, None, Committed, RolledBack, Expired, Lost, Unknown }
+
+@derive(Copy, Eq) pub enum Event {
+    Started
+    /// It only read: there is nothing to decide.
+    Read
+    Kept
+    /// Only what the last run did was undone.
+    RunUndone
+    /// It couldn't be undone apart, and the server accepts nothing else in this transaction.
+    Broke
+    CommitSent
+    UndoSent
+    Committed
+    Undone
+    Expired
+    /// Something in the run ended the transaction, and may have saved part of it.
+    Escaped
+    /// `ended`: seen from another connection, the server no longer has it and nobody asked it to commit.
+    Lost { ended: bool }
+}
+
+/// How long a transaction waits for an answer: meanwhile it can hold up others.
+pub const WAIT_S: u64 = 300
+
+/// Nothing is waiting for an answer.
+pub fn State.ended(s: State) -> bool { match s { .None | .Committed | .RolledBack | .Expired | .Lost | .Unknown => true, _ => false } }
+
+/// The user has to decide, or has just done it.
+pub fn State.pending(s: State) -> bool { match s { .Adding | .Open | .Broken | .Committing | .Undoing => true, _ => false } }
+
+/// `None` is a step that can't happen.
+pub fn next(s: State, e: Event) -> Option<State> {
+    // An unanswered COMMIT is never a yes or a no, whatever is seen later.
+    if s == .Committing {
+        return match e { .Committed => .Some(.Committed), .Undone => .Some(.RolledBack), .Escaped | .Lost { .. } => .Some(.Unknown), _ => .None }
+    }
+    if e is .Lost { ended } { return if s.ended() { .None } else if !ended { .Some(.Unknown) } else if s == .Undoing { .Some(.RolledBack) } else { .Some(.Lost) } }
+    if s.ended() { return if e == .Started { .Some(.Running) } else { .None } }
+    match s {
+        .Running => match e { .Read => .Some(.None), .Kept => .Some(.Open), .CommitSent => .Some(.Committing), .Undone => .Some(.RolledBack), .Escaped => .Some(.Unknown), _ => .None }
+        .Adding => match e { .Kept | .RunUndone => .Some(.Open), .Broke => .Some(.Broken), .Undone => .Some(.RolledBack), .Escaped => .Some(.Unknown), _ => .None }
+        .Open => match e { .Started => .Some(.Adding), .CommitSent => .Some(.Committing), .UndoSent => .Some(.Undoing), .Expired => .Some(.Expired), .Escaped => .Some(.Unknown), _ => .None }
+        .Broken => match e { .UndoSent => .Some(.Undoing), .Expired => .Some(.Expired), .Escaped => .Some(.Unknown), _ => .None }
+        .Undoing => match e { .Undone => .Some(.RolledBack), .Escaped => .Some(.Unknown), _ => .None }
+        _ => .None
+    }
+}
+
+/// The next state. A step that can't happen is a mistake of the application, and then it doesn't claim to know.
+pub fn State.on(s: State, e: Event) -> State { next(s, e) ?? .Unknown }
+
+/// How a run went. `risky`: it has something that is only committed after seeing it, like a DELETE without WHERE.
+@derive(Copy) pub struct Run { pub manual: bool, pub joined: bool = false, pub failed: bool = false, pub changed: bool = true, pub risky: bool = false }
+
+@derive(Copy, Eq) pub enum Act { Commit, Keep, UndoRun, UndoAll, Forget }
+
+/// What is done with the transaction after a run.
+pub fn after(r: Run) -> Act {
+    if r.failed { return if r.joined { .UndoRun } else { .UndoAll } }
+    // What joined something pending waits with it, even if it only read.
+    if r.joined { return .Keep }
+    if !r.changed { return .Forget }
+    if r.manual || r.risky { .Keep } else { .Commit }
+}
+
+/// Seconds left, rounded up: it says 0:00 only when it is over.
+pub fn left_s(until: u64, now: u64) -> u64 { if now >= until { 0 } else { (until - now + 999_999_999) / 1_000_000_000 } }
+
+/// `4:07`.
+pub fn clock(s: u64) -> str { "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}" }

@@ -1,0 +1,91 @@
+/// History of the queries of the explorer. It is in %APPDATA%\BloodMultiSQL\queries.json, apart from the runs on many databases.
+/// The SQL may contain sensitive data: it is only kept if the setting says so.
+namespace bmsql.past
+
+/// `place` is what the server was called; `server` finds it if it is still registered. `rows` are those of all its results, and `more` that there were others.
+@derive(std.Eq, std.Json) pub struct Entry {
+    pub sql: str = ""
+    pub server: u64 = 0
+    pub place: str = ""
+    pub db: str = ""
+    pub date: str = ""
+    pub ms: u64 = 0
+    pub rows: u64 = 0
+    pub more: bool = false
+    pub stopped: bool = false
+    pub error: str = ""
+    /// What became of its changes: "pending", "committed", "undone", "expired", "lost" or "unknown". Empty if it only read.
+    pub fate: str = ""
+    /// Rows it changed; `None` if the server didn't say.
+    pub affected: Option<u64> = .None
+    /// Tab whose transaction it waits for, and 0 once it is known. It only means something while the application is open.
+    pub waits: u64 = 0
+}
+
+/// The last one is the newest.
+@derive(std.Eq, std.Json) pub struct Past { pub entries: Vec<Entry> = [] }
+
+pub const MOST: u64 = 500
+/// Bytes of text of all of them, and of one: a longer one isn't kept, because cut it would be another query.
+const MOST_BYTES: u64 = 2_000_000
+pub const MOST_TEXT: u64 = 500_000
+/// Error messages are only a reminder.
+const MOST_ERROR: u64 = 500
+
+pub enum Error { Failed { reason: str } }
+
+priv fn Entry.size(x: Entry) -> u64 { x.sql.len() + x.error.len() + x.place.len() + x.db.len() + 150 }
+
+/// Adds a run, and drops the oldest ones that no longer fit. False if it is too long.
+pub fn Past.add(mut p: Past, move x: Entry) -> bool {
+    if x.sql.len() > MOST_TEXT { return false }
+    if x.error.len() > MOST_ERROR { let k = MOST_ERROR; while x.error.byte(k) & 0xC0 == 0x80 { k -= 1 }; x.error = "${x.error[0..k]}…" }
+    p.entries.push(move x)
+    let (n, size) = (0u64, 0u64)
+    let i = p.entries.len()
+    while i > 0 && n < MOST {
+        size += p.entries[i - 1].size()
+        if size > MOST_BYTES { break }
+        i -= 1
+        n += 1
+    }
+    if i > 0 { p.entries = p.entries.slice(i, p.entries.len()) }
+    true
+}
+
+/// It is known what became of the changes of a tab: all its runs that were waiting say it. False if there was none.
+pub fn Past.settle(mut p: Past, tab: u64, fate: str) -> bool {
+    let any = false
+    for i in 0..p.entries.len() { if tab != 0 && p.entries[i].waits == tab { p.entries[i].waits = 0; p.entries[i].fate = fate.clone(); any = true } }
+    any
+}
+
+/// Positions of the ones that contain a text, the newest first.
+pub fn Past.search(p: Past, text: str) -> Vec<u64> {
+    let f = std.text.lower(text.trim())
+    let out: Vec<u64> = []
+    let i = p.entries.len()
+    while i > 0 {
+        i -= 1
+        let x = p.entries[i]
+        if f.len() == 0 || std.text.lower(x.sql).contains(f) || std.text.lower("${x.place}.${x.db}").contains(f) || std.text.lower(x.error).contains(f) { out.push(i) }
+    }
+    out
+}
+
+pub fn load(dir: str, lang: bmsql.lang.Lang) -> Past needs { std.sys.Fs } fails { Error } {
+    let path = "$dir\\queries.json"
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return Past {} }
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } }
+    let p = std.json.decode<Past>(bmsql.file.decode_bytes(b)) catch { std.json.Bad { .. } => fail Error.Failed { reason: lang.tr("The query history is damaged: $path", "El historial de consultas está dañado: $path") } }
+    for i in 0..p.entries.len() { p.entries[i].waits = 0 }
+    p
+}
+
+pub fn save(dir: str, p: Past, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\queries.json", std.bytes.of_str(std.json.encode(p)))?
+    } catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't save the query history in $dir", "No se pudo guardar el historial de consultas en $dir") } }
+}

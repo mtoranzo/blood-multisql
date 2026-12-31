@@ -20,6 +20,8 @@ const FORMAT: str = "blood-multisql"
     pub port: str = ""
     pub windows: bool = false
     pub user: str = ""
+    /// Like that of the project; empty in the files that only had that one.
+    pub environment: str = ""
 }
 
 /// `server` is the position in `servers`.
@@ -29,7 +31,7 @@ const FORMAT: str = "blood-multisql"
     pub format: str = ""
     pub version: u64 = 0
     pub list: str = ""
-    /// "production", "test" or "development".
+    /// "production", "test" or "development": the most delicate of the servers.
     pub environment: str = "test"
     pub servers: Vec<Server> = []
     pub dbs: Vec<Db> = []
@@ -63,10 +65,18 @@ priv fn engine(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "sqlserver"
 
 priv fn environment(a: bmsql.config.Environment) -> str { match a { .Production => "production", .Test => "test", .Development => "development" } }
 
+/// The environment of a server of the project.
+priv fn environment_of(p: Project, s: Server) -> bmsql.config.Environment {
+    let t = if s.environment.len() > 0 { s.environment } else { p.environment }
+    if t == "production" { .Production } else if t == "development" { .Development } else { .Test }
+}
+
+priv fn known_environment(t: str) -> bool { t == "production" || t == "test" || t == "development" }
+
 /// `sqls` follows the same order as `c.files`.
 pub fn build(c: bmsql.config.Config, sqls: Vec<str>) -> Project {
     let l = c.lists[c.list].clone()
-    let p = Project { format: FORMAT.clone(), version: 2, list: l.name.clone(), environment: environment(l.environment), on_error: if c.all { "all" } else { "database" }, parallel: c.parallel, time_limit: c.limit_s }
+    let p = Project { format: FORMAT.clone(), version: 2, list: l.name.clone(), environment: environment(c.environment(l) ?? .Production), on_error: if c.all { "all" } else { "database" }, parallel: c.parallel, time_limit: c.limit_s }
     let ids: Vec<u64> = []
     for b in l.dbs {
         let .Some(s) = c.server(b.server) else { continue }
@@ -74,7 +84,7 @@ pub fn build(c: bmsql.config.Config, sqls: Vec<str>) -> Project {
         for i in 0..ids.len() { if ids[i] == s.id { pos = i } }
         if pos == ids.len() {
             ids.push(s.id)
-            p.servers.push(Server { name: s.name.clone(), engine: engine(s.engine), host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone() })
+            p.servers.push(Server { name: s.name.clone(), engine: engine(s.engine), host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone(), environment: environment(s.environment) })
         }
         p.dbs.push(Db { server: pos, db: b.name.clone(), included: b.include })
     }
@@ -95,7 +105,9 @@ pub fn read(text: str, lang: bmsql.lang.Lang) -> Project fails { Error } {
     if p.format != FORMAT { fail Error.Invalid { reason: lang.tr("That file isn't a Blood MultiSQL project.", "Ese archivo no es un proyecto de Blood MultiSQL.") } }
     if p.version != 1 && p.version != 2 { fail Error.Invalid { reason: lang.tr("The project was made with a newer version of the application.", "El proyecto se hizo con una versión más nueva del programa.") } }
     if p.on_error != "all" && p.on_error != "database" { fail Error.Invalid { reason: lang.tr("The project has an unknown error option.", "El proyecto tiene una opción desconocida para los errores.") } }
-    if p.environment != "production" && p.environment != "test" && p.environment != "development" { fail Error.Invalid { reason: lang.tr("The project has an unknown environment.", "El proyecto tiene un ambiente desconocido.") } }
+    let foreign = !known_environment(p.environment)
+    for s in p.servers { if s.environment.len() > 0 && !known_environment(s.environment) { foreign = true } }
+    if foreign { fail Error.Invalid { reason: lang.tr("The project has an unknown environment.", "El proyecto tiene un ambiente desconocido.") } }
     for s in p.servers {
         if s.engine != "sqlserver" && s.engine != "postgres" && s.engine != "mysql" { fail Error.Invalid { reason: lang.tr("The project uses an unknown engine: ${s.engine}.", "El proyecto usa un motor desconocido: ${s.engine}.") } }
         let bad = to_config(s).problem(lang)
@@ -144,8 +156,13 @@ pub fn apply(mut c: bmsql.config.Config, p: Project, lang: bmsql.lang.Lang) -> V
     for s in p.servers {
         let x = to_config(s)
         let id = match find_server(c, x) {
-            .Some(i) => i
+            .Some(i) => {
+                // A project never lowers the care a server is treated with, nor is it run with less care than it asks for.
+                for k in 0..c.servers.len() { if c.servers[k].id == i { c.servers[k].environment = bmsql.config.most_delicate(c.servers[k].environment, environment_of(p, s)) } }
+                i
+            }
             .None => {
+                x.environment = environment_of(p, s)
                 x.id = c.next_id
                 c.next_id += 1
                 c.servers.push(x.clone())
@@ -162,7 +179,6 @@ pub fn apply(mut c: bmsql.config.Config, p: Project, lang: bmsql.lang.Lang) -> V
         if !already { dbs.push(bmsql.config.Db { server: ids[b.server], name: b.db.clone(), include: b.included }) }
     }
     let name = if p.list.trim().len() > 0 { p.list.clone() } else { lang.tr("Project list", "Lista del proyecto") }
-    let env: bmsql.config.Environment = if p.environment == "production" { .Production } else if p.environment == "development" { .Development } else { .Test }
     let which: Option<u64> = .None
     let repeated = false
     for i in 0..c.lists.len() {
@@ -171,9 +187,9 @@ pub fn apply(mut c: bmsql.config.Config, p: Project, lang: bmsql.lang.Lang) -> V
         if which is .None && (l.name == name || is_copy(l.name, name)) && same_dbs(l.dbs, dbs) { which = .Some(i) }
     }
     match which {
-        .Some(i) => { c.lists[i].dbs = move dbs; c.lists[i].environment = env; c.list = i }
+        .Some(i) => { c.lists[i].dbs = move dbs; c.list = i }
         .None => {
-            c.lists.push(bmsql.config.List { name: if repeated { lang.tr("$name (project)", "$name (proyecto)") } else { name }, dbs: move dbs, environment: env })
+            c.lists.push(bmsql.config.List { name: if repeated { lang.tr("$name (project)", "$name (proyecto)") } else { name }, dbs: move dbs })
             c.list = c.lists.len() - 1
         }
     }

@@ -5,7 +5,18 @@ pub enum Order {
     Run { pub request: bmsql.runner.Request }
     ListDbs { pub servers: Vec<Query> }
     ReadSchemas { pub batch: u64, pub dbs: Vec<SchemaQuery> }
+    /// Writes the results of a query to an Excel file. `id` is its tab.
+    SaveBook { pub id: u64, pub path: str, pub tables: Vec<(str, bmsql.odbc.Table)> }
+    SavePast { pub dir: str, pub past: bmsql.past.Past }
+    SaveSnippets { pub dir: str, pub shelf: bmsql.snippets.Shelf }
 }
+
+/// How the writing of a file ended. With `id` 0 it is one of our own, and `path` says which.
+pub struct Saved { pub id: u64, pub path: str, pub ok: bool, pub error: str = "" }
+
+/// Files that are in the same drive or shared folder, to see whether they are there, and what was seen.
+pub struct Glance { pub root: str, pub paths: Vec<str> }
+pub struct Seen { pub root: str, pub looks: Vec<(str, bmsql.recent.Look)> }
 
 pub struct Query { pub server: u64, pub engine: bmsql.sql.Engine, pub conn_str: str }
 
@@ -14,40 +25,57 @@ pub struct Listing { pub server: u64, pub dbs: Vec<str>, pub error: str, pub den
 /// `key` identifies the database in the ledger.
 pub struct SchemaQuery { pub key: str, pub engine: bmsql.sql.Engine, pub conn_str: str }
 
-/// Structure of a database. `batch` tells which request it answers.
-pub struct Reading { pub batch: u64, pub key: str, pub items: Vec<bmsql.schema.Item>, pub error: str }
+/// Structure of a database, to compare it. `batch` tells which request it answers.
+pub struct Reading { pub batch: u64, pub key: str, pub objects: Vec<bmsql.definition.Object> = [], pub error: str = "" }
 
-/// `orders` are the runs. `lookups` go on another thread, so a slow server never delays a run.
+/// `orders` are the runs, `reader` is what the explorer asks for and `queries` those of its tabs. `lookups` go on another thread, so a slow server never delays a run.
 pub struct Desk {
     pub channel: bmsql.runner.Channel
+    pub reader: bmsql.reader.Reader
+    pub queries: bmsql.reader.Reader
     pub orders: std.sync.Mutex<Vec<Order>>
     pub lookups: std.sync.Mutex<Vec<Order>>
     pub active: std.sync.Mutex<Vec<bmsql.odbc.Active>>
     pub listings: std.sync.Mutex<Vec<Listing>>
     pub readings: std.sync.Mutex<Vec<Reading>>
+    pub saved: std.sync.Mutex<Vec<Saved>>
+    pub looks: std.sync.Mutex<Vec<Glance>>
+    pub seen: std.sync.Mutex<Vec<Seen>>
     pub quit_flag: std.sync.Atomic<bool>
 }
 
-pub fn Desk.new(lang: bmsql.lang.Lang) -> Desk {
+pub fn Desk.new(lang: bmsql.lang.Lang) -> Desk needs { std.tasks.Tasks } {
+    let lanes = bmsql.reader.lanes_for(std.tasks.Tasks.width())
     Desk {
         channel: bmsql.runner.Channel.new(lang)
+        // Half of the threads at most for one server: a slow one doesn't delay the others.
+        reader: bmsql.reader.Reader.new(lang, lanes, lanes / 2)
+        queries: bmsql.reader.Reader.new(lang, bmsql.reader.QUERY_LANES, bmsql.reader.QUERY_LANES)
         orders: std.sync.Mutex.new<Vec<Order>>([])
         lookups: std.sync.Mutex.new<Vec<Order>>([])
         active: std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
         listings: std.sync.Mutex.new<Vec<Listing>>([])
         readings: std.sync.Mutex.new<Vec<Reading>>([])
+        saved: std.sync.Mutex.new<Vec<Saved>>([])
+        looks: std.sync.Mutex.new<Vec<Glance>>([])
+        seen: std.sync.Mutex.new<Vec<Seen>>([])
         quit_flag: std.sync.Atomic.new(false)
     }
 }
 
 pub fn Desk.close(move m: Desk) {
-    let Desk { channel, orders, lookups, active, listings, readings, .. } = move m
+    let Desk { channel, reader, queries, orders, lookups, active, listings, readings, saved, looks, seen, .. } = move m
     bmsql.runner.Channel.close(move channel)
+    bmsql.reader.Reader.close(move reader)
+    bmsql.reader.Reader.close(move queries)
     let _ = std.sync.Mutex.into_inner(move orders)
     let _ = std.sync.Mutex.into_inner(move lookups)
     let _ = std.sync.Mutex.into_inner(move active)
     let _ = std.sync.Mutex.into_inner(move listings)
     let _ = std.sync.Mutex.into_inner(move readings)
+    let _ = std.sync.Mutex.into_inner(move saved)
+    let _ = std.sync.Mutex.into_inner(move looks)
+    let _ = std.sync.Mutex.into_inner(move seen)
 }
 
 pub fn Desk.ask(m: Desk, move o: Order) {
@@ -58,21 +86,16 @@ pub fn Desk.ask(m: Desk, move o: Order) {
 pub fn Desk.quit(m: Desk) needs { bmsql.odbc.Api } {
     m.quit_flag.store(true, .SeqCst)
     m.channel.stop()
+    m.reader.quit()
+    m.queries.quit()
     m.active.with { mut v => for a in v { let _ = bmsql.odbc.Api.cancel(a.stmt) } }
 }
 
 priv fn list_dbs(m: Desk, server: u64, engine: bmsql.sql.Engine, conn_str: str) needs { bmsql.odbc.Api } {
-    let sql = match engine {
-        .SqlServer => "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND database_id > 4 ORDER BY name"
-        .Postgres => "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY datname"
-        .MySql => "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY schema_name"
-    }
     let l: Listing = try {
         let c = bmsql.odbc.Conn.open(conn_str)?
         defer c.close()
-        let s = c.run(sql, m.active)?
-        let dbs: Vec<str> = []
-        for t in s.tables { for f in t.rows { dbs.push(f[0].clone()) } }
+        let dbs = bmsql.catalog.names(c, engine, m.active)?
         Listing { server, dbs, error: "", denied: false }
     } catch { bmsql.odbc.Error.Sql { msg, denied, .. } => Listing { server, dbs: [], error: bmsql.config.with_hint(m.channel.lang.odbc(msg), conn_str, m.channel.lang), denied } }
     m.listings.with { mut v => v.push(move l) }
@@ -80,13 +103,14 @@ priv fn list_dbs(m: Desk, server: u64, engine: bmsql.sql.Engine, conn_str: str) 
 
 priv fn read_schema(m: Desk, batch: u64, q: SchemaQuery) needs { bmsql.odbc.Api } {
     if m.quit_flag.load(.SeqCst) { return }
-    let r: Reading = try { Reading { batch, key: q.key.clone(), items: bmsql.schema.read(q.conn_str, q.engine, m.active)?, error: "" } }
-        catch { bmsql.odbc.Error.Sql { msg, .. } => Reading { batch, key: q.key.clone(), items: [], error: bmsql.config.with_hint(m.channel.lang.odbc(msg), q.conn_str, m.channel.lang) } }
+    let r: Reading = try {
+        Reading { batch, key: q.key.clone(), objects: bmsql.definition.read(q.conn_str, q.engine, m.active)? }
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => Reading { batch, key: q.key.clone(), error: bmsql.config.with_hint(m.channel.lang.odbc(msg), q.conn_str, m.channel.lang) } }
     m.readings.with { mut v => v.push(move r) }
 }
 
 /// Handles the runs, or the lookups, until the program closes.
-pub fn serve(m: Desk, lookups: bool) needs { bmsql.odbc.Api, std.tasks.Tasks } {
+pub fn serve(m: Desk, lookups: bool) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Fs } {
     let f = std.sync.WaitFlag.new()
     while !m.quit_flag.load(.SeqCst) {
         let batch = if lookups { m.lookups.with { mut v => std.mem.take(mut v) } } else { m.orders.with { mut v => std.mem.take(mut v) } }
@@ -95,9 +119,35 @@ pub fn serve(m: Desk, lookups: bool) needs { bmsql.odbc.Api, std.tasks.Tasks } {
                 .Run { request } => bmsql.runner.run(m.channel, request)
                 .ListDbs { servers } => { let _ = std.tasks.for_n_bounded(servers.len(), 8) { i => { let q = servers[i]; list_dbs(m, q.server, q.engine, q.conn_str); true } } }
                 .ReadSchemas { batch, dbs } => { let _ = std.tasks.for_n_bounded(dbs.len(), 8) { i => { read_schema(m, batch, dbs[i]); true } } }
+                .SaveBook { id, path, tables } => {
+                    let ok = try { std.sys.Fs.write_atomic(path, bmsql.excel.results(tables))?; true } catch { std.sys.IoError { .. } => false }
+                    m.saved.with { mut v => v.push(Saved { id, path: path.clone(), ok }) }
+                }
+                .SavePast { dir, past } => {
+                    let error = try { bmsql.past.save(dir, past, m.channel.lang)?; "" } catch { bmsql.past.Error.Failed { reason } => reason }
+                    m.saved.with { mut v => v.push(Saved { id: 0, path: "queries", ok: error.len() == 0, error }) }
+                }
+                .SaveSnippets { dir, shelf } => {
+                    let error = try { bmsql.snippets.save(dir, shelf, m.channel.lang)?; "" } catch { bmsql.snippets.Error.Failed { reason } => reason }
+                    m.saved.with { mut v => v.push(Saved { id: 0, path: "snippets", ok: error.len() == 0, error }) }
+                }
             }
         }
         if batch.len() == 0 { let _ = f.wait_timeout(30_000_000) }
+    }
+    std.sync.WaitFlag.close(move f)
+}
+
+/// Looks whether files are there, until the program closes. It has its own threads: a computer that doesn't answer holds one for many seconds.
+pub fn serve_looks(m: Desk) needs { std.sys.Fs } {
+    let f = std.sync.WaitFlag.new()
+    while !m.quit_flag.load(.SeqCst) {
+        let next: Option<Glance> = m.looks.with { mut v => if v.len() == 0 { .None } else { try { .Some(v.remove(0)?) } catch { std.NotFound => .None } } }
+        if next is .Some(g) {
+            let looks: Vec<(str, bmsql.recent.Look)> = []
+            bmsql.recent.look(g.paths) { p, l => looks.push((p.clone(), l)) }
+            m.seen.with { mut v => v.push(Seen { root: g.root.clone(), looks: looks.clone() }) }
+        } else { let _ = f.wait_timeout(30_000_000) }
     }
     std.sync.WaitFlag.close(move f)
 }

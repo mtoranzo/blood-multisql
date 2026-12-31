@@ -1,0 +1,224 @@
+/// The plan of a query: its steps, how the cost is shared out among them and what is worth telling. It only says what the server put in the plan.
+/// `bmsql.unpack` reads it from what each engine answers, and `bmsql.planner` asks for it.
+namespace bmsql.plan
+
+pub const NONE: u64 = bmsql.querier.NONE
+
+/// Steps kept of a plan, and plans of a run.
+pub const MOST_STEPS: u64 = 2000
+pub const MOST_PLANS: u64 = 100
+
+/// Rows that a step has to handle for a wrong estimate to matter, and how many times more or less than expected they have to be.
+const MANY: f64 = 1000.0
+const FAR: f64 = 10.0
+
+/// What a step does, whatever each engine calls it. `ReadSome` goes through a table only until it has enough rows.
+@derive(Copy, Eq) pub enum Act { Return, Change, ReadAll, ReadSome, ReadIndex, Seek, Fetch, Loops, Merge, Hash, Sort, Group, Filter, Compute, First, Together, Keep, Kept, Share, Values, Function, Other }
+
+/// A step. `up` is the one that receives its rows, and `level` how deep it is. `name` is what the server calls it.
+/// `rows` are the expected ones and `real` the ones there were, both counting every time it was repeated. `held` are the rows of its table.
+pub struct Step {
+    pub act: Act, pub name: str, pub up: u64 = NONE, pub level: u64 = 0, pub object: str = "", pub index: str = ""
+    pub rows: f64 = 0.0, pub real: Option<f64> = .None, pub held: Option<f64> = .None
+    /// Part of the cost of the plan, from 0 to 100, without the steps below.
+    pub share: f64 = 0.0
+    /// Cost with everything below, once; how many times it is repeated, NONE if it depends on the rows of the step before it.
+    pub total: f64 = 0.0, pub times: u64 = 1
+    /// Something above may stop asking it for rows.
+    pub early: bool = false
+}
+
+/// An index that the server says is missing. The names come without quotes. `gain` is how much the cost would drop, from 0 to 100.
+pub struct Missing { pub schema: str, pub table: str, pub keys: Vec<str> = [], pub extra: Vec<str> = [], pub gain: f64 }
+
+/// Something worth telling. `copy` is a text that can be copied, if it has one.
+pub struct Note { pub text: str, pub copy: str = "" }
+
+/// `problem` says why there are no steps. `cut`: there were more than MOST_STEPS.
+pub struct Plan {
+    pub sql: str, pub line: u64 = 0, pub real: bool = false, pub steps: Vec<Step> = [], pub problem: str = "", pub cut: bool = false
+    pub missing: Vec<Missing> = [], pub conversions: Vec<str> = []
+    /// Calculated by `finish`.
+    pub worst: u64 = NONE, pub tables: str = "", pub notes: Vec<Note> = []
+}
+
+pub fn failed(sql: str, line: u64, problem: str) -> Plan { Plan { sql: sql.clone(), line, problem: problem.clone() } }
+
+/// Adds a step, and returns its position; NONE if there are too many.
+pub fn Plan.add(mut p: Plan, move x: Step) -> u64 {
+    if p.steps.len() >= MOST_STEPS { p.cut = true; return NONE }
+    p.steps.push(move x)
+    p.steps.len() - 1
+}
+
+// ---- Calculations
+
+/// Shares out the cost of each step among those below it. The engines give each one the cost of everything below, and PostgreSQL that of doing it once:
+/// what is repeated for each row counts as many times. Those below never add up to more than the one that asks for them, which may stop them halfway.
+priv fn share_out(mut v: Vec<Step>) {
+    let n = v.len()
+    if n == 0 { return }
+    let asked = Vec.filled<f64>(n, 0.0)
+    let below = Vec.filled<f64>(n, 0.0)
+    // Rows of the last step seen below each one: for the second of a pair, those of the first.
+    let before = Vec.filled<f64>(n, 1.0)
+    for i in 0..n {
+        let up = v[i].up
+        let times = if v[i].times != NONE { v[i].times.to_f64() } else if up < n { std.f64.max(before[up], 1.0) } else { 1.0 }
+        asked[i] = std.f64.max(v[i].total, 0.0) * times
+        if up < n { before[up] = v[i].rows; below[up] += asked[i] }
+    }
+    // What is stopped halfway costs a part, and so does everything below it.
+    let given = Vec.filled<f64>(n, 0.0)
+    let whole: f64 = 0.0
+    for i in 0..n {
+        let up = v[i].up
+        if up >= n { given[i] = asked[i]; whole += asked[i]; continue }
+        let part = if below[up] > 0.0 { std.f64.min(given[up] / below[up], if asked[up] > 0.0 { given[up] / asked[up] } else { 0.0 }) } else { 0.0 }
+        given[i] = asked[i] * part
+    }
+    let used = Vec.filled<f64>(n, 0.0)
+    for i in 0..n { let up = v[i].up; if up < n { used[up] += given[i] } }
+    for i in 0..n { v[i].share = if whole > 0.0 { std.f64.max(given[i] - used[i], 0.0) * 100.0 / whole } else { 0.0 } }
+}
+
+/// The level of each step, and which ones may be stopped before they end.
+priv fn place(mut v: Vec<Step>) {
+    let seen = Vec.filled<u64>(v.len(), 0)
+    for i in 0..v.len() {
+        let up = v[i].up
+        if up >= v.len() { continue }
+        v[i].level = v[up].level + 1
+        let act = v[up].act
+        // Who sorts or groups needs every row before giving the first one, and so does the table in memory of a match.
+        let waits = act == .Sort || act == .Group || act == .Keep || (act == .Hash && seen[up] == 0)
+        v[i].early = act == .First || act == .Merge || (v[up].early && !waits)
+        seen[up] += 1
+        if v[i].early && v[i].act == .ReadAll && act != .Merge { v[i].act = .ReadSome }
+    }
+}
+
+/// Completes a plan once it has all its steps.
+pub fn finish(move p: Plan, engine: bmsql.sql.Engine, lang: bmsql.lang.Lang) -> Plan {
+    // What changes data already says what is done at the end.
+    if p.steps.len() > 1 { if p.steps[0].act == .Return && p.steps[1].act == .Change {
+        let _ = try p.steps.remove(0)
+        for i in 0..p.steps.len() { let up = p.steps[i].up; p.steps[i].up = if up == 0 || up == NONE { NONE } else { up - 1 } }
+    } }
+    if p.steps.len() > 1 { if p.steps[0].act == .Return {
+        for i in 1..p.steps.len() { if p.steps[i].up == 0 { p.steps[0].total += p.steps[i].total } }
+        p.steps[0].rows = p.steps[1].rows
+        p.steps[0].real = p.steps[1].real
+    } }
+    share_out(mut p.steps)
+    place(mut p.steps)
+    let tables: Vec<str> = []
+    for i in 0..p.steps.len() {
+        if p.steps[i].share > 0.0 { if p.worst == NONE || p.steps[i].share > p.steps[p.worst].share { p.worst = i } }
+        let x = p.steps[i].object.clone()
+        if x.len() > 0 && !tables.contains(x) { tables.push(x) }
+    }
+    p.tables = std.text.join(tables, ", ")
+    p.notes = notes(p, engine, lang)
+    p
+}
+
+/// How many times more or less than expected the rows of a step were. 0 if it can't be compared.
+pub fn distance(x: Step) -> f64 {
+    let .Some(real) = x.real else { return 0.0 }
+    let (a, b) = (std.f64.max(x.rows, 1.0), std.f64.max(real, 1.0))
+    // If something above stopped it, fewer rows say nothing about the estimate.
+    if std.f64.max(a, b) < MANY || (x.early && b < a) || x.act == .Return { return 0.0 }
+    std.f64.max(a / b, b / a)
+}
+
+priv fn quoted(l: Vec<str>, engine: bmsql.sql.Engine) -> str { let out: Vec<str> = []; for x in l { out.push(bmsql.catalog.quoted(engine, x)) }; std.text.join(out, ", ") }
+
+/// The SQL that would create a missing index. It is only a text: the application never runs it.
+pub fn Missing.sql(m: Missing, engine: bmsql.sql.Engine) -> str {
+    let name = "ix_${m.table}_${std.text.join(m.keys, "_")}"
+    // The longest name that SQL Server accepts.
+    let short = name[0..name.floor_char_boundary(std.num.min(name.len(), 120))].clone()
+    "CREATE INDEX ${bmsql.catalog.quoted(engine, short)} ON ${bmsql.catalog.full(engine, m.schema, m.table)} (${quoted(m.keys, engine)})${if m.extra.len() > 0 { " INCLUDE (${quoted(m.extra, engine)})" } else { "" }};"
+}
+
+priv fn notes(p: Plan, engine: bmsql.sql.Engine, lang: bmsql.lang.Lang) -> Vec<Note> {
+    let out: Vec<Note> = []
+    if p.worst != NONE {
+        let x = p.steps[p.worst]
+        let (what, part) = (x.text(lang), percent(x.share, lang))
+        let t = lang.tr("The costliest step is \"$what\": $part of the cost.", "El paso más costoso es \"$what\": $part del costo.")
+        if x.act == .ReadAll { if x.held is .Some(n) { let rows = rows_text(n, lang); t.push(lang.tr(" The table has $rows rows.", " La tabla tiene $rows filas.")) } }
+        out.push(Note { text: t })
+    }
+    let whole: Vec<str> = []
+    for i in 0..p.steps.len() {
+        let x = p.steps[i]
+        if i == p.worst || x.act != .ReadAll || x.object.len() == 0 { continue }
+        let n = x.held ?? std.f64.max(x.rows, x.real ?? 0.0)
+        if n < MANY || whole.contains(x.object) || (p.worst != NONE && p.steps[p.worst].act == .ReadAll && p.steps[p.worst].object == x.object) { continue }
+        whole.push(x.object.clone())
+    }
+    if whole.len() > 0 { let l = std.text.join(whole, ", "); out.push(Note { text: lang.tr("It also reads whole tables: $l.", "También recorre tablas completas: $l.") }) }
+    for m in p.missing {
+        let gain = percent(m.gain, lang)
+        let on = "${bmsql.catalog.short_name(engine, m.schema, "", m.table)} (${std.text.join(m.keys, ", ")})"
+        out.push(Note { text: lang.tr("The server suggests an index on $on. It estimates that the cost would drop by $gain.", "El servidor sugiere un índice en $on. Estima que el costo bajaría un $gain."), copy: m.sql(engine) })
+    }
+    for x in p.conversions { out.push(Note { text: lang.tr("Converting a type may prevent an index from being used: $x", "Convertir un tipo puede impedir que se use un índice: $x") }) }
+    let odd = NONE
+    for i in 0..p.steps.len() { if distance(p.steps[i]) >= FAR { if odd == NONE || distance(p.steps[i]) > distance(p.steps[odd]) { odd = i } } }
+    if odd != NONE {
+        let x = p.steps[odd]
+        let (what, a, b) = (x.text(lang), rows_text(x.rows, lang), rows_text(x.real ?? 0.0, lang))
+        out.push(Note { text: lang.tr("The estimate was far off in \"$what\": it expected $a rows and there were $b.", "La estimación quedó lejos en \"$what\": esperaba $a filas y hubo $b.") })
+    }
+    if p.cut { let n = bmsql.explore.thousands(MOST_STEPS, lang); out.push(Note { text: lang.tr("The plan has more steps: only the first $n are shown.", "El plan tiene más pasos: se muestran los primeros $n.") }) }
+    out
+}
+
+/// Rows that the first step gave. None if the query wasn't run.
+pub fn Plan.returned(p: Plan) -> Option<u64> {
+    if !p.real || p.steps.len() == 0 || p.steps[0].act != .Return { return .None }
+    if p.steps[0].real is .Some(n) { .Some(whole(n)) } else { .None }
+}
+
+// ---- Texts
+
+priv fn whole(n: f64) -> u64 { std.f64.round(std.f64.clamp(if std.f64.is_nan(n) { 0.0 } else { n }, 0.0, 1.0e15)).to_u64() }
+
+/// A step that expects half a row expects one.
+pub fn rows_text(n: f64, lang: bmsql.lang.Lang) -> str { bmsql.explore.thousands(if n > 0.0 { std.num.max(whole(n), 1) } else { 0 }, lang) }
+
+pub fn percent(x: f64, lang: bmsql.lang.Lang) -> str { let n = whole(std.f64.min(x, 100.0)); lang.tr("$n%", "$n %") }
+
+/// What a step does, in words. What has no translation keeps the name that the server gives it.
+pub fn Step.text(x: Step, lang: bmsql.lang.Lang) -> str {
+    let o = x.object.clone()
+    let i = x.index.clone()
+    if o.len() == 0 { match x.act { .Change | .ReadAll | .ReadSome | .ReadIndex | .Seek | .Fetch | .Function => return if i.len() > 0 { "${x.name}: $i" } else { x.name.clone() }, _ => {} } }
+    match x.act {
+        .Return => lang.tr("Return the result", "Devolver el resultado")
+        .Change => lang.tr("Apply the changes to $o", "Aplicar los cambios en $o")
+        .ReadAll => lang.tr("Read all of $o", "Recorrer $o completa")
+        .ReadSome => lang.tr("Read $o until there are enough rows", "Recorrer $o hasta tener las filas necesarias")
+        .ReadIndex => lang.tr("Read all of the index $i of $o", "Recorrer completo el índice $i de $o")
+        .Seek => if i.len() > 0 { lang.tr("Search in $o by its index $i", "Buscar en $o por su índice $i") } else { lang.tr("Search in $o by its index", "Buscar en $o por su índice") }
+        .Fetch => lang.tr("Bring from $o the rows found", "Traer de $o las filas encontradas")
+        .Loops => lang.tr("Match row by row", "Combinar fila por fila")
+        .Merge => lang.tr("Match two sorted sets", "Combinar dos conjuntos ordenados")
+        .Hash => lang.tr("Match with a table in memory", "Combinar con una tabla en memoria")
+        .Sort => lang.tr("Sort", "Ordenar")
+        .Group => lang.tr("Group", "Agrupar")
+        .Filter => lang.tr("Filter", "Filtrar")
+        .Compute => lang.tr("Calculate values", "Calcular valores")
+        .First => lang.tr("Take the first rows", "Tomar las primeras filas")
+        .Together => lang.tr("Put several results together", "Juntar varios resultados")
+        .Keep => lang.tr("Keep rows to use them again", "Guardar filas para volver a usarlas")
+        .Kept => if o.len() > 0 { lang.tr("Read the rows kept in $o", "Leer las filas guardadas en $o") } else { lang.tr("Read the rows kept", "Leer las filas guardadas") }
+        .Share => lang.tr("Share the work among processors", "Repartir el trabajo entre procesadores")
+        .Values => lang.tr("Use fixed values", "Usar valores fijos")
+        .Function => lang.tr("Call the function $o", "Llamar a la función $o")
+        .Other => if o.len() > 0 { "${x.name}: $o" } else { x.name.clone() }
+    }
+}

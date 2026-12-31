@@ -1,6 +1,6 @@
 # Working on Blood MultiSQL
 
-Windows desktop application, written in BLOOD 0.0.26, that runs SQL scripts on many databases at once. Read these before changing anything:
+Windows desktop application, written in BLOOD 0.0.28, that runs SQL scripts on many databases at once. Read these before changing anything:
 
 - [VISION.md](VISION.md): what it is for, what it will never do, and how to choose what comes next.
 - [DESIGN.md](DESIGN.md): how the code and the window are built, and the rules that keep them consistent.

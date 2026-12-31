@@ -27,6 +27,9 @@ test "saves, reads back and doesn't overwrite a damaged file" {
         let c = blank(.En)
         c.servers.push(Server { id: 1, name: "Ñandú", engine: .Postgres, host: "h" })
         c.files.push(File { path: "C:\\a\\b.sql", include: true, only: 2 })
+        c.ignore = bmsql.sql.Ignore { spaces: false, names: false, comments: true }
+        c.keep_queries = false
+        c.scripts = bmsql.recent.note([], "C:\\a\\b.sql", "2026-01-02 10:00:00", 1, "sales")
         let ok = try { save("cfg", c, .En)?; load("cfg", .En)? == c } catch { Error.Failed { .. } => false }
         assert ok
     }
@@ -34,12 +37,37 @@ test "saves, reads back and doesn't overwrite a damaged file" {
 
 test "reads the settings of the previous version" {
     provide { std.sys.MemFs } {
-        let old = "{\"version\":1,\"proximo\":2,\"servidores\":[],\"listas\":[{\"nombre\":\"A\",\"bases\":[{\"servidor\":1,\"nombre\":\"b\",\"incluir\":true}],\"ambiente\":\"Produccion\"}],\"lista\":0,\"archivos\":[{\"ruta\":\"C:\\\\a.sql\",\"incluir\":true,\"solo\":0}],\"todas\":true,\"paralelo\":4}"
+        let old = "{\"version\":1,\"proximo\":2,\"servidores\":[{\"id\":1,\"nombre\":\"s\",\"host\":\"h\"},{\"id\":2,\"nombre\":\"t\",\"host\":\"h\"}],\"listas\":[{\"nombre\":\"A\",\"bases\":[{\"servidor\":1,\"nombre\":\"b\",\"incluir\":true}],\"ambiente\":\"Produccion\"}],\"lista\":0,\"archivos\":[{\"ruta\":\"C:\\\\a.sql\",\"incluir\":true,\"solo\":0}],\"todas\":true,\"paralelo\":4}"
         let _ = try std.sys.Fs.make_dir_all("cfg")
         let _ = try std.sys.Fs.write_atomic("cfg\\config.json", std.bytes.of_str(old))
         let c = try { load("cfg", .En)? } catch { Error.Failed { .. } => blank(.En) }
         assert c.files.len() == 1 && !c.files[0].copied && c.project == "" && c.next_id == 2
-        assert c.lists[0].name == "A" && c.lists[0].environment == .Production && c.lists[0].dbs[0].name == "b"
+        assert c.ignore == bmsql.sql.Ignore { spaces: true, names: true, comments: false }
+        assert c.queries.len() == 0 && c.row_limit == 100 && c.keep_queries && c.scripts.len() == 0
+        assert c.lists[0].name == "A" && c.lists[0].dbs[0].name == "b"
+        assert c.environment(c.lists[0]) == .Some(.Production) && c.servers[1].environment == .Production && c.version == 2
+    }
+}
+
+test "the environment moves from the lists to their servers without lowering any" {
+    provide { std.sys.MemFs } {
+        let servers: Vec<str> = []
+        for i in 1..=4u64 { servers.push("{\"id\":$i,\"name\":\"s$i\",\"host\":\"h\"}") }
+        let old = "{\"version\":1,\"next_id\":5,\"servers\":[${std.text.join(servers, ",")}],\"lists\":[{\"name\":\"a\",\"dbs\":[{\"server\":1,\"name\":\"x\",\"include\":true},{\"server\":2,\"name\":\"x\",\"include\":false}],\"environment\":\"Development\"},{\"name\":\"b\",\"dbs\":[{\"server\":2,\"name\":\"y\",\"include\":true},{\"server\":3,\"name\":\"y\",\"include\":true}],\"environment\":\"Test\"},{\"name\":\"c\",\"dbs\":[{\"server\":3,\"name\":\"z\",\"include\":true}],\"environment\":\"Production\"},{\"name\":\"d\",\"dbs\":[]}]}"
+        let _ = try std.sys.Fs.make_dir_all("cfg")
+        let _ = try std.sys.Fs.write_atomic("cfg\\config.json", std.bytes.of_str(old))
+        let c = try { load("cfg", .En)? } catch { Error.Failed { .. } => blank(.En) }
+        // The fourth is in no list.
+        let now: Vec<Environment> = []
+        for x in c.servers { now.push(x.environment) }
+        assert now == [.Development, .Test, .Production, .Production]
+        assert c.environment(c.lists[0]) == .Some(.Test) && c.environment(c.lists[1]) == .Some(.Production) && c.environment(c.lists[2]) == .Some(.Production) && c.environment(c.lists[3]) is .None
+        // What the user chooses later isn't decided again.
+        c.servers[3].environment = .Test
+        c.servers[3].alias = "Shop"
+        c.space = .Run
+        let again = try { save("cfg", c, .En)?; load("cfg", .En)? == c } catch { Error.Failed { .. } => false }
+        assert again
     }
 }
 
@@ -50,4 +78,9 @@ test "explains a certificate error only when it isn't trusted" {
     s.trust = true
     assert with_hint(msg, s.conn_str("b", "", ""), .En) == msg
     assert with_hint("Login failed", s.conn_str("b", "", ""), .En) == "Login failed"
+}
+
+test "a tab of an earlier version has automatic transactions" {
+    let t = std.json.decode<Tab>("{\"name\":\"Query 1\",\"server\":1,\"db\":\"sales\",\"typed\":true}") catch { std.json.Bad { .. } => Tab { manual: true } }
+    assert t.name == "Query 1" && !t.manual
 }

@@ -1,0 +1,260 @@
+/// "Compare structures": the objects that differ, and their SQL side by side.
+namespace bmsql.window
+
+const REFERENCE_LABEL_W: f32 = 92.0
+const OBJECT_SEARCH_W: f32 = 250.0
+const OBJECT_KIND_W: f32 = 170.0
+const OBJECT_ROW: f32 = 24.0
+const SIDE_ROW: f32 = 21.0
+/// Column with the mark of each line.
+const SIGN_W: f32 = 24.0
+
+const COMPARE_BAR: f32 = 40.0
+const COMPARE_FILTERS: f32 = 38.0
+
+/// Heights of the list of objects and of the SQL, whose sum fills the window.
+fn compare_heights(height: f32) -> (f32, f32) {
+    let free = std.num.max(height - NAV_H - COMPARE_BAR - COMPARE_FILTERS - FOOT_H - GAP, 300.0)
+    let list = clamp(free * 0.4, 140.0, 320.0)
+    (list, free - list)
+}
+
+/// Heights of what moves in each one.
+fn objects_height(height: f32) -> f32 { compare_heights(height).0 - 29.0 }
+fn sides_height(height: f32) -> f32 { compare_heights(height).1 - 65.0 }
+
+const OBJECT_KINDS: [bmsql.schema.Kind; 5] = [.Table, .View, .Procedure, .Function, .Trigger]
+
+priv fn kind_name(k: Option<bmsql.schema.Kind>, lang: bmsql.lang.Lang) -> str {
+    if k is .Some(x) { match x { .Table => lang.tr("Tables", "Tablas"), .View => lang.tr("Views", "Vistas"), .Procedure => lang.tr("Procedures", "Procedimientos"), .Function => lang.tr("Functions", "Funciones"), _ => "Triggers" } } else { lang.tr("All types", "Todos los tipos") }
+}
+
+/// Database and how it compares with the reference, for the drop-down.
+fn State.compared_name(s: State, i: u64) -> str {
+    let x = s.structures[i]
+    if s.reference >= s.structures.len() { return x.name.clone() }
+    let a = s.structures[s.reference]
+    let what = if !x.done { s.lang.tr("reading", "leyendo") }
+        else if x.error.len() > 0 { s.lang.tr("couldn't be read", "no se pudo leer") }
+        else if x.engine != a.engine { s.lang.tr("not compared, it's ${x.engine.name()}", "no se compara, es ${x.engine.name()}") }
+        else if !a.done || a.error.len() > 0 { "" }
+        else { bmsql.compare.summary(x.outcome, s.lang) }
+    if what.len() == 0 { x.name.clone() } else { "${x.name}: $what" }
+}
+
+/// Mark between the two names of an object, or next to a line. Color never goes alone.
+priv fn sign(t: Theme, m: bmsql.compare.Mark) -> (str, ui.Color) { match m { .Same => ("", t.dim), .Changed => ("≠", t.warn), .Removed => ("−", t.err), .Added => ("+", t.warn) } }
+
+/// Drop-down with search: the databases being compared, with what differs, and all those of the servers.
+priv fn database_picker(mut v: ui.View<Msg>, s: State, t: Theme, key: str, name: str, what: Menu, w: f32) {
+    let i = if what == .Reference { s.reference } else if what == .Compared { s.compared } else { NONE }
+    let query = s.query()
+    let chosen = if query is .Some(q) { s.x.queries[q].spot() } else if i < s.structures.len() { bmsql.explore.Spot { server: s.structures[i].server, db: s.structures[i].db.clone() } } else { bmsql.explore.Spot {} }
+    let label = if !(query is .None) && chosen.db.len() > 0 { s.full_name(chosen) } else if i < s.structures.len() { if what == .Reference { s.structures[i].name.clone() } else { s.compared_name(i) } } else { t.lang.tr("Choose a database", "Elegí una base") }
+    let enabled = if query is .Some(q) { s.x.queries[q].ticket == 0 } else { true }
+    let is_open = enabled && s.menu == what
+    v.col(key, ui.Box { w: fixed(w), h: fixed(30.0) }) { mut v =>
+        dropdown_button(mut v, s, t, name, what, w, enabled, label)
+        if !is_open { return }
+        // The names need more room than the button.
+        let w = match what { .QueryDb => 300.0, .Compared => std.num.max(w, 440.0), _ => w }
+        popup(mut v, t, "picks", w) { mut v =>
+            field(mut v, s, t, C_PICK, t.lang.tr("Search databases", "Buscar base"), t.lang.tr("Search databases", "Buscar base"), .Fill)
+            v.spacer("s", fixed(1.0), fixed(4.0))
+            if s.picks.len() == 0 { empty_state(mut v, t, t.lang.tr("There are no databases to choose.", "No hay bases para elegir."), w - 8.0); return }
+            scroller(mut v, t, "rows", s, R_PICK, s.picks.len(), std.num.min(s.picks.len().to_f32() * 28.0, 336.0), 28.0) { mut v, k =>
+                let q = s.picks[k]
+                let current = chosen.db.len() > 0 && chosen.server == q.spot.server && chosen.db == q.spot.db
+                let st = v.style(ui.Style { bg: .Some(if current { t.sel } else { t.pane }), hover_bg: .Some(if q.spot.db.len() == 0 { t.pane } else { t.hov }), radius: 3.0, pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(k, ui.Box { h: fixed(28.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+                    if q.spot.db.len() > 0 {
+                        v.on_click(match what { .Reference => .CompareReference(q.spot.clone()), .QueryDb => .Query(.Use(q.spot.clone())), _ => .CompareOther(q.spot.clone()) })
+                        v.describe_label(q.text)
+                        dot(mut v, t, s.environment_of(q.spot.server))
+                        cylinder(mut v, "m", s.engine_of(q.spot.server))
+                    }
+                    cell(mut v, "t", q.text, w - 36.0 - (if q.spot.db.len() > 0 { 45.0 } else { 0.0 }), if q.spot.db.len() > 0 { t.ink } else { t.dim }, ui.FACE_REGULAR, false)
+                }
+            }
+        }
+    }
+}
+
+/// The space where structures are compared. `u` is the usable width.
+priv fn compare_structures(s: State, t: Theme, mut v: ui.View<Msg>, u: f32, height: f32) {
+    let ready = s.unread() == 0 && s.structures.len() > 1
+    let sides = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 0.0) })
+    let copy = if s.copied { t.lang.tr("Copied", "Copiado") } else { t.lang.tr("Copy all", "Copiar todo") }
+    let export = t.lang.tr("Export…", "Exportar…")
+    let clear = t.lang.tr("Clear", "Limpiar")
+    let buttons = button_width(mut v, copy) + button_width(mut v, export) + button_width(mut v, clear) - 23.0 * 3.0 + 32.0
+    let each = (u - REFERENCE_LABEL_W * 2.0 - 16.0 - buttons) / 2.0
+    v.row("dbs", ui.Box { h: fixed(COMPARE_BAR), align: .Center, style: sides }) { mut v =>
+        cell(mut v, "a", t.lang.tr("Reference:", "Referencia:"), REFERENCE_LABEL_W, t.ink, ui.FACE_REGULAR, false)
+        database_picker(mut v, s, t, "ref", t.lang.tr("Reference", "Referencia"), .Reference, each)
+        v.spacer("s", fixed(16.0), fixed(1.0))
+        cell(mut v, "b", t.lang.tr("Compare with:", "Comparar con:"), REFERENCE_LABEL_W, t.ink, ui.FACE_REGULAR, false)
+        database_picker(mut v, s, t, "other", t.lang.tr("Compare with", "Comparar con"), .Compared, each)
+        v.space()
+        v.row("buttons", ui.Box { w: .Hug, h: fixed(30.0), gap: 8.0 }) { mut v =>
+            button(mut v, t, "copy_text", copy, "", .Plain, ready, .CompareCopy)
+            button(mut v, t, "export", export, "", .Plain, ready, .CompareExport)
+            button(mut v, t, "clear", clear, "", .Plain, s.structures.len() > 0, .CompareClear)
+        }
+    }
+    v.row("filters", ui.Box { h: fixed(COMPARE_FILTERS), gap: 8.0, align: .Start, style: sides }) { mut v =>
+        field(mut v, s, t, C_OBJECT, t.lang.tr("Search objects", "Buscar objetos"), t.lang.tr("Search objects", "Buscar objetos"), fixed(OBJECT_SEARCH_W))
+        picker(mut v, s, t, "kind", t.lang.tr("Type", "Tipo"), .ObjectKind, OBJECT_KIND_W, true)
+        v.space()
+        let i = s.cfg.ignore
+        v.row("ignore", ui.Box { w: .Hug, h: fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+            text(mut v, "t", t.lang.tr("Ignore:", "Ignorar:"), t.dim)
+            option(mut v, t, "spaces", t.lang.tr("White space", "Espacios en blanco"), mark(i.spaces), true, .Ignoring(bmsql.sql.Ignore { spaces: !i.spaces, names: i.names, comments: i.comments }))
+            option(mut v, t, "comments", t.lang.tr("Comments", "Comentarios"), mark(i.comments), true, .Ignoring(bmsql.sql.Ignore { spaces: i.spaces, names: i.names, comments: !i.comments }))
+            option(mut v, t, "names", t.lang.tr("Automatic names", "Nombres automáticos"), mark(i.names), true, .Ignoring(bmsql.sql.Ignore { spaces: i.spaces, names: !i.names, comments: i.comments }))
+        }
+    }
+    let (list, below) = compare_heights(height)
+    let reason = s.not_compared()
+    v.col("result", ui.Box { h: fixed(list + below + GAP), gap: GAP, style: sides }) { mut v =>
+        if reason.len() > 0 {
+            panel(mut v, t, "none", u, list + below + GAP) { mut v => empty_state(mut v, t, reason, u) }
+        } else if s.structures[s.compared].outcome.pairs.len() == 0 {
+            panel(mut v, t, "same", u, list + below + GAP) { mut v =>
+                v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    v.system_symbol("i", "checkmark", 30.0, 24.0, 0u8, .Color { color: t.ok })
+                    text_of(mut v, "t", t.lang.tr("Same structure", "Misma estructura"), t.ink, 16.0, ui.FACE_SEMIBOLD)
+                    text(mut v, "n", s.equal_text(), t.dim)
+                }
+            }
+        } else {
+            panel(mut v, t, "objects", u, list) { mut v => objects(mut v, s, t, u - 2.0, height) }
+            panel(mut v, t, "sql", u, below) { mut v => side_by_side(mut v, s, t, u - 2.0, height) }
+        }
+    }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("footer", ui.Box { h: fixed(FOOT_H), align: .Center, gap: 16.0, style: st }) { mut v =>
+        text(mut v, "n", "${if reason.len() == 0 { "${s.equal_text()} " } else { "" }}${t.lang.tr("Comparing only reads the databases.", "La comparación solo lee las bases.")}", t.dim)
+        v.space()
+        pending_button(s, t, mut v)
+    }
+}
+
+/// How many objects are the same in the two databases being looked at.
+priv fn State.equal_text(s: State) -> str {
+    let n = s.structures[s.compared].outcome.equal
+    s.lang.tr(if n == 1 { "1 equal object." } else { "$n equal objects." }, if n == 1 { "1 objeto igual." } else { "$n objetos iguales." })
+}
+
+/// Why there is nothing to show about the chosen databases. Empty if they were compared.
+fn State.not_compared(s: State) -> str {
+    if s.reference >= s.structures.len() || s.compared >= s.structures.len() {
+        return if s.structures.len() == 0 { s.lang.tr("Choose the two databases to compare. To compare several with the same reference, select them in the distribution list and choose Compare structures.", "Elegí las dos bases que querés comparar. Para comparar varias con la misma referencia, seleccionalas en la lista de distribución y elegí Comparar estructuras.") } else if s.reference >= s.structures.len() { s.lang.tr("Choose the reference database.", "Elegí la base de referencia.") } else { s.lang.tr("Choose the database to compare with ${s.structures[s.reference].name}.", "Elegí la base que querés comparar con ${s.structures[s.reference].name}.") }
+    }
+    if s.reference == s.compared { return s.lang.tr("Choose two different databases.", "Elegí dos bases distintas.") }
+    let (a, b) = (s.reference, s.compared)
+    for i in [a, b] { if s.structures[i].error.len() > 0 { return s.lang.tr("${s.structures[i].name} couldn't be read. ${s.structures[i].error}", "No se pudo leer ${s.structures[i].name}. ${s.structures[i].error}") } }
+    if s.structures[a].engine != s.structures[b].engine { return s.lang.tr("Only databases of the same engine are compared: ${s.structures[a].name} is ${s.structures[a].engine.name()} and ${s.structures[b].name} is ${s.structures[b].engine.name()}.", "Solo se comparan bases del mismo motor: ${s.structures[a].name} es ${s.structures[a].engine.name()} y ${s.structures[b].name} es ${s.structures[b].engine.name()}.") }
+    if !s.structures[a].done || !s.structures[b].done { return s.lang.tr("Reading the structure: ${s.structures.len() - s.unread()} of ${s.structures.len()} databases.", "Leyendo la estructura: ${s.structures.len() - s.unread()} de ${s.structures.len()} bases.") }
+    ""
+}
+
+priv fn objects(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, height: f32) {
+    let a = s.structures[s.reference]
+    let b = s.structures[s.compared]
+    let kind_w: f32 = 120.0
+    let sign_w: f32 = 34.0
+    let name_w = (w - 14.0 - kind_w - sign_w) / 2.0
+    let header = v.style(ui.Style { bg: .Some(t.sub) })
+    v.row("header", ui.Box { h: fixed(26.0), align: .Center, style: header }) { mut v =>
+        grid_cell(mut v, t, "k", t.lang.tr("Type", "Tipo"), kind_w, ui.FACE_SEMIBOLD, false, t.ink)
+        grid_cell(mut v, t, "a", a.name, name_w, ui.FACE_SEMIBOLD, false, t.ink)
+        grid_cell(mut v, t, "s", "", sign_w, ui.FACE_SEMIBOLD, false, t.ink)
+        grid_cell(mut v, t, "b", b.name, name_w, ui.FACE_SEMIBOLD, true, t.ink)
+    }
+    rule(mut v, t, "r")
+    if s.listed.len() == 0 { empty_state(mut v, t, t.lang.tr("No different object matches the search and the type.", "Ningún objeto distinto coincide con la búsqueda y el tipo."), w); return }
+    scroller(mut v, t, "rows", s, R_OBJECTS, s.listed.len(), objects_height(height), OBJECT_ROW) { mut v, i =>
+        match s.listed[i] {
+            .Title { what, count } => {
+                let st = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(OBJECT_ROW), align: .Center, style: st }) { mut v => cell(mut v, "t", "${what.title(b.name, t.lang)} ($count)", w - 36.0, t.ink, ui.FACE_SEMIBOLD, false) }
+            }
+            .Object(k) => {
+                let p = b.outcome.pairs[k]
+                let x = p.object(a.objects, b.objects)
+                let selected = k == s.object
+                let (symbol, c) = if p.what == .Unknown { ("?", t.dim) } else { sign(t, match p.what { .Missing => .Removed, .Extra => .Added, _ => .Changed }) }
+                let absent = t.lang.tr("doesn't exist", "no existe")
+                let st = v.style(ui.Style { bg: .Some(if selected { t.sel } else { t.pane }), hover_bg: .Some(if selected { t.sel } else { t.hov }) })
+                v.row_ix(i, ui.Box { h: fixed(OBJECT_ROW), align: .Center, style: st }) { mut v =>
+                    v.on_click(.ObjectSelect(k))
+                    v.describe_label("${x.kind.name(t.lang)} ${x.full_name()}: ${p.what.title(b.name, t.lang)}")
+                    grid_cell(mut v, t, "k", x.kind.name(t.lang), kind_w, ui.FACE_REGULAR, true, t.dim)
+                    grid_cell(mut v, t, "a", if p.a is .Some(q) { a.objects[q].full_name() } else { absent }, name_w, ui.FACE_REGULAR, true, if p.a is .None { t.dim } else { t.ink })
+                    v.row("s", ui.Box { w: fixed(sign_w), align: .Center, justify: .Center }) { mut v => text_of(mut v, "t", symbol, c, 15.0, ui.FACE_SEMIBOLD) }
+                    grid_cell(mut v, t, "b", if p.b is .Some(q) { b.objects[q].full_name() } else { absent }, name_w, ui.FACE_REGULAR, true, if p.b is .None { t.dim } else { t.ink })
+                }
+            }
+        }
+    }
+}
+
+/// SQL of the chosen object in the two databases. Both sides share the scroll.
+priv fn side_by_side(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, height: f32) {
+    let a = s.structures[s.reference]
+    let b = s.structures[s.compared]
+    if s.object >= b.outcome.pairs.len() { empty_state(mut v, t, t.lang.tr("Choose an object to see its SQL.", "Elegí un objeto para ver su SQL."), w); return }
+    let p = b.outcome.pairs[s.object]
+    let x = p.object(a.objects, b.objects)
+    let n = s.sides.blocks.len()
+    strip(mut v, t, "title", 36.0) { mut v =>
+        let note = if s.sides.crude { t.lang.tr("Too many changes to match every line.", "Hay demasiados cambios para emparejar todas las líneas.") } else if p.what == .Different { "" } else { p.what.title(b.name, t.lang) }
+        cell(mut v, "n", "${x.kind.name(t.lang)} ${x.full_name()}${if note.len() > 0 { " · $note" } else { "" }}", w - 290.0, t.ink, ui.FACE_SEMIBOLD, false)
+        v.space()
+        if n > 0 { text(mut v, "c", t.lang.tr("Difference ${s.block + 1} of $n", "Diferencia ${s.block + 1} de $n"), t.dim); v.describe_live_polite() }
+        icon_button(mut v, t, "up", t.lang.tr("Previous difference (Shift+F8)", "Diferencia anterior (Mayús+F8)"), "chevron.up", .Flat, n > 0, .NextDifference(false))
+        icon_button(mut v, t, "down", t.lang.tr("Next difference (F8)", "Diferencia siguiente (F8)"), "chevron.down", .Flat, n > 0, .NextDifference(true))
+    }
+    rule(mut v, t, "r")
+    let half = (w - 13.0) / 2.0
+    v.row("names", ui.Box { h: fixed(25.0), align: .Center }) { mut v =>
+        grid_cell(mut v, t, "a", t.lang.tr("Reference: ${a.name}", "Referencia: ${a.name}"), half, ui.FACE_REGULAR, false, t.dim)
+        grid_cell(mut v, t, "b", b.name, half, ui.FACE_REGULAR, true, t.dim)
+    }
+    rule(mut v, t, "r2")
+    let cw = v.measure_text("00000000000000000000", ui.Font.sized(13.0, ui.FACE_MONO)) / 20.0
+    let place = half - SIGN_W - 6.0
+    let fit = (place / cw).to_u64()
+    let skip = std.num.min((s.side[R_SIDES] / cw).to_u64(), s.sides.longest)
+    let now: (u64, u64) = if s.block < n { s.sides.blocks[s.block] } else { (0, 0) }
+    let overflows = s.sides.longest > fit
+    // Without text there is a line all the same, to say why.
+    scroller(mut v, t, "lines", s, R_SIDES, std.num.max(s.sides.lines.len(), 1), sides_height(height) - (if overflows { 12.0 } else { 0.0 }), SIDE_ROW) { mut v, i =>
+        v.row_ix(i, ui.Box { h: fixed(SIDE_ROW) }) { mut v =>
+            let l = if i < s.sides.lines.len() { s.sides.lines[i] } else { bmsql.compare.Line { left: .None, right: .None } }
+            let current = i >= now.0 && i < now.1
+            half_line(mut v, t, "a", s.sides.left, l.left, l.mark, current, if i > 0 || s.sides.left.len() > 0 { "" } else { absence(t, p.a, a.name) }, half, cw, skip, fit)
+            edge(mut v, t, "e", SIDE_ROW)
+            half_line(mut v, t, "b", s.sides.right, l.right, l.mark, current, if i > 0 || s.sides.right.len() > 0 { "" } else { absence(t, p.b, b.name) }, half, cw, skip, fit)
+        }
+    }
+    if overflows { hbar(mut v, t, s, R_SIDES, (s.sides.longest + 2).to_f32() * cw + w - place, w) }
+}
+
+/// Why one of the sides has no SQL.
+priv fn absence(t: Theme, x: Option<u64>, db: str) -> str {
+    if x is .None { t.lang.tr("It doesn't exist in $db.", "No existe en $db.") } else { t.lang.tr("Definition not available: it's encrypted or you don't have permission to see it.", "Definición no disponible: está cifrada o no tenés permiso para verla.") }
+}
+
+priv fn half_line(mut v: ui.View<Msg>, t: Theme, key: str, lines: Vec<Vec<bmsql.sql.Span>>, at: Option<u64>, m: bmsql.compare.Mark, current: bool, empty_text: str, w: f32, cw: f32, skip: u64, fit: u64) {
+    let back_color = if at is .None { t.sub } else { match m { .Same => t.pane, .Removed => t.errb, _ => t.warnb } }
+    let st = v.style(ui.Style { bg: .Some(back_color), clip_children: true })
+    v.row(key, ui.Box { w: fixed(w), h: fixed(SIDE_ROW), align: .Center, style: st }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(if current { t.accent } else { back_color }) })
+        v.rect("now", ui.Box { w: fixed(3.0), h: fixed(SIDE_ROW), style: bar })
+        let (symbol, c) = sign(t, m)
+        v.row("m", ui.Box { w: fixed(SIGN_W - 3.0), align: .Center, justify: .Center }) { mut v => if !(at is .None) && symbol.len() > 0 { text_of(mut v, "t", symbol, c, 13.0, ui.FACE_SEMIBOLD) } }
+        if at is .Some(i) { spans(mut v, t, lines[i], cw, skip, fit, SIDE_ROW) } else if empty_text.len() > 0 { cell(mut v, "e", empty_text, w - SIGN_W - 6.0, t.dim, ui.FACE_REGULAR, false) }
+    }
+}

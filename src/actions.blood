@@ -15,7 +15,7 @@ pub const SUGGEST_ROWS: u64 = 8
 pub const LINE_H: f32 = 20.0
 
 /// When scripts, databases or options change, the validation no longer counts.
-priv fn State.change(mut s: State) {
+fn State.change(mut s: State) {
     s.rev += 1
     for i in 0..s.scripts.len() {
         let ms = s.engines_of(s.cfg.files[i])
@@ -80,7 +80,7 @@ priv fn add_note(mut v: Vec<bmsql.sql.Note>, n: bmsql.sql.Note) {
 }
 
 /// Finds each database of the list again in the visible run and in the ledger.
-priv fn State.locate(mut s: State) {
+fn State.locate(mut s: State) {
     s.facts = []
     s.in_run = []
     for i in 0..s.cfg.lists[s.cfg.list].dbs.len() {
@@ -189,11 +189,14 @@ pub fn State.has_comparison(s: State) -> bool {
 
 pub fn State.save(mut s: State) needs { std.sys.Fs } {
     if s.read_only { return }
+    let (tabs, current) = s.saved_tabs()
+    s.cfg.queries = move tabs
+    s.cfg.query = current
     try { bmsql.config.save(s.dir, s.cfg, s.lang)? } catch { bmsql.config.Error.Failed { reason } => s.notice = reason }
 }
 
 /// Saves a change that is also part of the project.
-priv fn State.touched(mut s: State) needs { std.sys.Fs } { s.cfg.dirty = true; s.save() }
+fn State.touched(mut s: State) needs { std.sys.Fs } { s.cfg.dirty = true; s.save() }
 
 priv fn State.save_ledger(mut s: State) needs { std.sys.Fs } {
     if s.ledger_broken { return }
@@ -201,7 +204,7 @@ priv fn State.save_ledger(mut s: State) needs { std.sys.Fs } {
 }
 
 /// Shows a dialog with one or more lines.
-priv fn State.notify(mut s: State, title: str, lines: Vec<str>) {
+fn State.notify(mut s: State, title: str, lines: Vec<str>) {
     s.notice_title = title.clone()
     s.sheet = []
     for r in lines { for l in r.lines() { for p in wrap_text(l, 78) { s.sheet.push(Line { kind: .Plain, text: l[p.0..p.1].clone() }) } } }
@@ -212,7 +215,7 @@ priv fn State.notify(mut s: State, title: str, lines: Vec<str>) {
 // ---- Scripts
 
 /// Rereads the scripts from disk. If any changed, the earlier validation no longer counts.
-priv fn State.reread(mut s: State, force: bool) needs { std.sys.Fs } {
+fn State.reread(mut s: State, force: bool) needs { std.sys.Fs } {
     let change = s.scripts.len() != s.cfg.files.len()
     for i in 0..s.cfg.files.len() {
         let a = s.cfg.files[i].clone()
@@ -237,6 +240,8 @@ priv fn State.reread(mut s: State, force: bool) needs { std.sys.Fs } {
 /// Moves what was typed in the editor into the script.
 priv fn State.settle(mut s: State) {
     s.unsettled = false
+    let seen = s.query()
+    if seen is .Some(q) { s.settle_query(q); return }
     if s.sel >= s.scripts.len() { return }
     let i = s.sel
     let t = s.scripts[i].editor.text()
@@ -250,62 +255,73 @@ priv fn State.settle(mut s: State) {
 }
 
 /// After each edit. Large texts wait until typing stops.
-priv fn State.edited(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let i = s.sel
-    s.cfg.files[i].copied = true
-    s.cfg.files[i].edited = true
-    s.cfg.dirty = true
-    s.validated = .None
+fn State.edited(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let seen = s.query()
+    if seen is .Some(q) { s.x.queries[q].typed = true } else {
+        s.cfg.files[s.sel].copied = true
+        s.cfg.files[s.sel].edited = true
+        s.cfg.dirty = true
+        s.validated = .None
+    }
     s.typing += 1
     s.unsettled = true
-    if s.scripts[i].sql.len() < SMALL { s.settle() }
+    let small = if s.writing() is .Some(g) { g.sql.len() < SMALL } else { false }
+    if small { s.settle() }
     cmds.after(std.time.millis(if s.unsettled { 250 } else { 700 }), .Idle(s.typing))
 }
 
-priv fn State.show_cursor(mut s: State, m: Frame) {
-    if s.sel >= s.scripts.len() { return }
-    let c = s.scripts[s.sel].editor.cursor
+fn State.show_cursor(mut s: State, m: Frame) {
+    let area = s.sql_area()
+    let (c, cells) = if s.writing() is .Some(g) { (g.editor.cursor, bmsql.editor.cells(g.editor.lines[g.editor.cursor.row], g.editor.cursor.col)) } else { return }
     let y = c.row.to_f32() * LINE_H
-    if s.scroll[R_SQL] > y { s.scroll[R_SQL] = y }
-    if s.scroll[R_SQL] + m.height < y + LINE_H { s.scroll[R_SQL] = y + LINE_H - m.height }
-    let x = bmsql.editor.cells(s.scripts[s.sel].editor.lines[c.row], c.col).to_f32() * m.cw
-    if s.side[R_SQL] > x - m.cw * 4.0 { s.side[R_SQL] = std.num.max(x - m.cw * 4.0, 0.0) }
-    if s.side[R_SQL] + m.width < x + m.cw * 3.0 { s.side[R_SQL] = x + m.cw * 3.0 - m.width }
+    if s.scroll[area] > y { s.scroll[area] = y }
+    if s.scroll[area] + m.height < y + LINE_H { s.scroll[area] = y + LINE_H - m.height }
+    let x = cells.to_f32() * m.cw
+    if s.side[area] > x - m.cw * 4.0 { s.side[area] = std.num.max(x - m.cw * 4.0, 0.0) }
+    if s.side[area] + m.width < x + m.cw * 3.0 { s.side[area] = x + m.cw * 3.0 - m.width }
 }
 
-priv fn State.key_press(mut s: State, k: ui.KeyIn, shift: bool, ctrl: bool, m: Frame, mut cmds: ui.Cmds<Msg>) needs { bmsql.system.Api } {
-    if s.sel >= s.scripts.len() { return }
-    let i = s.sel
-    let page = std.num.max((m.height / LINE_H).to_u64(), 2) - 1
-    if s.scripts[i].editor.move_cursor(k, shift, ctrl, page) { s.show_cursor(m); return }
+/// What a key did.
+@derive(Copy, Eq) priv enum Pressed { Nothing, Moved, Changed }
+
+priv fn press(mut e: bmsql.editor.Editor, k: ui.KeyIn, shift: bool, ctrl: bool, page: u64, locked: bool) -> Pressed needs { bmsql.system.Api } {
+    if e.move_cursor(k, shift, ctrl, page) { return .Moved }
     if ctrl {
         match k {
-            .Char { ch: 'a' } => { s.scripts[i].editor.select_all(); return }
-            .Char { ch: 'c' } => { if s.scripts[i].editor.has_selection() { let _ = bmsql.system.copy_text(s.scripts[i].editor.selection()) }; return }
+            .Char { ch: 'a' } => { e.select_all(); return .Nothing }
+            .Char { ch: 'c' } => { if e.has_selection() { let _ = bmsql.system.copy_text(e.selection()) }; return .Nothing }
             _ => {}
         }
     }
-    if s.running { return }
+    if locked { return .Nothing }
     let change = true
     match k {
-        .Backspace => s.scripts[i].editor.delete(true, ctrl)
-        .Delete => s.scripts[i].editor.delete(false, ctrl)
-        .Enter => s.scripts[i].editor.enter()
-        .Tab => s.scripts[i].editor.tab(shift)
-        .Space => s.scripts[i].editor.write_text(" ")
+        .Backspace => e.delete(true, ctrl)
+        .Delete => e.delete(false, ctrl)
+        .Enter => e.enter()
+        .Tab => e.tab(shift)
+        .Space => e.write_text(" ")
         .Char { ch: 'x' } => {
-            change = s.scripts[i].editor.has_selection()
+            change = e.has_selection()
             // Without a copy in the clipboard, cutting would lose the text.
-            if change { change = bmsql.system.copy_text(s.scripts[i].editor.selection()) }
-            if change { s.scripts[i].editor.write_text("") }
+            if change { change = bmsql.system.copy_text(e.selection()) }
+            if change { e.write_text("") }
         }
-        .Char { ch: 'v' } => { let t = bmsql.system.paste(); change = t.len() > 0; if change { s.scripts[i].editor.write_text(t) } }
-        .Char { ch: 'z' } => change = if shift { s.scripts[i].editor.redo() } else { s.scripts[i].editor.undo() }
-        .Char { ch: 'y' } => change = s.scripts[i].editor.redo()
+        .Char { ch: 'v' } => { let t = bmsql.system.paste(); change = t.len() > 0; if change { e.write_text(t) } }
+        .Char { ch: 'z' } => change = if shift { e.redo() } else { e.undo() }
+        .Char { ch: 'y' } => change = e.redo()
         _ => change = false
     }
-    if change { s.edited(mut cmds) }
-    s.show_cursor(m)
+    if change { .Changed } else { .Moved }
+}
+
+priv fn State.key_press(mut s: State, k: ui.KeyIn, shift: bool, ctrl: bool, m: Frame, mut cmds: ui.Cmds<Msg>) needs { bmsql.system.Api } {
+    let page = std.num.max((m.height / LINE_H).to_u64(), 2) - 1
+    let seen = s.query()
+    let locked = s.running
+    let r: Pressed = if seen is .Some(q) { press(mut s.x.queries[q].text.editor, k, shift, ctrl, page, false) } else if s.sel < s.scripts.len() { press(mut s.scripts[s.sel].editor, k, shift, ctrl, page, locked) } else { .Nothing }
+    if r == .Changed { s.edited(mut cmds) }
+    if r != .Nothing { s.show_cursor(m) }
 }
 
 // ---- Suggestions
@@ -315,66 +331,123 @@ priv fn State.forget_suggestions(mut s: State) {
     s.suggest_later = false
 }
 
-/// Looks for what can go where the cursor is. The first time, it asks for the structure of the chosen database.
+/// Databases whose names are kept at once: one of 5,000 tables takes about 10 MB.
+const KNOWN: u64 = 6
+
+/// Database that the names for the editor are read from: the one of the query, or the one chosen in the list.
+priv fn State.editing_spot(s: State) -> bmsql.explore.Spot {
+    if s.query() is .Some(q) { return s.x.queries[q].spot() }
+    let l = s.cfg.lists[s.cfg.list]
+    if s.db < l.dbs.len() { bmsql.explore.Spot { server: l.dbs[s.db].server, db: l.dbs[s.db].name.clone() } } else { bmsql.explore.Spot {} }
+}
+
+/// Reads the names of a database on another thread, unless they were already read or it failed; with `again`, always. They go last in `known`: false if there is no database.
+fn State.learn(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot, again: bool) -> bool needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if spot.db.len() == 0 { return false }
+    let .Some(srv) = s.cfg.server(spot.server) else { return false }
+    let key = srv.db_key(spot.db)
+    let k = s.known.len()
+    for i in 0..s.known.len() { if s.known[i].key == key { k = i } }
+    let new = k == s.known.len()
+    if new { s.known.push(Known { key: move key }) } else { try { let x = s.known.remove(k)?; s.known.push(move x) } catch { std.NotFound => {} } }
+    if s.known.len() > KNOWN { m.reader.drop(s.known[0].ticket); let _ = try s.known.remove(0) }
+    k = s.known.len() - 1
+    if (new || again) && s.known[k].ticket == 0 {
+        let (ticket, bad) = s.request(m, spot.server, spot.db, .Names, 120)
+        s.known[k].ticket = ticket
+        s.known[k].error = bad
+    }
+    true
+}
+
+/// Looks for what can go where the cursor is. The first time, it asks for the names of the database.
 priv fn State.suggest(mut s: State, m: bmsql.worker.Desk, asked: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
     s.forget_suggestions()
-    if s.running || s.sel >= s.scripts.len() || s.scripts[s.sel].sql.len() >= SMALL || s.scripts[s.sel].editor.has_selection() { return }
-    let items: Vec<bmsql.schema.Item> = []
-    let engine = s.cfg.files[s.sel].engine() ?? bmsql.sql.Engine.SqlServer
-    let l = s.cfg.lists[s.cfg.list].clone()
-    if s.db < l.dbs.len() { if s.cfg.server(l.dbs[s.db].server) is .Some(srv) {
-        engine = srv.engine
-        let key = s.db_key(s.db)
-        let k = s.known.len()
-        for i in 0..s.known.len() { if s.known[i].key == key { k = i } }
-        if k < s.known.len() { if asked && s.known[k].error.len() > 0 { let _ = try s.known.remove(k); k = s.known.len() } }
-        if k == s.known.len() {
-            let (conn_str, bad) = s.connection(srv, l.dbs[s.db].name)
-            s.known.push(Known { key: key.clone(), error: bad.clone(), loading: bad.len() == 0 })
-            if bad.len() == 0 { m.ask(.ReadSchemas { batch: 0, dbs: [bmsql.worker.SchemaQuery { key, engine, conn_str }] }) }
-        }
-        if s.known[k].loading {
+    let on_query = !(s.query() is .None)
+    if s.running && !on_query { return }
+    let ready = if s.writing() is .Some(g) { g.sql.len() < SMALL && !g.editor.has_selection() } else { false }
+    if !ready { return }
+    let seen = s.query()
+    if seen is .Some(q) {
+        let (text, at) = s.x.queries[q].text.editor.text_to_cursor()
+        if s.suggest_db(m, q, text, at, asked) { return }
+    }
+    let spot = s.editing_spot()
+    let engine = if on_query { s.engine_of(spot.server) } else { s.cfg.files[s.sel].engine() ?? s.engine_of(spot.server) }
+    let known = s.learn(m, spot, false)
+    if known {
+        let k = s.known.len() - 1
+        if asked && s.known[k].error.len() > 0 && s.known[k].ticket == 0 { let _ = s.learn(m, spot, true) }
+        let name = s.full_name(spot)
+        if s.known[k].ticket != 0 {
             s.suggest_later = true
             s.suggest_asked = asked
-            if asked { s.notice = s.lang.tr("Reading the tables of ${s.full_db_name(s.db)}…", "Leyendo las tablas de ${s.full_db_name(s.db)}…") }
-        } else if asked { s.notice = if s.known[k].error.len() > 0 { s.known[k].error.clone() } else { s.lang.tr("Suggestions from ${s.full_db_name(s.db)}", "Sugerencias de ${s.full_db_name(s.db)}") } }
-        items = s.known[k].items.clone()
-    } }
-    let e = s.scripts[s.sel].editor
-    let at = e.cursor.col
-    for i in 0..e.cursor.row { at += e.lines[i].len() + 1 }
-    let c = bmsql.sql.complete(std.text.join(e.lines, "\n"), at, engine, items, asked, s.lang)
+            if asked { s.notice = s.lang.tr("Reading the tables of $name…", "Leyendo las tablas de $name…") }
+        } else if asked { s.notice = if s.known[k].error.len() > 0 { s.known[k].error.clone() } else { s.lang.tr("Suggestions from $name", "Sugerencias de $name") } }
+        engine = s.engine_of(spot.server)
+    }
+    let nothing = bmsql.names.Names {}
+    let c = if s.writing() is .Some(g) {
+        let (text, at) = g.editor.text_to_cursor()
+        if known { bmsql.sql.complete(text, at, engine, s.known[s.known.len() - 1].names, s.used, asked, s.lang) } else { bmsql.sql.complete(text, at, engine, nothing, s.used, asked, s.lang) }
+    } else { return }
     s.suggested_typed = c.typed
-    s.suggested_sel = 0
+    s.suggested_sel = if c.sure { 0 } else { NONE }
     s.scroll[R_SUGGEST] = 0.0
     s.suggested = c.list
 }
 
-priv fn State.accept_suggestion(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) {
-    if i >= s.suggested.len() || s.sel >= s.scripts.len() { return }
+priv fn State.accept_suggestion(mut s: State, m: bmsql.worker.Desk, i: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if i >= s.suggested.len() || s.suggested[i].off { return }
+    if s.suggested[i].db.len() > 0 {
+        let at = s.query()
+        let .Some(q) = at else { return }
+        let e = s.x.queries[q].text.editor
+        let w = Written { spot: bmsql.explore.Spot { server: s.x.queries[q].server, db: s.suggested[i].db.clone() }, insert: s.suggested[i].insert.clone(), typed: s.suggested_typed, at: e.cursor, text: e.text() }
+        s.forget_suggestions()
+        if w.spot != s.x.queries[q].spot() { if s.hold(m, q, .Write(w.clone())) { return } }
+        s.write_use(m, q, w)
+        s.edited(mut cmds)
+        let f = s.frame
+        s.show_cursor(f)
+        return
+    }
     let t = s.suggested[i].insert.clone()
+    let name = s.suggested[i].name.clone()
+    if name.len() > 0 { let times = s.used.lookup(name) ?? 0; s.used.insert(name, times + 1) }
     let n = s.suggested_typed
     s.forget_suggestions()
-    let c = s.scripts[s.sel].editor.cursor
-    s.scripts[s.sel].editor.go_to(bmsql.editor.Pos { row: c.row, col: c.col - std.num.min(n, c.col) }, false)
-    s.scripts[s.sel].editor.go_to(c, true)
-    s.scripts[s.sel].editor.write_text(t)
+    s.edit { mut e => {
+        let c = e.cursor
+        e.go_to(bmsql.editor.Pos { row: c.row, col: c.col - std.num.min(n, c.col) }, false)
+        e.go_to(c, true)
+        e.write_text(t)
+    } }
     s.edited(mut cmds)
     let f = s.frame
     s.show_cursor(f)
+    // After the table, its condition.
+    if t.ends_with(" ON ") { s.suggest(m, false) }
 }
 
 /// Keys that act on the open list of suggestions. False if the key belongs to the editor.
-priv fn State.suggestion_key(mut s: State, k: ui.KeyIn, shift: bool, ctrl: bool, mut cmds: ui.Cmds<Msg>) -> bool {
+priv fn State.suggestion_key(mut s: State, m: bmsql.worker.Desk, k: ui.KeyIn, shift: bool, ctrl: bool, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
     if s.suggested.len() == 0 { return false }
-    let n = s.suggested.len()
     match k {
-        .Down => s.suggested_sel = if s.suggested_sel + 1 < n { s.suggested_sel + 1 } else { 0 }
-        .Up => s.suggested_sel = if s.suggested_sel > 0 { s.suggested_sel - 1 } else { n - 1 }
-        .Enter | .Tab => { if shift || ctrl { return false }; let i = s.suggested_sel; s.accept_suggestion(i, mut cmds); return true }
+        .Down => s.suggested_sel = s.next_choice(s.suggested_sel, true)
+        .Up => s.suggested_sel = s.next_choice(s.suggested_sel, false)
+        .Enter | .Tab => {
+            // If nothing was chosen, Enter is a new line.
+            if shift || ctrl || (k == .Enter && s.suggested_sel == NONE) { return false }
+            let i = if s.suggested_sel == NONE { s.next_choice(NONE, true) } else { s.suggested_sel }
+            if i == NONE { return false }
+            s.accept_suggestion(m, i, mut cmds)
+            return true
+        }
         .Escape => { s.forget_suggestions(); return true }
         _ => return false
     }
+    if s.suggested_sel == NONE { return true }
     let y = s.suggested_sel.to_f32() * SUGGEST_H
     let visible = SUGGEST_ROWS.to_f32() * SUGGEST_H
     if s.scroll[R_SUGGEST] > y { s.scroll[R_SUGGEST] = y }
@@ -382,17 +455,17 @@ priv fn State.suggestion_key(mut s: State, k: ui.KeyIn, shift: bool, ctrl: bool,
     true
 }
 
-priv fn State.select(mut s: State, i: u64) {
+fn State.select(mut s: State, i: u64) {
     if i == s.sel { return }
     s.sel = i
     s.scroll[R_SQL] = 0.0
     s.side[R_SQL] = 0.0
 }
 
-priv fn State.add(mut s: State) needs { std.sys.Fs, bmsql.system.Api } {
-    let paths = bmsql.system.open() catch { bmsql.system.Error.Failed => { s.notify(s.lang.tr("Open scripts", "Abrir scripts"), [s.lang.tr("Windows couldn't open the file dialog, or too many files were selected.", "Windows no pudo abrir el cuadro de archivos, o se eligieron demasiados.")]); return } }
-    if paths.len() == 0 { return }
+/// Adds files to the scripts, and goes to the last one. Those that couldn't be read aren't remembered.
+fn State.add_scripts(mut s: State, paths: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
     let last_ix = s.sel
+    let added: Vec<u64> = []
     for x in paths {
         let already: Option<u64> = .None
         for i in 0..s.cfg.files.len() { if std.text.eq_ignore_ascii_case(s.cfg.files[i].path, x) { already = .Some(i) } }
@@ -400,8 +473,10 @@ priv fn State.add(mut s: State) needs { std.sys.Fs, bmsql.system.Api } {
             s.cfg.files.push(bmsql.config.File { path: x.clone(), include: true, only: 0 })
             last_ix = s.cfg.files.len() - 1
         }
+        added.push(last_ix)
     }
     s.reread(false)
+    for i in added { if s.scripts[i].error.len() == 0 { let p = s.cfg.files[i].path.clone(); s.note_file(p, bmsql.explore.Spot {}) } }
     s.select(last_ix)
     s.touched()
 }
@@ -434,7 +509,7 @@ priv fn State.remove_script(mut s: State, everything: bool) needs { std.sys.Fs }
 }
 
 /// Writes the script to its file. If another program changed it, asks before overwriting.
-priv fn State.save_script(mut s: State, overwrite: bool) needs { std.sys.Fs, bmsql.system.Api } {
+priv fn State.save_script(mut s: State, overwrite: bool) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api } {
     if s.sel >= s.cfg.files.len() { return }
     let i = s.sel
     let path = s.cfg.files[i].path.clone()
@@ -450,6 +525,7 @@ priv fn State.save_script(mut s: State, overwrite: bool) needs { std.sys.Fs, bms
     }
     let ok = try { bmsql.file.save(path, s.scripts[i].sql, s.lang)?; true } catch { bmsql.file.Error.Failed { reason } => { s.notify(s.lang.tr("Save script", "Guardar script"), [reason]); false } }
     if !ok { return }
+    s.note_file(path, bmsql.explore.Spot {})
     s.cfg.files[i].path = path.clone()
     s.cfg.files[i].copied = false
     s.cfg.files[i].edited = false
@@ -549,10 +625,10 @@ priv fn State.go_on(mut s: State, p: Pending) needs { std.sys.Fs } {
 // ---- Runs
 
 /// Connection string, or the reason it can't be built.
-priv fn State.connection(s: State, srv: bmsql.config.Server, db: str) -> (str, str) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+fn State.connection(s: State, srv: bmsql.config.Server, db: str) -> (str, str) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
     if !bmsql.config.valid_db(srv.engine, db) { return ("", s.lang.tr("${srv.name}.$db: the database name has characters the driver doesn't accept.", "${srv.name}.$db: el nombre de la base tiene caracteres que el driver no admite.")) }
     let password = ""
-    if !srv.windows { if bmsql.credentials.read(srv.id) is .Some(c) { password = c.clone() } else { return ("", s.lang.tr("${srv.name}: the password is missing. Enter it in Lists and servers.", "${srv.name}: falta la contraseña. Cargala en Listas y servidores.")) } }
+    if !srv.windows { if bmsql.credentials.read(srv.id) is .Some(c) { password = c.clone() } else { return ("", s.lang.tr("${srv.name}: the password is missing. Enter it by editing the server.", "${srv.name}: falta la contraseña. Cargala editando el servidor.")) } }
     let driver = ""
     if srv.engine == .MySql {
         driver = bmsql.odbc.driver_mysql()
@@ -574,7 +650,7 @@ priv fn State.launch(mut s: State, m: bmsql.worker.Desk, mode: bmsql.runner.Mode
     let c = bmsql.run.Run {
         lang: s.lang
         kind: if real { .Execution } else if mode == .Check { .Check } else { .Validation }
-        date: date.clone(), time_of_day: date[11..19].clone(), project: bmsql.file.name(s.cfg.project), list: l.name.clone(), environment: l.environment.name(s.lang)
+        date: date.clone(), time_of_day: date[11..19].clone(), project: bmsql.file.name(s.cfg.project), list: l.name.clone(), environment: (s.cfg.environment(l) ?? .Production).name(s.lang)
         all: s.cfg.all, selection: probe.len() > 0
     }
     let mixed = s.engines().len() > 1
@@ -668,7 +744,7 @@ priv fn State.archive(mut s: State, c: bmsql.run.Run) -> bool needs { std.sys.Fs
     try { bmsql.history.save(s.history_dir, s.archived, d, s.lang)?; true } catch { bmsql.history.Error.Failed { reason } => { s.notify(s.lang.tr("History", "Historial"), [reason, if c.finished { s.lang.tr("The run finished, but it wasn't saved to the history.", "La ejecución terminó, pero no quedó en el historial.") } else { s.lang.tr("The run didn't start, because there would be no record of what was done.", "No se empezó, porque no quedaría registro de lo que se hizo.") }]); false } }
 }
 
-priv fn time_of_day() -> str needs { std.sys.Clock } { let (f, _) = bmsql.history.now(); f[11..19].clone() }
+fn time_of_day() -> str needs { std.sys.Clock } { let (f, _) = bmsql.history.now(); f[11..19].clone() }
 
 /// Brings into the window what the threads reported.
 priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
@@ -717,8 +793,7 @@ priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, st
         }
     }
     let readings = m.readings.with { mut v => std.mem.take(mut v) }
-    for r in readings { s.take_reading(r) }
-    if readings.len() > 0 && s.suggest_later { let asked = s.suggest_asked; s.suggest(m, asked) }
+    for r in move readings { s.take_reading(move r) }
     let arrived = m.listings.with { mut v => std.mem.take(mut v) }
     for l in arrived {
         if l.server >= TEST {
@@ -773,10 +848,10 @@ priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64,
             let parts: Vec<str> = []
             if committed > 0 { parts.push(count_of(committed, s.lang.tr("database committed", "base confirmada"), s.lang.tr("databases committed", "bases confirmadas"))) }
             if unsure > 0 { parts.push(count_of(unsure, s.lang.tr("database to check manually", "base para revisar a mano"), s.lang.tr("databases to check manually", "bases para revisar a mano"))) }
-            if errors > unsure && (committed > 0 || !s.runs[0].all) { parts.push(count_of(errors - unsure, s.lang.tr("rolled back on error", "revertida por error"), s.lang.tr("rolled back on error", "revertidas por error"))) }
+            if errors > unsure && (committed > 0 || !s.runs[0].all) { parts.push(count_of(errors - unsure, s.lang.tr("rolled back on error", "volvió atrás por error"), s.lang.tr("rolled back on error", "volvieron atrás por error"))) }
             if already > 0 { parts.push(s.lang.tr("$already unchanged", "$already sin cambios")) }
             if canceled { parts.push(s.lang.tr("stopped", "detenido")) }
-            t = if committed == 0 && unsure == 0 && (errors > 0 || canceled || refused) && s.runs[0].all { s.lang.tr("Everything rolled back", "Todo revertido") } else if parts.len() == 0 { s.lang.tr("No changes", "Sin cambios") } else { std.text.join(parts, ", ") }
+            t = if committed == 0 && unsure == 0 && (errors > 0 || canceled || refused) && s.runs[0].all { s.lang.tr("Everything rolled back", "Todo volvió atrás") } else if parts.len() == 0 { s.lang.tr("No changes", "Sin cambios") } else { std.text.join(parts, ", ") }
         }
     } }
     let severe = errors > 0 || offline > 0 || canceled || refused
@@ -800,7 +875,7 @@ priv fn State.finalize(mut s: State, h: str, errors: u64, offline: u64, ms: u64,
     if ms >= LONG_RUN { bmsql.system.notify(s.lang.tr("${kind.name(s.lang)} finished", "Terminó la ${std.text.lower(kind.name(s.lang))}"), t) }
     if kind == .Execution {
         s.note_down()
-        // The scripts may have changed the structure.
+        // The scripts may have changed the structure: the next time it is read again.
         s.known = []
         let (r, g) = bmsql.history.outcome(s.runs[0].phases, canceled, s.lang)
         s.archived.outcome = if offline > 0 { t.clone() } else { r }
@@ -838,9 +913,13 @@ priv fn State.note_down(mut s: State) needs { std.sys.Fs } {
 
 /// When closing during a run, saves to the history how it ended.
 pub fn close_down(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let running = s.running
     s.receive(m)
+    s.take_parts(m)
+    s.close_aside()
     s.settle()
-    s.save()
+    // Without a run it was already saved, and the application may be open again.
+    if running { s.save() }
 }
 
 // ---- Preview
@@ -878,7 +957,7 @@ priv fn State.preview(mut s: State) {
             s.step(mut n, srv.engine, t, batches[k].sql.trim(), "")
         }
     }
-    let finish_at = if !s.preview_run { s.lang.tr("Roll back: no changes remain", "Revertir: no queda ningún cambio") } else if s.cfg.all { s.lang.tr("Commit, only after every database has succeeded", "Confirmar, solo cuando terminaron bien todas las bases") } else { s.lang.tr("Commit this database's changes", "Confirmar los cambios de esta base") }
+    let finish_at = if !s.preview_run { s.lang.tr("Roll back: no changes remain", "Volver atrás: no queda ningún cambio") } else if s.cfg.all { s.lang.tr("Commit, only after every database has succeeded", "Confirmar, solo cuando terminaron bien todas las bases") } else { s.lang.tr("Commit this database's changes", "Confirmar los cambios de esta base") }
     s.step(mut n, srv.engine, finish_at, "${if s.preview_run { "COMMIT" } else { "ROLLBACK" }}${if srv.engine == .SqlServer { " TRANSACTION" } else { "" }};", "")
 }
 
@@ -892,7 +971,7 @@ priv fn State.step(mut s: State, mut n: u64, m: bmsql.sql.Engine, title: str, sq
     for l in bmsql.sql.colorize(sql, m) { s.sheet.push(Line { kind: .Code, text: "", spans: l.clone() }) }
 }
 
-priv fn State.set_sheet(mut s: State, t: str) {
+fn State.set_sheet(mut s: State, t: str) {
     s.sheet = []
     for l in t.split("\n") { s.sheet.push(Line { kind: .Code, text: l.replace("\r", "").replace("\t", "    ") }) }
     s.sheet_text = t.clone()
@@ -905,9 +984,7 @@ priv fn State.set_sheet(mut s: State, t: str) {
 
 /// Reads the structure of the selected databases, to compare them.
 priv fn State.compare(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
-    s.structures = []
-    s.reference = 0
-    s.batch += 1
+    s.end_comparison()
     let l = s.cfg.lists[s.cfg.list].clone()
     let requests: Vec<bmsql.worker.SchemaQuery> = []
     for i in 0..l.dbs.len() {
@@ -915,84 +992,215 @@ priv fn State.compare(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credenti
         let .Some(srv) = s.cfg.server(l.dbs[i].server) else { continue }
         let key = s.db_key(i)
         let (conn_str, bad) = s.connection(srv, l.dbs[i].name)
-        if i == s.db { s.reference = s.structures.len() }
-        s.structures.push(Structure { key: key.clone(), name: s.full_db_name(i), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
+        if i == s.db || s.structures.len() == 0 { s.reference = s.structures.len() }
+        s.structures.push(Structure { server: srv.id, db: l.dbs[i].name.clone(), key: key.clone(), name: s.full_db_name(i), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
         if bad.len() == 0 { requests.push(bmsql.worker.SchemaQuery { key, engine: srv.engine, conn_str }) }
     }
-    s.dialog = .Compare
-    s.list_changes()
+    s.compared = if s.reference == 0 { 1 } else { 0 }
+    s.list_objects("")
     if requests.len() > 0 { m.ask(.ReadSchemas { batch: s.batch, dbs: move requests }) }
 }
 
-priv fn State.take_reading(mut s: State, r: bmsql.worker.Reading) {
-    if r.batch == 0 {
-        for i in 0..s.known.len() {
-            if s.known[i].key != r.key { continue }
-            s.known[i].items = r.items.clone()
-            s.known[i].error = r.error.clone()
-            s.known[i].loading = false
-        }
-        return
-    }
-    if r.batch != s.batch { return }
-    for i in 0..s.structures.len() {
-        if s.structures[i].key != r.key { continue }
-        s.structures[i].items = r.items.clone()
-        s.structures[i].error = r.error.clone()
-        s.structures[i].done = true
-    }
-    if s.unread() == 0 && s.dialog == .Compare { s.list_changes() }
-}
-
-/// Writes in the sheet what each database has differently from the reference.
-priv fn State.list_changes(mut s: State) {
-    let out: Vec<Line> = []
-    if s.unread() == 0 && s.reference < s.structures.len() {
-        let a = s.structures[s.reference].clone()
-        if a.error.len() > 0 { out.push(Line { kind: .Title, text: a.name.clone() }); for l in short_error(a.error) { out.push(Line { kind: .Error, text: l.clone() }) } }
-        else {
-            for i in 0..s.structures.len() {
-                if i == s.reference { continue }
-                let b = s.structures[i].clone()
-                if b.error.len() > 0 {
-                    out.push(Line { kind: .Title, text: s.lang.tr("${b.name}: couldn't be read", "${b.name}: no se pudo leer") })
-                    for l in short_error(b.error) { out.push(Line { kind: .Error, text: l.clone() }) }
-                    continue
-                }
-                if b.engine != a.engine { out.push(Line { kind: .Title, text: s.lang.tr("${b.name}: not compared, it's ${b.engine.name()}", "${b.name}: no se compara, es ${b.engine.name()}") }); continue }
-                let changes = bmsql.schema.compare(a.items, b.items, a.engine)
-                let (missing, different, extra): (u64, u64, u64) = (0, 0, 0)
-                for x in changes { match x.what { .Missing => missing += 1, .Different => different += 1, .Extra => extra += 1 } }
-                let p: Vec<str> = []
-                if missing > 0 { p.push(s.lang.tr("$missing missing", "${if missing == 1 { "falta" } else { "faltan" }} $missing")) }
-                if different > 0 { p.push(s.lang.tr("$different different", count_of(different, "distinto", "distintos"))) }
-                if extra > 0 { p.push(s.lang.tr("$extra extra", "$extra de más")) }
-                out.push(Line { kind: .Title, text: "${b.name}: ${if p.len() == 0 { s.lang.tr("same structure", "misma estructura") } else { std.text.join(p, ", ") }}" })
-                for x in changes {
-                    let name = "${x.item.kind.name(s.lang)} ${x.item.full_name()}"
-                    let column = x.item.kind == .Column
-                    out.push(match x.what {
-                        .Missing => Line { kind: .Error, text: s.lang.tr("Missing: $name${if column { ", ${x.before}" } else { "" }}", "Falta: $name${if column { ", ${x.before}" } else { "" }}") }
-                        .Different => Line { kind: .Note, text: if column { s.lang.tr("Different: $name is ${x.now}, and ${x.before} in the reference", "Distinto: $name es ${x.now}, y ${x.before} en la referencia") } else { s.lang.tr("Different: $name has another definition", "Distinto: $name tiene otra definición") } }
-                        .Extra => Line { kind: .Plain, text: s.lang.tr("Extra: $name${if column { ", ${x.now}" } else { "" }}", "De más: $name${if column { ", ${x.now}" } else { "" }}") }
-                    })
-                }
-            }
-        }
-    }
-    let t: Vec<str> = []
-    for l in out { t.push(if l.kind == .Title { l.text.clone() } else { "  ${l.text}" }) }
-    s.sheet_text = std.text.join(t, "\n")
-    s.sheet = move out
+/// Frees what was read. Late answers are dropped.
+priv fn State.end_comparison(mut s: State) {
+    s.batch += 1
+    s.structures = []
+    s.texts = Map.new()
+    s.listed = []
+    s.object = NONE
+    s.sides = bmsql.compare.Sides {}
+    s.reference = NONE
+    s.compared = NONE
+    s.object_kind = .None
+    s.fields[C_OBJECT].set("")
     s.copied = false
-    s.scroll[R_SHEET] = 0.0
-    s.side[R_SHEET] = 0.0
 }
 
-priv fn short_error(t: str) -> Vec<str> {
-    let v: Vec<str> = []
-    for l in t.lines() { for p in wrap_text(l, 110) { v.push(l[p.0..p.1].clone()) } }
-    v
+/// Position of a database in the comparison. It is added, and read, if it wasn't there.
+priv fn State.include(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot) -> u64 needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    for i in 0..s.structures.len() { if s.structures[i].server == spot.server && s.structures[i].db == spot.db { return i } }
+    let .Some(srv) = s.cfg.server(spot.server) else { return NONE }
+    let (conn_str, bad) = s.connection(srv, spot.db)
+    let key = srv.db_key(spot.db)
+    s.structures.push(Structure { server: srv.id, db: spot.db.clone(), picked: true, key: key.clone(), name: s.full_name(spot), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
+    if bad.len() == 0 { m.ask(.ReadSchemas { batch: s.batch, dbs: [bmsql.worker.SchemaQuery { key, engine: srv.engine, conn_str }] }) }
+    s.structures.len() - 1
+}
+
+/// Frees the databases chosen one by one that are no longer looked at.
+priv fn State.trim_comparison(mut s: State) {
+    let i: u64 = 0
+    let freed = false
+    while i < s.structures.len() {
+        if !s.structures[i].picked || i == s.reference || i == s.compared { i += 1; continue }
+        let _ = try s.structures.remove(i)
+        if s.reference != NONE && s.reference > i { s.reference -= 1 }
+        if s.compared != NONE && s.compared > i { s.compared -= 1 }
+        freed = true
+    }
+    if !freed { return }
+    let used: Map<str, str> = Map.new()
+    for x in s.structures { for o in x.objects { if !used.contains(o.source) { used.insert(o.source.clone(), s.texts.lookup(o.source) ?? "") } } }
+    s.texts = move used
+}
+
+/// Changes the reference or the database it is compared with.
+priv fn State.pick(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot, reference: bool) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let k = s.object_key()
+    let i = s.include(m, spot)
+    if i == NONE { return }
+    if reference {
+        // The one that was the reference takes the place of the new one.
+        if s.compared == i { s.compared = s.reference }
+        s.reference = i
+    } else { s.compared = i }
+    s.trim_comparison()
+    if reference { s.compare_all() } else { s.compare_one(s.compared) }
+    s.list_objects(k)
+}
+
+/// The menu is a list of databases with a search.
+fn picks_database(m: Menu) -> bool { m == .Reference || m == .Compared || m == .QueryDb }
+
+/// Databases to choose from: first those of the comparison, then those of the servers.
+priv fn State.list_picks(mut s: State) {
+    let f = std.text.lower(s.fields[C_PICK].value.trim())
+    let out: Vec<Pick> = []
+    let there: Map<str, bool> = Map.new()
+    let query = s.menu == .QueryDb
+    for i in 0..s.structures.len() {
+        if query { break }
+        let x = s.structures[i]
+        there.insert("${x.server}|${x.db}", true)
+        if s.menu == .Compared && i == s.reference { continue }
+        if std.text.lower(x.name).contains(f) { out.push(Pick { spot: bmsql.explore.Spot { server: x.server, db: x.db.clone() }, text: if s.menu == .Reference { x.name.clone() } else { s.compared_name(i) } }) }
+    }
+    for h in s.x.hosts {
+        let server = s.server_name(h.id)
+        let names: Vec<(str, str)> = []
+        for p in h.places { if !there.contains("${h.id}|${p.name}") && std.text.lower("$server.${p.name}").contains(f) { names.push((std.text.lower(p.name), p.name.clone())) } }
+        names.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        if query && names.len() > 0 { out.push(Pick { spot: bmsql.explore.Spot { server: h.id }, text: server.clone() }) }
+        for n in names { out.push(Pick { spot: bmsql.explore.Spot { server: h.id, db: n.1.clone() }, text: if query { n.1.clone() } else { "$server.${n.1}" } }) }
+        let what = if h.ticket != 0 { s.lang.tr("looking for databases…", "buscando bases…") } else if h.error.len() > 0 { s.lang.tr("no connection", "sin conexión") } else { "" }
+        if what.len() > 0 { out.push(Pick { spot: bmsql.explore.Spot { server: h.id }, text: "$server: $what" }) }
+    }
+    s.picks = move out
+}
+
+priv fn State.take_reading(mut s: State, move r: bmsql.worker.Reading) {
+    if r.batch != s.batch { return }
+    let bmsql.worker.Reading { key, objects, error, .. } = move r
+    for x in mut objects {
+        let t = std.mem.take(mut x.text)
+        if !s.texts.contains(x.source) { s.texts.insert(x.source.clone(), move t) }
+    }
+    for i in 0..s.structures.len() {
+        // The same database may be twice, through two servers: each answer is for one of them.
+        if s.structures[i].key != key || s.structures[i].done { continue }
+        s.structures[i].objects = move objects
+        s.structures[i].error = move error
+        s.structures[i].done = true
+        if s.reference == NONE { break }
+        if i == s.reference { s.compare_all() } else { s.compare_one(i) }
+        if i == s.reference || i == s.compared { let k = s.object_key(); s.list_objects(k) }
+        break
+    }
+}
+
+/// Compares a database with the reference, if both were read.
+priv fn State.compare_one(mut s: State, i: u64) {
+    if s.reference >= s.structures.len() || i >= s.structures.len() { return }
+    let a = s.structures[s.reference]
+    let b = s.structures[i]
+    let ready = i != s.reference && a.done && b.done && a.error.len() == 0 && b.error.len() == 0 && a.engine == b.engine
+    let o = if ready { bmsql.compare.compare(a.objects, b.objects, a.engine, s.cfg.ignore) } else { bmsql.compare.Outcome {} }
+    s.structures[i].outcome = move o
+    s.copied = false
+}
+
+priv fn State.compare_all(mut s: State) { for i in 0..s.structures.len() { s.compare_one(i) } }
+
+/// Identifies the chosen object, to find it again after the list changes.
+priv fn State.object_key(s: State) -> str {
+    if s.compared >= s.structures.len() || s.reference >= s.structures.len() { return "" }
+    let b = s.structures[s.compared]
+    if s.object >= b.outcome.pairs.len() { return "" }
+    b.outcome.pairs[s.object].object(s.structures[s.reference].objects, b.objects).key.clone()
+}
+
+/// Lists what differs, and chooses the object `key` or, if it isn't there, the first one.
+priv fn State.list_objects(mut s: State, key: str) {
+    s.listed = []
+    s.object = NONE
+    if s.not_compared().len() == 0 {
+        let a = s.structures[s.reference]
+        let b = s.structures[s.compared]
+        let found = bmsql.compare.rows(b.outcome, a.objects, b.objects, s.object_kind, s.fields[C_OBJECT].value)
+        let chosen = NONE
+        for r in found { if r is .Object(k) {
+            if chosen == NONE { chosen = k }
+            if b.outcome.pairs[k].object(a.objects, b.objects).key == key { chosen = k; break }
+        } }
+        s.object = chosen
+        s.listed = move found
+    }
+    s.show_object()
+}
+
+/// An object with its text, which is kept apart.
+priv fn State.whole_object(s: State, db: u64, at: Option<u64>) -> Option<bmsql.definition.Object> {
+    let .Some(i) = at else { return .None }
+    let x = s.structures[db].objects[i].clone()
+    x.text = s.texts.lookup(x.source) ?? ""
+    .Some(move x)
+}
+
+/// Puts the SQL of the chosen object side by side, at its first difference.
+priv fn State.show_object(mut s: State) {
+    s.sides = bmsql.compare.Sides {}
+    s.block = 0
+    s.scroll[R_SIDES] = 0.0
+    s.side[R_SIDES] = 0.0
+    if s.object == NONE { s.scroll[R_OBJECTS] = 0.0; return }
+    let p = s.structures[s.compared].outcome.pairs[s.object]
+    s.sides = bmsql.compare.sides(s.whole_object(s.reference, p.a), s.whole_object(s.compared, p.b), s.structures[s.compared].engine, s.cfg.ignore)
+    s.show_difference()
+    for i in 0..s.listed.len() { if s.listed[i] == .Object(s.object) {
+        // The title of the first group is seen along with its first object.
+        s.scroll[R_OBJECTS] = into_view(s.scroll[R_OBJECTS], (if i == 1 { 0 } else { i }).to_f32() * OBJECT_ROW, (i + 1).to_f32() * OBJECT_ROW, objects_height(s.height))
+    } }
+}
+
+priv fn State.show_difference(mut s: State) {
+    if s.block >= s.sides.blocks.len() { return }
+    let (from, to) = s.sides.blocks[s.block]
+    // With a couple of lines around, to see where it is, and room for the horizontal bar.
+    s.scroll[R_SIDES] = into_view(s.scroll[R_SIDES], std.num.max(from.to_f32() - 2.0, 0.0) * SIDE_ROW, (to + 2).to_f32() * SIDE_ROW, sides_height(s.height) - 12.0)
+}
+
+/// Scroll position that moves the least to show from `top` to `bottom`; if it doesn't fit, its start.
+priv fn into_view(y: f32, top: f32, bottom: f32, height: f32) -> f32 { std.num.min(top, std.num.max(y, bottom - height)) }
+
+/// What differs in every database, as text.
+priv fn State.comparison_text(s: State) -> str {
+    let a = s.structures[s.reference]
+    let out: Vec<str> = [s.lang.tr("Reference: ${a.name}", "Referencia: ${a.name}")]
+    if a.error.len() > 0 { out.push("  ${a.error}") }
+    let ignored: Vec<str> = []
+    if s.cfg.ignore.spaces { ignored.push(s.lang.tr("white space", "espacios en blanco")) }
+    if s.cfg.ignore.comments { ignored.push(s.lang.tr("comments", "comentarios")) }
+    if s.cfg.ignore.names { ignored.push(s.lang.tr("automatic names", "nombres automáticos")) }
+    if ignored.len() > 0 { out.push(s.lang.tr("Ignored: ${std.text.join(ignored, ", ")}", "Ignorado: ${std.text.join(ignored, ", ")}")) }
+    for i in 0..s.structures.len() {
+        if i == s.reference { continue }
+        let b = s.structures[i]
+        out.push("")
+        out.push(s.compared_name(i))
+        if b.error.len() > 0 { out.push("  ${b.error}"); continue }
+        out.append_move(bmsql.compare.report(b.outcome, a.objects, b.objects, b.name, b.engine, s.cfg.ignore, s.lang))
+    }
+    std.text.join(out, "\n")
 }
 
 // ---- Lists and servers
@@ -1014,7 +1222,7 @@ priv fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) ne
     if requests.len() > 0 { m.ask(.ListDbs { servers: move requests }) }
 }
 
-pub fn State.listing(s: State) -> bool { if s.testing || s.unread() > 0 { return true }; for k in s.known { if k.loading { return true } }; for c in s.catalog { if c.loading { return true } }; false }
+pub fn State.listing(s: State) -> bool { if s.testing || s.unread() > 0 || s.exploring() || !(s.x.leaving is .None) { return true }; for k in s.known { if k.ticket != 0 { return true } }; for c in s.catalog { if c.loading { return true } }; false }
 
 /// The list being edited changed.
 priv fn State.list_touched(mut s: State) needs { std.sys.Fs } {
@@ -1039,9 +1247,11 @@ priv fn State.edit_server(mut s: State, srv: bmsql.config.Server) needs { bmsql.
     s.fields[C_HOST].set(srv.host)
     s.fields[C_PORT].set(srv.port)
     s.fields[C_USER].set(srv.user)
+    s.fields[C_ALIAS].set(srv.alias)
     s.form = srv.clone()
     s.form_error = ""
     s.forget_test()
+    s.from_lists = s.dialog == .Lists
     s.dialog = .Server
 }
 
@@ -1051,6 +1261,7 @@ priv fn State.collect(mut s: State) -> bool {
     s.form.name = s.fields[C_NAME].value.trim().clone()
     if s.form.name.len() == 0 { s.form.name = s.form.host.clone() }
     s.form.port = s.fields[C_PORT].value.trim().clone()
+    s.form.alias = s.fields[C_ALIAS].value.trim().clone()
     s.form.user = if s.form.windows { "" } else { s.fields[C_USER].value.trim().clone() }
     s.form_error = if s.form.host.len() == 0 { s.lang.tr("The address is missing.", "Falta la dirección.") } else { s.form.problem(s.lang) }
     s.form_error.len() == 0
@@ -1083,9 +1294,10 @@ priv fn State.test_server(mut s: State, m: bmsql.worker.Desk) needs { bmsql.cred
     m.ask(.ListDbs { servers: [bmsql.worker.Query { server: TEST + s.test_count, engine: f.engine, conn_str }] })
 }
 
-priv fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+priv fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
     if !s.collect() { return }
     let f = s.form.clone()
+    if f.id != 0 { let held = s.held_by(f.id); if held.len() > 0 { s.form_error = held; return } }
     // A saved password is only valid for the same user on the same server.
     let other = f.id == 0
     if s.cfg.server(f.id) is .Some(x) { other = x.login() != f.login() }
@@ -1102,13 +1314,18 @@ priv fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs
     s.change()
     s.locate()
     s.save()
-    s.dialog = .Lists
+    if other { s.forget_server(m, f.id) }
+    // It was allowed for the server as it was, perhaps in another environment.
+    for i in 0..s.x.queries.len() { if s.x.queries[i].server == f.id { s.x.queries[i].writes = false } }
+    if s.from_lists { s.dialog = .Lists } else { s.dialog = .NoneOpen }
     if other || f.windows { bmsql.credentials.delete(f.id) }
     // The password that was just tested is kept, so it isn't asked for twice.
     if !f.windows && s.test_login == f.login() && !s.test_denied { let _ = bmsql.credentials.copy(TEMPORARY, f.id) }
     s.forget_test()
     if !f.windows && bmsql.credentials.read(f.id) is .None { let _ = bmsql.credentials.ask(f.id, f.user, f.name, s.lang) }
-    s.list_dbs(m, .Some(f.id))
+    if s.from_lists { s.list_dbs(m, .Some(f.id)); return }
+    // From the explorer, the new server is the one looked at.
+    if s.x.list is .None { s.explore(m, .Server(f.id)) } else { s.sync_hosts(); s.look(m, false) }
 }
 
 // ---- Input
@@ -1126,7 +1343,9 @@ pub fn open(dir: str, history_dir: str, lang: bmsql.lang.Lang) -> State needs { 
         s.ledger_broken = true
         problems.push(lang.tr("$reason. There's no way to know which scripts were already run.", "$reason. No se puede saber qué scripts ya se ejecutaron."))
     } }
+    for x in s.open_aside() { problems.push(x.clone()) }
     s.dark = bmsql.system.dark()
+    s.restore_tabs()
     s.reread(true)
     s.change()
     s.locate()
@@ -1146,7 +1365,9 @@ priv fn frozen(m: Msg) -> bool {
 
 pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api, bmsql.system.Api } {
-    if s.running && frozen(msg) { return }
+    // The queries of the explorer go on during a run.
+    let typing = match msg { .Type { .. } | .Suggested(_) => !(s.query() is .None), .OverwriteYes => !(s.query() is .None), _ => false }
+    if s.running && frozen(msg) && !typing { return }
     if s.unsettled { match msg { .KeyPress { .. } | .Type { .. } | .Suggested(_) | .Click { .. } | .Drag { .. } | .Release | .Scroll { .. } | .ScrollTo { .. } | .SideTo { .. } | .Grab(_) | .EditorFocus(_) | .Tick => {}, _ => s.settle() } }
     match msg { .Tick | .Window { .. } | .Idle(_) | .Scroll { .. } | .ScrollTo { .. } | .Field { .. } | .EditorFocus(_) | .Grab(_) => {}, _ => s.menu = .NoneOpen }
     match msg {
@@ -1159,7 +1380,18 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
     }
     let li = s.cfg.list
     match move msg {
-        .Tick => s.receive(m)
+        .Tick => {
+            s.receive(m)
+            s.take_parts(m)
+            s.leave_on(m, mut cmds)
+            s.take_looks(m, mut cmds)
+            if s.take_answers(m) {
+                if picks_database(s.menu) { s.list_picks() }
+                // The names that were being waited for arrived.
+                s.go_on_moving(m)
+                if s.suggest_later { let asked = s.suggest_asked; s.suggest(m, asked) }
+            }
+        }
         .Window { focused_now, width, height } => {
             let other = s.width != width
             s.width = width
@@ -1170,21 +1402,37 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
                 if !s.running { s.reread(false) }
             }
         }
-        .AskClose => { if s.running { s.dialog = .Closing } else { cmds.quit() } }
+        .AskClose => s.leave_all(m, mut cmds)
         .CloseAnyway => { m.channel.stop(); cmds.quit() }
         .Close => match s.dialog {
             // Closing this question is the safe answer.
             .Differ => { m.channel.answer(false); s.dialog = .NoneOpen }
-            .Server => { s.forget_test(); s.form_error = ""; s.dialog = .Lists }
+            .Server => { s.forget_test(); s.form_error = ""; s.dialog = if s.from_lists { .Lists } else { .NoneOpen } }
             .Details => s.dialog = .History
+            .Undecided => { s.x.leaving = .None; s.dialog = .NoneOpen }
             _ => { s.form_error = ""; s.pending = .Nothing; s.dialog = .NoneOpen }
         }
-        .Menu(x) => s.menu = x
+        .Menu(x) => {
+            s.menu = x
+            s.scroll[R_MENU] = 0.0
+            if picks_database(x) {
+                s.fields[C_PICK].set("")
+                s.scroll[R_PICK] = 0.0
+                s.sync_hosts()
+                for h in 0..s.x.hosts.len() { s.read_server(m, h, false) }
+                s.list_picks()
+            }
+        }
         .Field { which, change } => {
             let _ = s.fields[which].apply_change(change)
             s.form_error = ""
             if which == C_SEARCH { s.scroll[R_DBS] = 0.0 }
             if which == C_TREE { s.scroll[R_TREE] = 0.0 }
+            if which == C_OBJECT { let k = s.object_key(); s.list_objects(k) }
+            if which == C_EXPLORE { s.scroll[R_EXPLORE] = 0.0; s.arrange() }
+            if which == C_PAST { s.scroll[R_PAST] = 0.0; s.search_past() }
+            if which == C_FILES { s.picker.wanted = []; s.find_files() }
+            if which == C_PICK { s.scroll[R_PICK] = 0.0; s.list_picks() }
             if which == C_LIST {
                 let n = s.fields[C_LIST].value.trim()
                 if n.len() > 0 && n != s.cfg.lists[s.edited_list].name { s.cfg.lists[s.edited_list].name = n.clone(); if s.edited_list == li { s.touched() } else { s.save() } }
@@ -1197,11 +1445,15 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .ScrollTo { what, y } => s.scroll[what] = std.num.max(y, 0.0)
         .Grab(x) => s.grab = x
         .SideTo { what, x } => s.side[what] = std.num.min(std.num.max(x, 0.0), 20000.0)
-        .EditorFocus(yes) => s.focus = yes
+        .EditorFocus(yes) => {
+            s.focus = yes
+            // By the time the user types, the names are there.
+            if yes && !(s.query() is .None) { let spot = s.editing_spot(); let _ = s.learn(m, spot, false) }
+        }
         .Measure { what, d } => {
             if what == 0 { s.cfg.left_w = clamp(s.grab + d, 180.0, s.width * 0.4) }
             if what == 1 { s.cfg.right = clamp(s.grab - d, 300.0, s.width * 0.45) }
-            if what == 2 { s.cfg.bottom_h = clamp(s.grab - d, 120.0, s.height - 330.0) }
+            if what == 2 { s.cfg.bottom_h = clamp(s.grab - d, 120.0, s.height - NAV_H - 330.0) }
             // Saved with the next change or on close.
         }
 
@@ -1237,7 +1489,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .Execute => { if s.can_execute() { s.accepted = false; s.dialog = .Confirm } }
         .Accept => s.accepted = !s.accepted
         .Confirmed => {
-            if s.can_execute() && (s.accepted || s.cfg.lists[li].environment != .Production) {
+            if s.can_execute() && (s.accepted || s.cfg.environment(s.cfg.lists[li]) != .Some(.Production)) {
                 s.dialog = .NoneOpen
                 s.launch(m, if s.cfg.all { .All } else { .PerDb }, "")
             }
@@ -1252,7 +1504,8 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .HistoryFolder => { if !bmsql.system.reveal("${s.history_dir}\\${s.history[s.viewed_history].id}.details.json") { s.form_error = s.lang.tr("Couldn't open the folder.", "No se pudo abrir la carpeta.") } }
 
         .New => s.new_script()
-        .Add => s.add()
+        .Add => s.choose_files(m, true, mut cmds)
+        .Files(x) => s.picking(m, move x, mut cmds)
         .MoveScript(bottom_h) => {
             let other = if bottom_h { s.sel + 1 } else if s.sel > 0 { s.sel - 1 } else { s.scripts.len() }
             if s.sel < s.scripts.len() && other < s.scripts.len() {
@@ -1285,7 +1538,11 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             else { s.launch(m, .Validate, t) }
         }
         .SaveScript => s.save_script(false)
-        .OverwriteYes => { s.dialog = .NoneOpen; s.save_script(true) }
+        .OverwriteYes => {
+            s.dialog = .NoneOpen
+            let seen = s.query()
+            if seen is .Some(q) { let _ = s.save_query(q, false, true) } else { s.save_script(true) }
+        }
         .UseFile => {
             if s.sel < s.cfg.files.len() {
                 let exists = try { let _ = bmsql.file.read(s.cfg.files[s.sel].path, s.lang)?; true } catch { bmsql.file.Error.Failed { reason } => { s.notify(s.lang.tr("Use the file", "Usar el archivo"), [reason]); false } }
@@ -1302,18 +1559,18 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .Repeat => { if s.sel < s.cfg.files.len() { s.cfg.files[s.sel].repeat_run = !s.cfg.files[s.sel].repeat_run; s.change(); s.touched() } }
 
         .KeyPress { key, shift, ctrl, frame } => {
-            if s.suggestion_key(key, shift, ctrl, mut cmds) { return }
+            if s.suggestion_key(m, key, shift, ctrl, mut cmds) { return }
             if key == .Space && ctrl { s.suggest(m, true); return }
             let was_open = s.suggested.len() > 0
             s.forget_suggestions()
             s.key_press(key, shift, ctrl, frame, mut cmds)
-            if was_open && key == .Backspace { s.suggest(m, false) }
+            if (was_open && key == .Backspace) || (key == .Space && !shift) { s.suggest(m, false) }
         }
-        .Type { text, frame } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.write_text(text); s.edited(mut cmds); s.show_cursor(frame); s.suggest(m, false) } }
-        .Suggested(i) => s.accept_suggestion(i, mut cmds)
-        .Click { row, cell, clicks, extend } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.click(row, cell, clicks, extend); s.pressed = clicks == 1 } }
+        .Type { text, frame } => { if s.writing() is .None { return }; s.edit { mut e => e.write_text(text) }; s.edited(mut cmds); s.show_cursor(frame); s.suggest(m, false) }
+        .Suggested(i) => s.accept_suggestion(m, i, mut cmds)
+        .Click { row, cell, clicks, extend } => { s.edit { mut e => e.click(row, cell, clicks, extend) }; s.pressed = clicks == 1 }
         .Release => s.pressed = false
-        .Drag { row, cell, frame } => { if s.sel < s.scripts.len() { s.scripts[s.sel].editor.click(row, cell, 1u32, true); s.show_cursor(frame) } }
+        .Drag { row, cell, frame } => { s.edit { mut e => e.click(row, cell, 1u32, true) }; s.show_cursor(frame) }
         .Idle(n) => { if n == s.typing { s.save() } }
 
         .Check => { if s.selected_dbs() > 0 { s.launch(m, .Check, "") } }
@@ -1344,8 +1601,39 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             }
         }
 
-        .Compare => { if s.selected_dbs() > 1 { s.compare(m) } }
-        .CompareWith(i) => { s.reference = i; s.list_changes() }
+        .Compare => { if s.selected_dbs() > 1 { s.go_to(m, .Compare); s.compare(m) } }
+        .CompareSpot(spot) => {
+            s.end_comparison()
+            s.go_to(m, .Compare)
+            s.pick(m, spot, true)
+        }
+        .CompareReference(spot) => s.pick(m, spot, true)
+        .CompareOther(spot) => s.pick(m, spot, false)
+        .CompareClear => s.end_comparison()
+        .ObjectKind(k) => { let x = s.object_key(); s.object_kind = k; s.list_objects(x) }
+        .Ignoring(i) => { let k = s.object_key(); s.cfg.ignore = i; s.save(); s.compare_all(); s.list_objects(k) }
+        .ObjectSelect(k) => { s.object = k; s.show_object() }
+        .ObjectMove(down) => {
+            let last = NONE
+            let passed = false
+            for r in s.listed { if r is .Object(k) {
+                if down && passed { last = k; break }
+                if k == s.object { if !down { break }; passed = true } else if !down { last = k }
+            } }
+            if last != NONE { s.object = last; s.show_object() }
+        }
+        .NextDifference(forward) => {
+            // After the last one comes the first.
+            let n = s.sides.blocks.len()
+            if n > 0 { s.block = (s.block + (if forward { 1 } else { n - 1 })) % n; s.show_difference() }
+        }
+        .CompareCopy => s.copied = bmsql.system.copy_text(s.comparison_text())
+        .CompareExport => {
+            let title = s.lang.tr("Compare structures", "Comparar estructuras")
+            let path = bmsql.system.select(.Comparison, s.lang.tr("Comparison.txt", "Comparación.txt")) catch { bmsql.system.Error.Failed => { s.notify(title, [s.lang.tr("Windows couldn't open the file dialog.", "Windows no pudo abrir el cuadro de archivos.")]); return } }
+            if path.len() == 0 { return }
+            s.write_file(path, "\u{FEFF}${s.comparison_text().replace("\n", "\r\n")}", title)
+        }
 
         .RunView(i) => { if i < s.runs.len() { s.look_at(i) } }
         .RunFilter(g) => { s.filter = if s.filter == .Some(g) { .None } else { .Some(g) }; s.back_to_top(); s.rebuild() }
@@ -1398,9 +1686,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
                     if bmsql.file.name(s.cfg.files[g.file].path) == g.name {
                         s.select(g.file)
                         if x.line > 0 {
-                            s.scripts[s.sel].editor.go_to(bmsql.editor.Pos { row: x.line - 1, col: 0 }, false)
-                            // Selects the whole line.
-                            s.scripts[s.sel].editor.go_to(bmsql.editor.Pos { row: x.line - 1, col: 1_000_000 }, true)
+                            select_line(mut s.scripts[s.sel].editor, x.line)
                             s.scroll[R_SQL] = std.num.max((x.line.to_f32() - 6.0) * LINE_H, 0.0)
                         }
                     }
@@ -1427,7 +1713,6 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
                 s.save()
             }
         }
-        .ListEnvironment(k) => { s.cfg.lists[s.edited_list].environment = bmsql.config.ENVIRONMENTS[k]; if s.edited_list == li { s.touched() } else { s.save() } }
         .ListUse => { let i = s.edited_list; s.dialog = .NoneOpen; if i != li { s.cfg.list = i; s.db = 0; s.scroll[R_DBS] = 0.0; s.change(); s.locate(); s.touched() } }
         .TreeServer(id) => {
             let v = s.dbs_of(id, std.text.lower(s.fields[C_TREE].value.trim()))
@@ -1451,9 +1736,20 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             s.cfg.lists[s.edited_list].dbs = move left_over
             s.list_touched()
         }
+        .Space(x) => s.go_to(m, x)
+        .Explore(x) => {
+            let shown = x is .Page(_)
+            s.explore(m, move x)
+            // The tab of a query is for writing in it.
+            if shown && !(s.query() is .None) { cmds.focus(editor_id()) }
+        }
+        .Query(x) => s.asked(m, move x, mut cmds)
+        .Reuse(x) => s.reuse(m, move x, mut cmds)
         .ServerNew => s.edit_server(bmsql.config.Server {})
         .ServerEdit(id) => { if s.cfg.server(id) is .Some(x) { s.edit_server(x) } }
         .ServerDelete(id) => {
+            let held = s.held_by(id)
+            if held.len() > 0 { s.form_error = held; return }
             let uses: Vec<str> = []
             for l in s.cfg.lists { for b in l.dbs { if b.server == id { uses.push(l.name.clone()); break } } }
             if uses.len() > 0 { s.form_error = s.lang.tr("That server has databases in: ${std.text.join(uses, ", ")}. Remove them first.", "Ese servidor tiene bases en: ${std.text.join(uses, ", ")}. Quitalas primero."); return }
@@ -1463,9 +1759,10 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             bmsql.credentials.delete(id)
             s.save()
         }
-        .ServerPassword(id) => { if s.cfg.server(id) is .Some(x) { if bmsql.credentials.ask(id, x.user, x.name, s.lang) { s.form_error = ""; s.change(); s.list_dbs(m, .Some(id)) } } }
+        .ServerPassword(id) => { let held = s.held_by(id); if held.len() > 0 { s.form_error = held; return }; if s.cfg.server(id) is .Some(x) { if bmsql.credentials.ask(id, x.user, x.name, s.lang) { s.form_error = ""; s.change(); s.forget_server(m, id); s.list_dbs(m, .Some(id)) } } }
         .ServerEngine(i) => { s.form.engine = bmsql.sql.ENGINES[i]; if i > 0 { s.form.windows = false } }
         .ServerAccess(windows) => s.form.windows = windows
+        .ServerEnvironment(k) => s.form.environment = bmsql.config.ENVIRONMENTS[k]
         .ServerTrust => s.form.trust = !s.form.trust
         .ServerTest => s.test_server(m)
         .ServerSave => s.save_server(m)

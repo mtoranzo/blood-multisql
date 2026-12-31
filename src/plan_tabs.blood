@@ -1,0 +1,141 @@
+/// Drawing of the execution plan.
+namespace bmsql.window
+
+const PLAN_BAR: f32 = 38.0
+const PLAN_ROW: f32 = 24.0
+const COPY_W: f32 = 130.0
+
+/// A line of the plans: only the ones that are seen are drawn. `from..to` are the bytes of a text that takes several.
+@derive(Copy, Eq) enum PlanLine { Gap, Head(u64), Titles, Step { plan: u64, step: u64 }, Note { plan: u64, note: u64, from: u64, to: u64 }, Problem { plan: u64, from: u64, to: u64 } }
+
+/// Lines of the plans, in a width of `w`.
+fn plan_lines(plans: Vec<bmsql.plan.Plan>, w: f32) -> Vec<PlanLine> {
+    let out: Vec<PlanLine> = []
+    let letters = std.num.max((w - 44.0) / 6.8, 20.0).to_u64()
+    for i in 0..plans.len() {
+        let p = plans[i]
+        if i > 0 { out.push(.Gap) }
+        if plans.len() > 1 { out.push(.Head(i)) }
+        if p.problem.len() > 0 { for r in wrap_text(p.problem, letters) { out.push(.Problem { plan: i, from: r.0, to: r.1 }) }; continue }
+        out.push(.Titles)
+        for k in 0..p.steps.len() { out.push(.Step { plan: i, step: k }) }
+        for k in 0..p.notes.len() {
+            let room = if p.notes[k].copy.len() > 0 { std.num.max((w - 44.0 - COPY_W) / 6.8, 20.0).to_u64() } else { letters }
+            for r in wrap_text(p.notes[k].text, room) { out.push(.Note { plan: i, note: k, from: r.0, to: r.1 }) }
+        }
+    }
+    out
+}
+
+/// The tree of operations, for the button that asks for the plan.
+fn branches(mut v: ui.View<Msg>, ink: ui.Color) {
+    v.canvas_static("p", ui.Size.new(16.0, 16.0)) { mut c =>
+        for b in [(1.5f32, 6.0f32), (10.5, 1.8), (10.5, 10.2)] { path(mut c, [(b.0, b.1), (b.0 + 4.0, b.1), (b.0 + 4.0, b.1 + 4.0), (b.0, b.1 + 4.0), (b.0, b.1)], ink) }
+        path(mut c, [(5.5, 8.0), (8.0, 8.0)], ink)
+        path(mut c, [(10.5, 3.8), (8.0, 3.8), (8.0, 12.2), (10.5, 12.2)], ink)
+    }
+}
+
+/// Widths of the columns: rows expected, real rows, bar and percentage. Where the real rows leave little for the names, there is no bar.
+priv fn plan_columns(w: f32, real: bool) -> (f32, f32, f32, f32) { (100.0, if real { 90.0 } else { 0.0 }, if w > 640.0 { 120.0 } else if real && w < 480.0 { 0.0 } else { 60.0 }, 54.0) }
+
+fn query_plan(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, w: f32, height: f32) {
+    let asking = q.plan_ticket != 0
+    let bar = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("bar", ui.Box { h: fixed(PLAN_BAR), align: .Center, gap: 8.0, style: bar }) { mut v =>
+        let what = if asking { t.lang.tr("Reading the plan…", "Leyendo el plan…") } else if q.plans.len() == 0 { "" } else if q.plans.len() >= bmsql.plan.MOST_PLANS { t.lang.tr("Only the first ${bmsql.plan.MOST_PLANS} plans.", "Solo los primeros ${bmsql.plan.MOST_PLANS} planes.") } else if q.real { t.lang.tr("Plan of the run, with its real rows.", "Plan de la ejecución, con sus filas reales.") } else { t.lang.tr("Estimated plan: the query wasn't run.", "Plan estimado: la consulta no se ejecutó.") }
+        if what.len() > 0 { text(mut v, "what", what, t.dim); v.describe_live_polite() }
+        v.space()
+        if asking { button_of(mut v, t, "stop", t.lang.tr("Stop", "Detener"), "", "", .Plain, true, 28.0, .Query(.StopPlan)) }
+        else if s.engine_of(q.server) != .MySql { button_of(mut v, t, "real", t.lang.tr("Run with real rows", "Ejecutar con filas reales"), t.lang.tr("Runs the query, everything or the selection, and shows its plan with the real rows", "Ejecuta la consulta, todo o lo seleccionado, y muestra su plan con las filas reales"), "", .Plain, q.ticket == 0 && !(q.deal.state == .Committing || q.deal.state == .Undoing), 28.0, .Query(.RunReal)) }
+    }
+    rule(mut v, t, "rb")
+    let body = height - PLAN_BAR - 1.0
+    let used = page_problem(mut v, t, q.plan_error, w)
+    if q.plans.len() == 0 {
+        if used > 0.0 || asking { return }
+        empty_state(mut v, t, if q.ticket != 0 { s.empty_query(q) } else if s.engine_of(q.server) == .MySql { t.lang.tr("Ask for the estimated plan with Ctrl+L.", "Pedí el plan estimado con Ctrl+L.") } else { t.lang.tr("Ask for the estimated plan with Ctrl+L, or run the query to see its real rows.", "Pedí el plan estimado con Ctrl+L, o ejecutá la consulta para ver sus filas reales.") }, w)
+        return
+    }
+    let lines = plan_lines(q.plans, w)
+    scroller(mut v, t, "plan", s, R_PAGE, lines.len(), body - used, PLAN_ROW) { mut v, i =>
+        match lines[i] {
+            .Gap => v.spacer("g$i", fixed(1.0), fixed(PLAN_ROW))
+            .Head(k) => plan_head(t, mut v, i, k, q.plans[k], w)
+            .Titles => {
+                let st = v.style(ui.Style { bg: .Some(t.sub), pad: ui.Insets.xy(12.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(PLAN_ROW), align: .Center, style: st }) { mut v =>
+                    let c = plan_columns(w, q.real)
+                    cell(mut v, "o", t.lang.tr("Operation", "Operación"), operation_width(w, c), t.ink, ui.FACE_SEMIBOLD, false)
+                    cell(mut v, "e", t.lang.tr("Estimated rows", "Filas estimadas"), c.0, t.ink, ui.FACE_SEMIBOLD, true)
+                    if q.real { cell(mut v, "r", t.lang.tr("Real rows", "Filas reales"), c.1, t.ink, ui.FACE_SEMIBOLD, true) }
+                    v.spacer("s", fixed(14.0), fixed(1.0))
+                    cell(mut v, "c", t.lang.tr("Cost", "Costo"), c.2, t.ink, ui.FACE_SEMIBOLD, false)
+                }
+            }
+            .Step { plan, step } => plan_step(t, mut v, i, q.plans[plan], step, q.real, w)
+            .Note { plan, note, from, to } => {
+                let n = q.plans[plan].notes[note]
+                let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(PLAN_ROW), align: .Center, style: st }) { mut v =>
+                    text(mut v, "t", n.text[from..to], t.ink)
+                    v.space()
+                    if from == 0 && n.copy.len() > 0 { button_of(mut v, t, "copy", t.lang.tr("Copy index", "Copiar índice"), n.copy, "", .Plain, true, 22.0, .Query(.CopyIndex { plan, note })) }
+                }
+            }
+            .Problem { plan, from, to } => {
+                let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+                v.row_ix(i, ui.Box { h: fixed(PLAN_ROW), align: .Center, style: st }) { mut v => text(mut v, "t", q.plans[plan].problem[from..to], t.err) }
+            }
+        }
+    }
+}
+
+priv fn operation_width(w: f32, c: (f32, f32, f32, f32)) -> f32 { w - 24.0 - 14.0 - 14.0 - c.0 - c.1 - c.2 - c.3 }
+
+/// The number of the plan, its tables and its statement.
+priv fn plan_head(t: Theme, mut v: ui.View<Msg>, i: u64, k: u64, p: bmsql.plan.Plan, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.pane), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row_ix(i, ui.Box { h: fixed(PLAN_ROW), align: .Center, gap: 10.0, style: st }) { mut v =>
+        let name = if p.tables.len() > 0 { t.lang.tr("Plan ${k + 1}: ${p.tables}", "Plan ${k + 1}: ${p.tables}") } else { "Plan ${k + 1}" }
+        let a = std.num.min(v.measure_text(name, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 2.0, w * 0.5)
+        cell(mut v, "n", name, a, t.ink, ui.FACE_SEMIBOLD, false)
+        v.describe_heading()
+        cell(mut v, "s", glimpse(p.sql), w - 24.0 - 14.0 - 10.0 - a, t.dim, ui.FACE_REGULAR, false)
+    }
+}
+
+priv fn plan_step(t: Theme, mut v: ui.View<Msg>, i: u64, p: bmsql.plan.Plan, k: u64, real: bool, w: f32) {
+    let x = p.steps[k]
+    let worst = k == p.worst
+    let c = plan_columns(w, real)
+    let wide = operation_width(w, c)
+    // A very deep tree stops moving to the right, so that the names are always read.
+    let indent = std.num.min(x.level.to_f32() * (if w < 480.0 { 8.0 } else { 14.0 }), wide * 0.4)
+    let st = v.style(ui.Style { bg: .Some(if worst { t.sel } else { t.pane }), hover_bg: .Some(if worst { t.sel } else { t.hov }) })
+    v.col_at("f", i, ui.Box { h: fixed(PLAN_ROW), style: st }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("c", ui.Box { h: fixed(PLAN_ROW - 1.0), align: .Center, style: pad }) { mut v =>
+            v.spacer("i", fixed(indent), fixed(1.0))
+            let name = x.text(t.lang)
+            // The costliest is told with a word too, not only with its color. Where it doesn't fit, its letter and the text below tell it.
+            let mark = if worst && wide - indent > 190.0 { t.lang.tr("costliest", "más costoso") } else { "" }
+            let mark_w = if mark.len() > 0 { v.measure_text(mark, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 10.0 } else { 0.0 }
+            let room = wide - indent - mark_w
+            let f = ui.Font.sized(13.0, if worst { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            let a = std.num.min(v.measure_text(name, f) + 2.0, room)
+            cell(mut v, "o", name, a, t.ink, if worst { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, false)
+            v.spacer("g", fixed(room - a + (if mark.len() > 0 { 10.0 } else { 0.0 })), fixed(1.0))
+            if mark.len() > 0 { cell(mut v, "m", mark, mark_w - 10.0, t.warn, ui.FACE_SEMIBOLD, true) }
+            cell(mut v, "e", bmsql.plan.rows_text(x.rows, t.lang), c.0, t.ink, ui.FACE_REGULAR, true)
+            if real { cell(mut v, "r", if x.real is .Some(n) { bmsql.plan.rows_text(n, t.lang) } else { "–" }, c.1, if bmsql.plan.distance(x) >= 10.0 { t.warn } else { t.ink }, ui.FACE_REGULAR, true) }
+            v.spacer("s", fixed(14.0), fixed(1.0))
+            let fill = v.style(ui.Style { bg: .Some(if worst { t.warn } else { t.accent }), radius: 2.0 })
+            let long = std.num.min(c.2, std.num.max(x.share.to_f32() / 100.0 * c.2, if x.share > 0.0 { 1.0 } else { 0.0 }))
+            v.rect("b", ui.Box { w: fixed(long), h: fixed(8.0), style: fill })
+            v.spacer("n", fixed(c.2 - long), fixed(1.0))
+            cell(mut v, "p", bmsql.plan.percent(x.share, t.lang), c.3, t.ink, if worst { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, true)
+        }
+        rule(mut v, t, "r")
+    }
+}

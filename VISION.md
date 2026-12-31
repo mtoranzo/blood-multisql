@@ -2,9 +2,9 @@
 
 ## The problem
 
-Whoever maintains the same system for many customers has many databases with the same structure. A change has to reach all of them, in order, and it has to be known exactly where it arrived and where it didn't. Doing it by hand, one by one, is slow and leaves databases behind.
+Whoever maintains the same system for many customers has many databases with the same structure. A change has to reach all of them, in order, and it has to be known exactly where it arrived and where it didn't. Doing it by hand, one by one, is slow and leaves databases behind. And before changing anything, those databases have to be looked at: what is in them, how much they take up, when they were last backed up.
 
-Blood MultiSQL replaces Redgate SQL Multi Script for that job and adds what was missing: knowing what will happen before it happens.
+Blood MultiSQL replaces Redgate SQL Multi Script for that job and adds what was missing: knowing what will happen before it happens. Around that job, the same application explores the databases and compares their structures.
 
 ## Who it is for
 
@@ -30,7 +30,8 @@ In this order. When two of them clash, the first one wins.
 
 ## What it is not
 
-- An editor to replace SQL Server Management Studio. The editor is there to adjust a script, not to explore a database.
+- A replacement for the administration of a server: no users, permissions, jobs, backups or settings.
+- A table designer, a data editor, a debugger or a diagram tool. Exploring only reads, and so does a query unless the user allows changes in its tab.
 - A migration framework. It runs the scripts it is given; it doesn't generate them. Comparing structures shows the differences, but doesn't write the script that removes them.
 - A server or a shared service. It is one person's tool, on their PC.
 
@@ -39,7 +40,12 @@ In this order. When two of them clash, the first one wins.
 | Area | State |
 | --- | --- |
 | Validate, run, roll back, resume the pending ones | Works on SQL Server 2022 and PostgreSQL 16 |
-| Comparing results and structures, Excel, completion, time limit | Works on both |
+| Comparing results and structures, Excel, time limit | Works on both |
+| Exploring servers, databases, tables and code | Works on both |
+| Queries with their results, .sql files with the recent ones, and changing database with `USE` | Works on both |
+| Execution plans, estimated or with real rows, and sessions with who blocks whom | Works on both |
+| Changing data from a query, with automatic or manual transactions | Works on both |
+| Completion with joins by foreign key, query history and snippets | Works on both |
 | MySQL | Written, never tested against a real server |
 | Windows authentication, SQL Server before 2016 | Written, not tested |
 | Installer | Works, without a digital signature |
@@ -63,7 +69,7 @@ Before adding something, answer:
 
 1. What mistake does it prevent, or what repeated work does it remove?
 2. Can someone in a hurry misunderstand it and damage a database?
-3. Does it fit in the current window without hiding what matters?
+3. Does it fit in one of the three spaces without hiding what matters?
 4. Can it be tested without the user's databases?
 
 If the first has no clear answer, it isn't added.

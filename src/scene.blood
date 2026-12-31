@@ -1,0 +1,299 @@
+/// Reads the SQL around the cursor, even if it is half written: its statements, its subqueries and which tables each one sees.
+namespace bmsql.sql
+
+/// Piece of the text. `quoted`: it was a name between quotes or brackets, and `t` has them removed. A text is `'`.
+/// `up` is in upper case, and empty if it can't be a keyword.
+priv struct Token { t: str, up: str, start: u64, quoted: bool }
+
+const NONE: u64 = 999999999
+
+/// A pair of parentheses; the first one is the whole text. `query`: a SELECT is inside.
+/// `apart`: it doesn't see the tables outside, because it is one more table or a WITH.
+priv struct Paren { open: u64, close: u64, parent: u64, query: bool, block: u64, apart: bool = false }
+
+/// A SELECT, or another statement, without its subqueries. `select` is the piece with that word.
+priv struct Block { parent: u64, paren: u64, statement: u64, verb: str = "", select: u64 = NONE }
+
+/// Table mentioned in the text. `first..=last` are the pieces of its name and `inner` its parentheses, if it is a subquery. `named` are the columns written after its alias.
+/// `into`: it receives rows; `updated`: it is the one of UPDATE. `foreign`: a function, or a table of another database.
+priv struct Source { schema: str, table: str, alias: str, first: u64, last: u64, block: u64, inner: u64 = NONE, named: Vec<str> = [], into: bool = false, updated: bool = false, foreign: bool = false }
+
+priv struct Cte { name: str, named: Vec<str>, paren: u64, statement: u64 }
+
+/// What a clause expects where a table goes: with ON, without it, or without an alias either.
+@derive(Copy, Eq) priv enum Want { Nothing, Table, Join, Target, Function }
+
+struct Scene { ps: Vec<Token>, paren_of: Vec<u64>, block_of: Vec<u64>, parens: Vec<Paren>, blocks: Vec<Block>, sources: Vec<Source>, ctes: Vec<Cte>, want: Want = .Nothing, from: bool = false }
+
+/// Words that come after a table and aren't its alias.
+const NOT_ALIAS: [str; 18] = ["USING", "LIMIT", "OFFSET", "OUTPUT", "OPTION", "PIVOT", "UNPIVOT", "APPLY", "RETURNING", "FOR", "NATURAL", "EXCEPT", "INTERSECT", "FETCH", "TABLESAMPLE", "WINDOW", "STRAIGHT_JOIN", "PARTITION"]
+
+/// `opaque` only has something to say about these.
+priv fn may_open(b: u8) -> bool { b == '\'' || b == '"' || b == '[' || b == '`' || b == '-' || b == '/' || b == '#' || b == '$' }
+
+/// Pieces of `s[from..to]`, with their place in `s`.
+priv fn tokens(s: str, from: u64, to: u64, engine: Engine) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b <= ' ' { i += 1; continue }
+        let end = if may_open(b) { opaque(s, i, engine) } else { i }
+        if end > i {
+            if b == '[' || b == '`' || (b == '"' && engine != .MySql) { out.push(Token { t: if end > i + 1 { s[i + 1..end - 1].clone() } else { "" }, up: "", start: i, quoted: true }) }
+            else if b == '\'' || b == '"' || b == '$' { out.push(Token { t: "'", up: "", start: i, quoted: false }) }
+            i = end
+            continue
+        }
+        let j = i + 1
+        if is_word_byte(b) { while j < to && is_word_byte(s.byte(j)) { j += 1 } }
+        let word = is_word_byte(b) && j - i < 14
+        out.push(Token { t: s[i..j].clone(), up: if word { std.text.ascii_upper_str(s[i..j].clone()) } else { "" }, start: i, quoted: false })
+        i = j
+    }
+    out
+}
+
+/// The part of the text between the `;` or GO that surround `at`. None if `at` is inside a comment, a text or a quoted name.
+priv fn extent(s: str, at: u64, engine: Engine) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    let line_start = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if line_start && engine == .SqlServer && (b == 'G' || b == 'g') {
+            let end = s.find_from("\n", i) ?? s.len()
+            if go_line(s[i..end]) > 0 {
+                if i >= at { return .Some((start, i)) }
+                start = if end < at { end } else { i }
+                i = std.num.max(end, i + 1)
+                continue
+            }
+        }
+        if b > ' ' { line_start = false }
+        let end = if may_open(b) { opaque(s, i, engine) } else { i }
+        if end > i {
+            if i < at && end > at { return .None }
+            // A line comment ends at the line break, which is where the cursor is.
+            if i < at && end == at && (b == '-' || (b == '#' && engine == .MySql) || (at == s.len() && !closed(s, i, end))) { return .None }
+            i = end
+            continue
+        }
+        if b == ';' { if i >= at { return .Some((start, i)) }; start = i + 1 }
+        if b == '\n' { line_start = true }
+        i += 1
+    }
+    .Some((start, s.len()))
+}
+
+/// A text or comment that ends exactly at the end of the script may be unfinished.
+priv fn closed(s: str, i: u64, end: u64) -> bool {
+    if end < i + 2 { return false }
+    let b = s.byte(i)
+    let z = s.byte(end - 1)
+    if b == '/' { return end >= i + 4 && z == '/' && s.byte(end - 2) == '*' }
+    if b == '[' { return z == ']' }
+    z == b
+}
+
+priv fn same_name(a: str, b: str) -> bool { a == b || std.text.lower(a) == std.text.lower(b) }
+
+priv fn is_name(x: Token) -> bool { x.quoted || (is_word_byte(x.t.byte(0)) && !(x.t.byte(0) >= '0' && x.t.byte(0) <= '9')) }
+priv fn is_keyword(x: Token) -> bool { x.up.len() > 0 && one_of(x.up, KEYWORDS) }
+/// It can be the name of a table, or its alias.
+priv fn can_name(x: Token) -> bool { is_name(x) && !is_keyword(x) && !one_of(x.up, NOT_ALIAS) }
+priv fn is_mark(ps: Vec<Token>, i: u64, t: str) -> bool { i < ps.len() && !ps[i].quoted && ps[i].t == t }
+priv fn up_at(ps: Vec<Token>, i: u64) -> str { if i < ps.len() { ps[i].up.clone() } else { "" } }
+
+/// A new statement starts at piece `i`, without a `;` before it.
+priv fn starts_statement(ps: Vec<Token>, i: u64, b: Block) -> bool {
+    if b.verb == "" || i == 0 { return false }
+    let w = ps[i].up.clone()
+    let before = up_at(ps, i - 1)
+    let after = up_at(ps, i + 1)
+    match w {
+        "SELECT" => b.select != NONE || (before != "FOR" && one_of(b.verb, ["UPDATE", "DELETE", "MERGE", "EXEC", "EXECUTE", "PRINT", "SET", "DECLARE", "IF", "WHILE", "BEGIN", "RETURN", "DROP", "TRUNCATE"]))
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" => !is_mark(ps, i + 1, "(") && !is_mark(ps, i - 1, ",") && after != "JOIN" && !(b.verb == "WITH" && b.select == NONE) && !one_of(before, ["FOR", "ON", "DO", "THEN", "AFTER", "OR", "INSTEAD", "OF", "BEFORE", "KEY", "GRANT", "REVOKE", "EXPLAIN", "ANALYZE", "AS"])
+        "DECLARE" | "EXEC" | "EXECUTE" | "PRINT" | "WHILE" | "IF" | "RETURN" | "TRUNCATE" | "BEGIN" | "CREATE" | "ALTER" | "DROP" => !is_mark(ps, i + 1, "(") && !one_of(b.verb, ["CREATE", "ALTER", "DROP", "GRANT", "REVOKE"])
+        "SET" => !one_of(b.verb, ["UPDATE", "MERGE", "INSERT", "ALTER", "CREATE", "WITH"])
+        "WITH" => i + 2 < ps.len() && can_name(ps[i + 1]) && (ps[i + 2].up == "AS" || is_mark(ps, i + 2, "(")) && before != "AS"
+        _ => false
+    }
+}
+
+/// `at` is the piece where the cursor is: the scene says what goes there.
+priv fn scene(move ps: Vec<Token>, at: u64) -> Scene {
+    let n = ps.len()
+    let c = Scene { ps: move ps, paren_of: Vec.with_capacity(n), block_of: Vec.with_capacity(n), parens: [Paren { open: NONE, close: n, parent: NONE, query: true, block: 0 }], blocks: [Block { parent: NONE, paren: 0, statement: 0 }], sources: [], ctes: [] }
+    c.divide()
+    c.find_ctes()
+    c.find_sources(at)
+    c
+}
+
+/// Parentheses and blocks.
+fn Scene.divide(mut c: Scene) {
+    let now: Vec<u64> = [0]
+    let p: u64 = 0
+    let statement: u64 = 0
+    for i in 0..c.ps.len() {
+        if is_mark(c.ps, i, ")") && p != 0 {
+            c.parens[p].close = i
+            p = c.parens[p].parent
+            c.paren_of.push(p)
+            c.block_of.push(now[p])
+            continue
+        }
+        let w = c.ps[i].up.clone()
+        if c.parens[p].query && w.len() > 0 {
+            let b = now[p]
+            if p == 0 && starts_statement(c.ps, i, c.blocks[b]) {
+                statement += 1
+                now[p] = c.blocks.len()
+                c.blocks.push(Block { parent: NONE, paren: p, statement })
+            } else if one_of(w, ["UNION", "EXCEPT", "INTERSECT"]) || (w == "SELECT" && c.blocks[b].select != NONE) {
+                now[p] = c.blocks.len()
+                let parent = c.blocks[b].parent
+                c.blocks.push(Block { parent, paren: p, statement })
+            }
+            let k = now[p]
+            if c.blocks[k].verb == "" || (c.blocks[k].verb == "WITH" && one_of(w, ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"])) { c.blocks[k].verb = w.clone() }
+            if w == "SELECT" { c.blocks[k].select = i }
+        }
+        c.paren_of.push(p)
+        c.block_of.push(now[p])
+        if is_mark(c.ps, i, "(") {
+            let query = one_of(up_at(c.ps, i + 1), ["SELECT", "WITH", "VALUES"])
+            let block = now[p]
+            if query { block = c.blocks.len(); c.blocks.push(Block { parent: now[p], paren: c.parens.len(), statement }) }
+            now.push(block)
+            c.parens.push(Paren { open: i, close: c.ps.len(), parent: p, query, block })
+            p = c.parens.len() - 1
+        }
+    }
+}
+
+/// The parentheses that piece `i` opens.
+fn Scene.opened(c: Scene, i: u64) -> u64 { for k in 1..c.parens.len() { if c.parens[k].open == i { return k } }; 0 }
+
+/// Parentheses and block of what is written just before piece `i`.
+fn Scene.paren_at(c: Scene, i: u64) -> u64 { if i == 0 { 0 } else if is_mark(c.ps, i - 1, "(") { c.opened(i - 1) } else { c.paren_of[i - 1] } }
+fn Scene.block_at(c: Scene, i: u64) -> u64 { if i == 0 { 0 } else if is_mark(c.ps, i - 1, "(") { c.parens[c.opened(i - 1)].block } else { c.block_of[i - 1] } }
+
+/// Names between the parentheses that open at `i`, and the piece after them.
+fn Scene.names_in(c: Scene, i: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    if !is_mark(c.ps, i, "(") { return (out, i) }
+    let end = c.parens[c.opened(i)].close
+    for k in i + 1..std.num.min(end, c.ps.len()) { if is_name(c.ps[k]) { out.push(c.ps[k].t.clone()) } }
+    (out, std.num.min(end + 1, c.ps.len()))
+}
+
+fn Scene.find_ctes(mut c: Scene) {
+    for i in 0..c.ps.len() {
+        if c.ps[i].up != "WITH" { continue }
+        let j = i + 1
+        if up_at(c.ps, j) == "RECURSIVE" { j += 1 }
+        while j < c.ps.len() && can_name(c.ps[j]) {
+            let name = c.ps[j].t.clone()
+            let (named, k) = c.names_in(j + 1)
+            if up_at(c.ps, k) != "AS" { break }
+            k += 1
+            while one_of(up_at(c.ps, k), ["NOT", "MATERIALIZED"]) { k += 1 }
+            if !is_mark(c.ps, k, "(") { break }
+            let q = c.opened(k)
+            c.parens[q].apart = true
+            let statement = c.blocks[c.block_of[i]].statement
+            c.ctes.push(Cte { name, named: move named, paren: q, statement })
+            j = c.parens[q].close + 1
+            if !is_mark(c.ps, j, ",") { break }
+            j += 1
+        }
+    }
+}
+
+/// Alias at piece `j`, the columns named after it, and the piece that follows.
+fn Scene.alias_at(c: Scene, j: u64) -> (str, Vec<str>, u64) {
+    let k = if up_at(c.ps, j) == "AS" { j + 1 } else { j }
+    if k >= c.ps.len() { return ("", [], k) }
+    if !can_name(c.ps[k]) { return ("", [], k) }
+    let (named, _) = c.names_in(k + 1)
+    (c.ps[k].t.clone(), named, k + 1)
+}
+
+/// The table whose name starts at piece `i`, and the piece that follows. None if its name is unfinished.
+fn Scene.table_at(c: Scene, i: u64, want: Want) -> (Option<Source>, u64) {
+    let parts: Vec<str> = [c.ps[i].t.clone()]
+    let j = i + 1
+    while is_mark(c.ps, j, ".") {
+        // `base..table`
+        if is_mark(c.ps, j + 1, ".") { parts.push(""); j += 1; continue }
+        if j + 1 >= c.ps.len() { return (.None, j + 1) }
+        if !is_name(c.ps[j + 1]) || is_keyword(c.ps[j + 1]) { return (.None, j + 1) }
+        parts.push(c.ps[j + 1].t.clone())
+        j += 2
+    }
+    let m = parts.len()
+    let s = Source { schema: if m > 1 { parts[m - 2].clone() } else { "" }, table: parts[m - 1].clone(), alias: "", first: i, last: j - 1, block: c.block_of[i], into: want == .Target, foreign: m > 2 }
+    if want != .Target && is_mark(c.ps, j, "(") { s.foreign = true; j = std.num.min(c.parens[c.opened(j)].close + 1, c.ps.len()) }
+    let (alias, named, k) = c.alias_at(j)
+    if alias.len() > 0 { s.alias = alias; j = k }
+    if want != .Target { s.named = move named }
+    (.Some(move s), j)
+}
+
+fn Scene.find_sources(mut c: Scene, at: u64) {
+    let from: Vec<bool> = Vec.filled(c.parens.len(), false)
+    let want: Vec<Want> = Vec.filled(c.parens.len(), Want.Nothing)
+    let here = c.paren_at(at)
+    let seen = false
+    let i: u64 = 0
+    while i < c.ps.len() {
+        if i >= at && !seen { seen = true; c.want = want[here]; c.from = from[here] }
+        let p = c.paren_of[i]
+        let before = if i > 0 { up_at(c.ps, i - 1) } else { "" }
+        if is_mark(c.ps, i, "(") && want[p] != .Nothing && before != "TOP" {
+            let q = c.opened(i)
+            if c.parens[q].query {
+                c.parens[q].apart = want[p] != .Function && before != "LATERAL"
+                let (alias, named, _) = c.alias_at(c.parens[q].close + 1)
+                let block = c.block_of[i]
+                if want[p] != .Target { c.sources.push(Source { schema: "", table: "", alias, first: i, last: i, block, inner: q, named: move named }) }
+            } else if want[p] != .Target { want[q] = want[p]; from[q] = true }
+            want[p] = .Nothing
+            i += 1
+            continue
+        }
+        if is_mark(c.ps, i, ",") { if from[p] && want[p] == .Nothing { want[p] = .Table }; i += 1; continue }
+        match c.ps[i].up {
+            "FROM" => {
+                // `EXTRACT(year FROM x)` and `IS DISTINCT FROM` aren't followed by a table.
+                let clause = c.parens[p].query || c.parens[p].open == 0 || !one_of(up_at(c.ps, c.parens[p].open - 1), ["EXTRACT", "SUBSTRING", "TRIM", "OVERLAY"])
+                if clause && before != "DISTINCT" { from[p] = true; want[p] = if before == "DELETE" { .Target } else { .Table } }
+            }
+            "JOIN" | "STRAIGHT_JOIN" => { from[p] = true; want[p] = if before == "CROSS" || before == "NATURAL" { .Table } else { .Join } }
+            "APPLY" => { from[p] = true; want[p] = .Function }
+            "USING" => { if !is_mark(c.ps, i + 1, "(") || one_of(up_at(c.ps, i + 2), ["SELECT", "WITH", "VALUES"]) { from[p] = true; want[p] = .Table } }
+            "INTO" => { from[p] = false; want[p] = .Target }
+            "UPDATE" => { if !one_of(before, ["FOR", "ON", "DO", "KEY", "THEN", "AFTER", "OR", "OF", "BEFORE"]) { from[p] = false; want[p] = .Target } }
+            "MERGE" => { if up_at(c.ps, i + 1) != "INTO" && up_at(c.ps, i + 1) != "JOIN" { want[p] = .Target } }
+            "TABLE" | "VIEW" => want[p] = if before == "CREATE" || before == "TEMPORARY" || before == "TEMP" || before == "MATERIALIZED" { .Nothing } else { .Target }
+            "WHERE" | "GROUP" | "ORDER" | "HAVING" | "SET" | "VALUES" | "SELECT" | "UNION" | "EXCEPT" | "INTERSECT" | "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "WINDOW" | "OPTION" | "RETURNING" | "WHEN" | "OUTPUT" => { from[p] = false; want[p] = .Nothing }
+            "ON" => want[p] = .Nothing
+            _ => {
+                if want[p] != .Nothing && can_name(c.ps[i]) && !one_of(c.ps[i].up, ["LATERAL", "ONLY", "PERCENT"]) {
+                    let (found, j) = c.table_at(i, want[p])
+                    if move found is .Some(s) {
+                        if s.into && c.blocks[s.block].verb == "UPDATE" { s.into = false; s.updated = true }
+                        c.sources.push(move s)
+                    }
+                    want[p] = .Nothing
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if !seen { c.want = want[here]; c.from = from[here] }
+}

@@ -26,5 +26,9 @@ test "saving keeps the file encoding" {
         }
         let ok = try { save("a.sql", "Ñandú", .En)?; read("a.sql", .En)? == "Ñandú" } catch { Error.Failed { .. } => false }
         assert ok
+        // "Save as" keeps the encoding of the file it comes from.
+        let _ = try std.sys.Fs.write_atomic("old.sql", [0xFF, 0xFE, 0x41, 0])
+        let same = try { save_like("new.sql", "ñ", "old.sql", .En)?; let b = std.sys.Fs.read("new.sql")?; b[0] == 0xFF && b[1] == 0xFE } catch { _ => false }
+        assert same
     }
 }

@@ -1,0 +1,147 @@
+/// The `USE` in a query tab: choosing the database while writing it, and moving the tab before running the rest.
+namespace bmsql.window
+
+/// A text to run that starts with a USE. `ran` is all of it, `first` the lines that the editor has before it and `times` its number of `GO n`. `want` is what it is for.
+pub struct Move { pub ran: str, pub first: u64 = 0, pub times: u64 = 1, pub want: Want = .Run, pub spot: bmsql.explore.Spot = bmsql.explore.Spot {} }
+
+/// A suggestion that was accepted, to write it once what was pending is decided. `at` is where the cursor was, and `text` what the editor had.
+pub struct Written { pub spot: bmsql.explore.Spot, pub insert: str, pub typed: u64, pub at: bmsql.editor.Pos, pub text: str }
+
+/// Offers the databases of the server, if the cursor is after a USE. False if it isn't.
+fn State.suggest_db(mut s: State, m: bmsql.worker.Desk, q: u64, text: str, at: u64, asked: bool) -> bool needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let server = s.x.queries[q].server
+    let engine = s.engine_of(server)
+    let .Some(o) = bmsql.sql.use_typed(text, at, engine) else { return false }
+    // While it runs, the tab stays where it is.
+    if s.x.queries[q].ticket != 0 || s.cfg.server(server) is .None { return true }
+    let .Some(h) = s.known_host(server) else { return true }
+    let name = s.server_name(server)
+    if !s.x.hosts[h].read || (asked && s.x.hosts[h].error.len() > 0) { s.read_server(m, h, asked) }
+    s.suggested_typed = o.bytes
+    s.scroll[R_SUGGEST] = 0.0
+    if s.x.hosts[h].ticket != 0 && !s.x.hosts[h].read {
+        s.suggest_later = true
+        s.suggest_asked = asked
+        s.suggested = [bmsql.sql.Suggestion { text: s.lang.tr("Reading the databases of $name…", "Leyendo las bases de $name…"), insert: "", detail: "", off: true }]
+    } else if !s.x.hosts[h].read {
+        if asked { s.notice = s.x.hosts[h].error.clone() }
+        s.suggested = [bmsql.sql.Suggestion { text: s.lang.tr("The databases of $name couldn't be read", "No se pudieron leer las bases de $name"), insert: "", detail: "", off: true }]
+    } else { s.suggested = bmsql.sql.databases(s.x.hosts[h], o.typed, engine, s.lang) }
+    s.suggested_sel = s.next_choice(NONE, true)
+    true
+}
+
+/// Position of a server in the explorer, which may not have been opened yet.
+priv fn State.known_host(mut s: State, server: u64) -> Option<u64> { if s.host(server) is .None { s.sync_hosts() }; s.host(server) }
+
+/// The suggestion that follows `i`, or the one before, among those that can be chosen. From NONE, the first or the last one.
+fn State.next_choice(s: State, i: u64, down: bool) -> u64 {
+    let n = s.suggested.len()
+    if n == 0 { return NONE }
+    let k = if i < n { i } else if down { n - 1 } else { 0 }
+    for _ in 0..n {
+        k = if down { if k + 1 < n { k + 1 } else { 0 } } else if k > 0 { k - 1 } else { n - 1 }
+        if !s.suggested[k].off { return k }
+    }
+    NONE
+}
+
+/// Writes the name of the chosen database and moves the tab to it, without running anything.
+fn State.write_use(mut s: State, m: bmsql.worker.Desk, q: u64, w: Written) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    // While what was pending was being decided, the user could go on writing.
+    if s.x.queries[q].text.editor.text() == w.text {
+        s.x.queries[q].text.editor.go_to(bmsql.editor.Pos { row: w.at.row, col: w.at.col - std.num.min(w.typed, w.at.col) }, false)
+        s.x.queries[q].text.editor.go_to(w.at, true)
+        s.x.queries[q].text.editor.write_text(w.insert)
+        s.x.queries[q].typed = true
+        s.settle_query(q)
+    }
+    if w.spot != s.x.queries[q].spot() { s.use_db(m, q, w.spot) } else { s.save() }
+}
+
+/// Moves the tab to the database of the USE that starts the text, and runs the rest there. `again`: the databases of the server have just been read.
+fn State.run_moving(mut s: State, m: bmsql.worker.Desk, q: u64, move x: Move, again: bool) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let spot = s.x.queries[q].spot()
+    let engine = s.engine_of(spot.server)
+    let (name, rest) = match bmsql.sql.lead(x.ran, engine) {
+        .To { name, rest } => (name.clone(), rest.clone())
+        .Nameless { line } => { s.refuse_run(q, x.want, s.lang.tr("Write the name of the database after USE.", "Escribí el nombre de la base después de USE."), x.first + line); return }
+        .Nothing => return
+    }
+    let line = x.first + 1
+    if s.not_run(q, rest, x.first, engine, x.want) { return }
+    if s.cfg.server(spot.server) is .None { s.refuse_run(q, x.want, s.lang.tr("Choose a database for the query.", "Elegí una base para la consulta."), 0); return }
+    if name != spot.db {
+        let .Some(h) = s.known_host(spot.server) else { return }
+        let server = s.server_name(spot.server)
+        let found = if s.x.hosts[h].read { bmsql.sql.seek(s.x.hosts[h], name, engine) } else { bmsql.sql.Found.Missing }
+        match found {
+            .There(n) => name = n.clone()
+            .Closed(why) => { let t = why.text(s.lang); s.refuse_run(q, x.want, s.lang.tr("$name can't be used on $server: $t.", "No se puede usar $name en $server: $t."), line); return }
+            .Own => { s.refuse_run(q, x.want, s.lang.tr("$name is one of the server's own databases: this application doesn't open them.", "$name es una de las bases propias del servidor: esta aplicación no las abre."), line); return }
+            .Missing => {
+                // It may have been created after the list was read.
+                if !again { s.read_server(m, h, true) }
+                if s.x.hosts[h].ticket != 0 {
+                    s.clear_run(q)
+                    s.x.queries[q].note = s.lang.tr("Looking for $name on $server…", "Buscando $name en $server…")
+                    s.x.queries[q].awaited = .Some(move x)
+                } else if s.x.hosts[h].error.len() > 0 { let e = s.x.hosts[h].error.clone(); s.refuse_run(q, x.want, e, 0) }
+                else { s.refuse_run(q, x.want, s.lang.tr("There is no database $name on $server.", "No existe la base $name en $server."), line) }
+                return
+            }
+        }
+    }
+    x.spot = bmsql.explore.Spot { server: spot.server, db: move name }
+    if x.spot != spot { if s.hold(m, q, .Move(x.clone())) { return } }
+    s.move_and_run(m, q, x)
+}
+
+/// What was pending is already decided: goes to the database and runs what follows the USE.
+fn State.move_and_run(mut s: State, m: bmsql.worker.Desk, q: u64, x: Move) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if x.spot != s.x.queries[q].spot() { s.use_db(m, q, x.spot) }
+    let engine = s.engine_of(x.spot.server)
+    let .To { rest, .. } = bmsql.sql.lead(x.ran, engine) else { return }
+    let ps = if s.x.queries[q].writes { bmsql.sql.change_pieces(rest, engine) } else { bmsql.sql.pieces(rest, engine) }
+    if x.want == .Estimate { ps = bmsql.sql.pieces(rest, engine) }
+    for i in 0..ps.len() { ps[i].line += x.first; ps[i].times *= x.times }
+    let empty = true
+    for p in ps { if bmsql.sql.says_something(p.sql, engine) { empty = false } }
+    if empty {
+        s.clear_run(q)
+        let db = x.spot.db.clone()
+        s.x.queries[q].note = s.lang.tr("The query is now on $db", "La consulta ahora está en $db")
+        return
+    }
+    if x.want == .Estimate { s.send_estimate(m, q, move ps) } else { s.send_pieces(m, q, move ps, x.ran, x.want == .Real) }
+}
+
+/// Goes on with the runs that were waiting for the databases of their server.
+fn State.go_on_moving(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    for q in 0..s.x.queries.len() {
+        let .Some(x) = s.x.queries[q].awaited.clone() else { continue }
+        if s.host(s.x.queries[q].server) is .Some(h) { if s.x.hosts[h].ticket != 0 { continue } }
+        s.clear_run(q)
+        s.run_moving(m, q, move x, true)
+    }
+}
+
+/// Another USE after the first one would run on a database that the tab doesn't show. True if it says so instead of running.
+fn State.not_run(mut s: State, q: u64, sql: str, first: u64, engine: bmsql.sql.Engine, want: Want) -> bool {
+    let .Some(l) = bmsql.sql.use_line(sql, engine) else { return false }
+    let n = first + l
+    let why = s.use_text()
+    s.refuse_run(q, want, s.lang.tr("Not run. $why Line $n has one.", "No se ejecutó. $why Hay uno en la línea $n."), n)
+    true
+}
+
+fn State.use_text(s: State) -> str { s.lang.tr("USE can only go at the beginning.", "USE solo puede ir al principio.") }
+
+/// Leaves the tab with the reason why nothing was sent. `line` 0 is none.
+fn State.refuse_run(mut s: State, q: u64, want: Want, why: str, line: u64) {
+    if want == .Estimate { s.x.queries[q].note = ""; s.x.queries[q].plan_error = why.clone(); s.show_output(q, 2); return }
+    s.clear_run(q)
+    s.show_output(q, 0)
+    s.x.queries[q].problem = why.clone()
+    s.x.queries[q].line = line
+}

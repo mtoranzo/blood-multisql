@@ -1,0 +1,20 @@
+namespace bmsql.window
+
+test "the keys skip the databases that can't be chosen" {
+    let s = state()
+    assert s.next_choice(NONE, true) == NONE
+    for x in ["a", "(b)", "c", "(d)"] { s.suggested.push(bmsql.sql.Suggestion { text: x.clone(), insert: "", detail: "", off: x.starts_with("(") }) }
+    assert s.next_choice(NONE, true) == 0 && s.next_choice(0, true) == 2 && s.next_choice(2, true) == 0 && s.next_choice(NONE, false) == 2 && s.next_choice(0, false) == 2
+    for i in 0..4u64 { s.suggested[i].off = true }
+    assert s.next_choice(NONE, true) == NONE && s.next_choice(1, false) == NONE
+}
+
+test "another USE says its line, and leaves nothing to run" {
+    let (s, q) = with_query()
+    assert !s.not_run(q, "SELECT 1 OPTION (USE HINT('X'))", 0, .SqlServer, .Run) && s.x.queries[q].problem == ""
+    // The selection started on the sixth line.
+    assert s.not_run(q, "SELECT 1\nGO\nUSE stock", 5, .SqlServer, .Run) && s.x.queries[q].line == 8
+    assert s.x.queries[q].problem == "Not run. USE can only go at the beginning. Line 8 has one." && s.x.queries[q].db == "sales"
+    s.lang = .Es
+    assert s.not_run(q, "SELECT 1;\nUSE stock", 0, .Postgres, .Run) && s.x.queries[q].problem == "No se ejecutó. USE solo puede ir al principio. Hay uno en la línea 2."
+}

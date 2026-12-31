@@ -1,0 +1,269 @@
+/// Changing data from a query tab: who allows it, what is pending, and what is asked before leaving it.
+/// `bmsql.transaction` says where the transaction is; the window never commits anything that the user didn't ask for.
+namespace bmsql.window
+
+/// What was about to be done when something was pending in the tab.
+pub enum After { ClosePage, Use(bmsql.explore.Spot), Write(Written), Move(Move), ReadOnly, Manual(bool), Quit }
+
+/// `query` is the `id` of the one that is asked about, and `choice` whether to commit or to roll back; `None` until the user says it.
+pub struct Leaving { pub query: u64, pub after: After, pub choice: Option<bool> = .None }
+
+fn Query.pending(q: Query) -> bool { q.deal.state.pending() }
+
+/// It has something pending, or a run that may leave it.
+fn Query.changing(q: Query) -> bool { q.pending() || (q.writes && q.ticket != 0) }
+
+fn State.query_by(s: State, id: u64) -> Option<u64> { for i in 0..s.x.queries.len() { if s.x.queries[i].id == id { return .Some(i) } }; .None }
+
+/// Something is pending in some tab: the countdown has to be seen.
+pub fn State.undecided(s: State) -> bool { for q in s.x.queries { if q.pending() { return true } }; false }
+
+/// The pending tab that isn't being seen and has the least time left, and how many there are.
+fn State.elsewhere(s: State) -> Option<(u64, u64)> {
+    let seen = s.query()
+    let best: Option<u64> = .None
+    let n: u64 = 0
+    for i in 0..s.x.queries.len() {
+        if !s.x.queries[i].pending() || seen == .Some(i) { continue }
+        n += 1
+        if best is .Some(b) { if s.x.queries[i].deal.until < s.x.queries[b].deal.until { best = .Some(i) } } else { best = .Some(i) }
+    }
+    if best is .Some(b) { .Some((b, n)) } else { .None }
+}
+
+/// The query of a server that has something pending: until it is decided, that server isn't changed.
+fn State.held_by(s: State, server: u64) -> str {
+    for q in s.x.queries { if q.server == server && q.changing() { let name = q.title(); return s.lang.tr("$name has changes that aren't committed on this server. Commit them or roll them back first.", "$name tiene cambios sin confirmar en este servidor. Confirmalos o volvé atrás primero.") } }
+    ""
+}
+
+/// Goes to the tab of a query.
+fn State.show_query(mut s: State, m: bmsql.worker.Desk, id: u64) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.cfg.space != .Explore { s.go_to(m, .Explore) }
+    for i in 0..s.x.pages.len() { if s.x.pages[i].kind == .Query && s.x.pages[i].query == id && i != s.x.page { s.view_page(m, i); return } }
+}
+
+/// Asks first if the tab has something pending. True if it has to wait for the answer.
+fn State.hold(mut s: State, m: bmsql.worker.Desk, q: u64, move after: After) -> bool needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if !s.x.queries[q].changing() { return false }
+    let id = s.x.queries[q].id
+    // What is asked is about what is seen.
+    s.show_query(m, id)
+    s.x.leaving = .Some(Leaving { query: id, after: move after })
+    s.dialog = .Undecided
+    true
+}
+
+/// Closes the application, after asking about what is pending and about what isn't saved.
+fn State.leave_all(mut s: State, m: bmsql.worker.Desk, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    for q in 0..s.x.queries.len() { if s.hold(m, q, .Quit) { return } }
+    if s.unsaved_queries().len() > 0 { s.x.closing = NONE; s.dialog = .SaveQuery } else if s.running { s.dialog = .Closing } else { cmds.quit() }
+}
+
+/// Another database: what was allowed was for the previous one.
+fn State.use_db(mut s: State, m: bmsql.worker.Desk, q: u64, spot: bmsql.explore.Spot) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.x.queries[q].server != spot.server || s.x.queries[q].db != spot.db { s.x.queries[q].writes = false }
+    s.x.queries[q].server = spot.server
+    s.x.queries[q].db = spot.db.clone()
+    if s.x.queries[q].path.len() > 0 { let p = s.x.queries[q].path.clone(); bmsql.recent.move_to(mut s.cfg.scripts, p, spot.server, spot.db) }
+    // They were of the other database.
+    s.clear_run(q)
+    s.forget_plan(m, q)
+    s.x.queries[q].deal = bmsql.querier.Change { state: .None }
+    let _ = s.learn(m, spot, false)
+    s.x.queries[q].text.lines = bmsql.sql.colorize(s.x.queries[q].text.sql, s.engine_of(spot.server))
+    s.save()
+}
+
+fn State.allow(mut s: State, q: u64) {
+    s.x.queries[q].writes = true
+    s.x.queries[q].refused = ""
+    s.x.queries[q].line = 0
+}
+
+/// Commits what a tab has pending, or rolls it back.
+fn State.settle_tab(mut s: State, m: bmsql.worker.Desk, q: u64, commits: bool) {
+    let x = s.x.queries[q]
+    if x.ticket != 0 { return }
+    let .Some(to) = bmsql.transaction.next(x.deal.state, if commits { .CommitSent } else { .UndoSent }) else { return }
+    s.x.tickets += 1
+    m.queries.ask(bmsql.reader.Job { id: s.x.tickets, server: x.server, engine: s.engine_of(x.server), conn_str: "", what: .Settle { tab: x.id, commits }, limit_s: 0 })
+    s.x.queries[q].deal.state = to
+}
+
+/// Puts in the tab, in its messages and in the history what became of its transaction.
+fn State.settled(mut s: State, m: bmsql.worker.Desk, q: u64, change: bmsql.querier.Change, error: str, h: str) needs { std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.x.queries[q].deal = change.clone()
+    s.x.queries[q].problem = error.clone()
+    s.x.queries[q].line = 0
+    s.x.queries[q].note = s.good_news(s.x.queries[q])
+    let t = s.fate_text(s.x.queries[q])
+    if error.len() > 0 { s.x.queries[q].messages.push("$h ${bmsql.run.flat(error)}") }
+    if t.len() > 0 { s.x.queries[q].messages.push("$h $t") }
+    s.note_fate(m, s.x.queries[q].id, change.state)
+    if change.state == .Committed { s.show_change(m, q) }
+}
+
+/// Reads again what the explorer shows of the database that changed.
+fn State.show_change(mut s: State, m: bmsql.worker.Desk, q: u64) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    let spot = s.x.queries[q].spot()
+    if s.x.queries[q].deal.structure { s.refresh(m, spot); return }
+    if s.place(spot) is .Some(p) { if p.contents is .None { return } } else { return }
+    s.read_db(m, spot, true)
+    for i in 0..s.x.pages.len() {
+        let x = s.x.pages[i]
+        if x.kind == .Object && x.spot.server == spot.server && x.spot.db == spot.db && !(x.table is .None) { s.read_rows(m, i) }
+    }
+}
+
+/// Goes on with what was waiting, if it ended as the user asked. If not, the tab stays, with what happened.
+fn State.leave_on(mut s: State, m: bmsql.worker.Desk, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let .Some(l) = s.x.leaving.clone() else { return }
+    let at = s.query_by(l.query)
+    let .Some(q) = at else { s.x.leaving = .None; return }
+    if s.x.queries[q].ticket != 0 { return }
+    let state = s.x.queries[q].deal.state
+    if state.pending() { if l.choice is .Some(commits) { s.settle_tab(m, q, commits) }; return }
+    s.x.leaving = .None
+    if s.dialog == .Undecided { s.dialog = .NoneOpen }
+    let done = match l.choice { .None => false, .Some(commits) => if commits { state == .Committed } else { state != .Committed && state != .Unknown } }
+    if !done { return }
+    match l.after {
+        .ClosePage => for i in 0..s.x.pages.len() { if s.x.pages[i].kind == .Query && s.x.pages[i].query == l.query { s.explore(m, .PageClose(i)); return } }
+        .Use(spot) => s.use_db(m, q, spot)
+        .Write(w) => s.write_use(m, q, w)
+        .Move(x) => s.move_and_run(m, q, x)
+        .ReadOnly => s.x.queries[q].writes = false
+        .Manual(yes) => { s.x.queries[q].manual = yes; s.save() }
+        .Quit => s.leave_all(m, mut cmds)
+    }
+}
+
+/// The user answered what to do with what was pending.
+fn State.decide(mut s: State, m: bmsql.worker.Desk, commits: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.dialog = .NoneOpen
+    let .Some(l) = s.x.leaving.clone() else { return }
+    l.choice = .Some(commits)
+    let at = s.query_by(l.query)
+    s.x.leaving = .Some(move l)
+    if at is .Some(q) { if s.x.queries[q].ticket != 0 && !commits { s.stop_query(m, q) } }
+    s.leave_on(m, mut cmds)
+}
+
+// ---- Texts
+
+/// "3 rows affected in total".
+fn State.count_words(s: State, c: bmsql.sql.Count) -> str {
+    match c {
+        .Silent => s.lang.tr("The server didn't report how many rows.", "El servidor no informó cuántas filas.")
+        .Nothing => ""
+        _ => { let t = bmsql.changer.count_text(c, s.lang); "${std.text.ascii_upper_str(t[0..1].clone())}${t[1..t.len()]}." }
+    }
+}
+
+/// What a word that waits to be looked at does.
+fn risk_text(word: str, lang: bmsql.lang.Lang) -> str {
+    match word {
+        "UPDATE" => lang.tr("It has no WHERE: it changes every row.", "No tiene WHERE: cambia todas las filas.")
+        "DELETE" => lang.tr("It has no WHERE: it deletes every row.", "No tiene WHERE: borra todas las filas.")
+        "TRUNCATE" => lang.tr("TRUNCATE empties the table.", "TRUNCATE vacía la tabla.")
+        "DROP" => lang.tr("It has a DROP: what it removes is lost with its data.", "Tiene un DROP: lo que elimina se pierde con sus datos.")
+        _ => ""
+    }
+}
+
+/// Yellow notice between the editor and the results: what it is about, in bold, and the rest.
+fn State.strip_text(s: State, q: Query, now: u64) -> Option<(str, str)> {
+    if q.refused.len() > 0 { return .Some((s.lang.tr("Not run.", "No se ejecutó."), s.lang.tr("It has ${q.refused} and this query is read-only.", "Tiene ${q.refused} y esta consulta es de solo lectura."))) }
+    // While something runs the time doesn't count: it starts again when it ends.
+    let left = bmsql.transaction.clock(if q.deal.state == .Adding { bmsql.transaction.WAIT_S } else { bmsql.transaction.left_s(q.deal.until, now) })
+    match q.deal.state {
+        .Open | .Broken | .Adding => {
+            let title = match q.deal.count {
+                .Exact(n) | .Rough(n) => { let x = bmsql.explore.thousands(n, s.lang); if n == 1 { s.lang.tr("1 row affected, not committed.", "1 fila afectada, sin confirmar.") } else { s.lang.tr("$x rows affected, not committed.", "$x filas afectadas, sin confirmar.") } }
+                _ => s.lang.tr("There are changes that aren't committed.", "Hay cambios sin confirmar.")
+            }
+            let l: Vec<str> = []
+            if q.deal.state == .Broken { l.push(s.lang.tr("After the error, the server only accepts rolling back.", "Después del error, el servidor solo acepta volver atrás.")) }
+            if q.deal.count is .Rough(_) { l.push(s.lang.tr("It includes those of triggers and procedures.", "Incluye las de triggers y procedimientos.")) }
+            if q.deal.count == .Silent { l.push(s.count_words(.Silent)) }
+            if q.deal.risk.len() > 0 { l.push(risk_text(q.deal.risk, s.lang)) }
+            l.push(s.lang.tr("It rolls back by itself in $left.", "Vuelve atrás sola en $left."))
+            l.push(s.lang.tr("Meanwhile, others may have to wait for this data.", "Mientras tanto, otros pueden quedar esperando estos datos."))
+            .Some((title, std.text.join(l, " ")))
+        }
+        .Committing => .Some((s.lang.tr("Committing…", "Confirmando…"), ""))
+        .Undoing => .Some((s.lang.tr("Rolling back…", "Volviendo atrás…"), ""))
+        .Expired => { let m = bmsql.transaction.WAIT_S / 60; .Some((s.lang.tr("It rolled back by itself.", "Volvió atrás sola."), s.lang.tr("$m minutes passed without an answer. Nothing was changed.", "Pasaron $m minutos sin respuesta. No se cambió nada."))) }
+        .Lost => .Some((s.lang.tr("The connection was lost.", "Se perdió la conexión."), s.lang.tr("The server rolled everything back: nothing was changed.", "El servidor volvió todo atrás: no se cambió nada.")))
+        _ => .None
+    }
+}
+
+fn State.doubt_text(s: State) -> str { s.lang.tr("Check manually what was changed: the transaction ended without any way to know whether it was committed.", "Revisá a mano qué cambió: la transacción terminó sin que se pueda saber si se confirmó.") }
+
+/// What a committed or undone change says in the status bar. Empty if there is nothing good to say.
+fn State.good_news(s: State, q: Query) -> str {
+    let db = q.db.clone()
+    match q.deal.state {
+        .Committed => match q.deal.count {
+            .Exact(n) | .Rough(n) => { let x = bmsql.explore.thousands(n, s.lang); if n == 1 { s.lang.tr("1 row affected and committed in $db", "1 fila afectada y confirmada en $db") } else { s.lang.tr("$x rows affected and committed in $db", "$x filas afectadas y confirmadas en $db") } }
+            _ => s.lang.tr("Committed in $db", "Confirmado en $db")
+        }
+        .RolledBack => s.lang.tr("Rolled back: $db is as it was", "Se volvió atrás: $db quedó como estaba")
+        _ => ""
+    }
+}
+
+/// How the transaction ended, in a sentence, for the messages.
+fn State.fate_text(s: State, q: Query) -> str {
+    match q.deal.state {
+        .Committed | .RolledBack => "${s.good_news(q)}."
+        .Expired | .Lost => if s.strip_text(q, 0) is .Some(x) { "${x.0} ${x.1}" } else { "" }
+        .Unknown => s.doubt_text()
+        .Open => s.lang.tr("It isn't committed yet.", "Todavía no está confirmado.")
+        _ => ""
+    }
+}
+
+/// What became of the changes when a run failed or was stopped.
+fn State.undone_text(s: State, state: bmsql.transaction.State) -> str {
+    match state {
+        .RolledBack => s.lang.tr("Everything was rolled back: nothing was changed.", "Se volvió todo atrás: no se cambió nada.")
+        .Open => s.lang.tr("Only this run was rolled back: what came before is still pending.", "Solo volvió atrás esta ejecución: lo anterior sigue pendiente.")
+        _ => ""
+    }
+}
+
+/// Why something isn't sent although the tab can change data.
+fn State.barred_text(s: State, b: bmsql.sql.Barred) -> str {
+    let w = b.word.clone()
+    let why = match b.why {
+        .Transaction => s.lang.tr("$w handles the transaction, and here the application does it: use Commit and Roll back.", "$w maneja la transacción, y acá lo hace la aplicación: usá Confirmar y Volver atrás.")
+        .Outside => s.lang.tr("$w can't run inside a transaction, so it couldn't be rolled back.", "$w no se puede ejecutar dentro de una transacción, así que no se podría volver atrás.")
+        .Elsewhere => s.lang.tr("$w acts outside this database, and rolling back wouldn't undo it.", "$w actúa fuera de esta base, y volver atrás no lo desharía.")
+        .Instant => s.lang.tr("MySQL commits $w immediately, along with everything before it: it couldn't be rolled back.", "MySQL confirma $w al instante, junto con todo lo anterior: no se podría volver atrás.")
+        .Moves => s.use_text()
+        .Blinds => s.lang.tr("With $w it can't be checked what happened to the changes.", "Con $w no se puede comprobar qué pasó con los cambios.")
+    }
+    "${s.lang.tr("Not run.", "No se ejecutó.")} $why"
+}
+
+/// A run of a tab that can change data ended: says what became of it.
+fn State.ended_change(mut s: State, m: bmsql.worker.Desk, q: u64, e: bmsql.querier.Ending, h: str) needs { std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if !s.x.queries[q].writes { return }
+    let .Some(c) = e.change else {
+        // It didn't connect, or what was pending had already gone back.
+        let state = s.x.queries[q].deal.state
+        s.x.queries[q].deal.state = if state == .Running { bmsql.transaction.State.None } else if state == .Adding { .Expired } else { state }
+        return
+    }
+    s.x.queries[q].deal = c.clone()
+    let failed = e.error.len() > 0 || e.stopped
+    if !failed { s.x.queries[q].note = s.good_news(s.x.queries[q]) }
+    let t = if failed && s.undone_text(c.state).len() > 0 { s.undone_text(c.state) } else { "${if e.rows == .Nothing || c.state == .Committed { "" } else { "${s.count_words(e.rows)} " }}${s.fate_text(s.x.queries[q])}" }
+    if t.trim().len() > 0 { s.x.queries[q].messages.push("$h ${t.trim()}") }
+    // With an error the transaction may have ended by itself: the runs that were waiting in it say so.
+    if c.state.ended() { s.note_fate(m, s.x.queries[q].id, c.state) }
+    if c.state == .Committed || c.state == .Unknown { s.show_change(m, q) }
+}

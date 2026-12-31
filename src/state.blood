@@ -1,9 +1,9 @@
 /// Window state and the calculations the drawing needs.
 namespace bmsql.window
 
-@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, Compare, OpenProject, Overwrite, Discard, Notice }
+@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, OpenFiles, Overwrite, Discard, Notice, SaveQuery, Value, Snippet, DeleteSnippet, ClearPast, Allow, Undecided }
 
-@derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, Limit, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access, Reference }
+@derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, Limit, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access, Reference, Compared, ObjectKind, Scope, Order, Tree, QueryDb, RowLimit, Transactions, Snippet }
 
 /// What is waiting for the answer about unsaved changes.
 @derive(Copy, Eq) pub enum Pending { Nothing, New, Open }
@@ -45,11 +45,15 @@ pub struct Catalog { pub server: u64, pub dbs: Vec<str>, pub error: str, pub loa
 /// Tree row: a server (empty `db`), a database or a notice.
 pub struct Node { pub server: u64, pub db: str, pub notice: str }
 
-/// Structure of one of the databases being compared.
-pub struct Structure { pub key: str, pub name: str, pub engine: bmsql.sql.Engine, pub items: Vec<bmsql.schema.Item> = [], pub error: str = "", pub done: bool = false }
+/// Structure of one of the databases being compared, and how it differs from the reference. The text of the objects is in `State.texts`.
+/// `picked`: it was chosen one by one, and it's freed when it is no longer looked at.
+pub struct Structure { pub server: u64, pub db: str, pub picked: bool = false, pub key: str, pub name: str, pub engine: bmsql.sql.Engine, pub objects: Vec<bmsql.definition.Object> = [], pub outcome: bmsql.compare.Outcome = bmsql.compare.Outcome {}, pub error: str = "", pub done: bool = false }
 
-/// Structure of a database already read, for the suggestions of the editor.
-pub struct Known { pub key: str, pub items: Vec<bmsql.schema.Item> = [], pub error: str = "", pub loading: bool = true }
+/// Database that can be chosen to compare, or what happens with a server if it has no `db`.
+pub struct Pick { pub spot: bmsql.explore.Spot, pub text: str }
+
+/// Names of a database, for the suggestions of the editor. `ticket` is the request that is reading them, or 0; until it answers, the previous ones are used.
+pub struct Known { pub key: str, pub names: bmsql.names.Names = bmsql.names.Names {}, pub error: str = "", pub ticket: u64 = 0 }
 
 pub struct State {
     pub lang: bmsql.lang.Lang = .En
@@ -71,8 +75,10 @@ pub struct State {
     /// The editor text hasn't reached the script yet (large files).
     pub unsettled: bool = false
 
-    /// Suggestions of the editor, how many bytes they replace and which one is highlighted.
+    /// Databases whose names were read, the last one used at the end, and how many times each name was chosen.
     pub known: Vec<Known> = []
+    pub used: Map<str, u64> = Map.new()
+    /// Suggestions of the editor, how many bytes they replace and which one is highlighted: NONE until the user chooses, if what was typed may be complete.
     pub suggested: Vec<bmsql.sql.Suggestion> = []
     pub suggested_typed: u64 = 0
     pub suggested_sel: u64 = 0
@@ -122,8 +128,8 @@ pub struct State {
     pub mismatches: Vec<Mismatch> = []
     pub odd_dbs: Vec<bool> = []
 
-    pub scroll: [f32; 18] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    pub side: [f32; 18] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub scroll: [f32; 30] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub side: [f32; 30] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// The keyboard types in the editor.
     pub focus: bool = false
     pub pressed: bool = false
@@ -145,9 +151,26 @@ pub struct State {
     pub test_denied: bool = false
     pub edited_list: u64 = 0
     pub catalog: Vec<Catalog> = []
-    /// Databases of "Compare structures" and which one the others are compared with.
+    /// The explorer.
+    pub x: Explorer = Explorer {}
+    pub picker: Picker = Picker {}
+    pub aside: Aside = Aside {}
+    /// The server dialog was opened from "Lists and servers", and goes back there.
+    pub from_lists: bool = false
+    /// Databases of "Compare structures" and which one the others are compared with. NONE if it wasn't chosen.
     pub structures: Vec<Structure> = []
-    pub reference: u64 = 0
+    pub reference: u64 = NONE
+    /// The database being looked at.
+    pub compared: u64 = NONE
+    pub picks: Vec<Pick> = []
+    /// Definitions by fingerprint: the databases usually share almost all of them, and each one is kept once.
+    pub texts: Map<str, str> = Map.new()
+    pub object_kind: Option<bmsql.schema.Kind> = .None
+    pub listed: Vec<bmsql.compare.Row> = []
+    /// Chosen object, as its position in the pairs of the compared database, with its SQL and the difference being looked at.
+    pub object: u64 = NONE
+    pub sides: bmsql.compare.Sides = bmsql.compare.Sides {}
+    pub block: u64 = 0
     /// Counts the requests: late answers to an earlier one are dropped.
     pub batch: u64 = 0
     pub accepted: bool = false
@@ -172,7 +195,17 @@ pub const C_USER: u64 = 3
 pub const C_LIST: u64 = 4
 pub const C_SEARCH: u64 = 5
 pub const C_TREE: u64 = 6
-const FIELDS: u64 = 7
+pub const C_OBJECT: u64 = 7
+pub const C_ALIAS: u64 = 8
+/// Search of the explorer, and of the databases to compare.
+pub const C_EXPLORE: u64 = 9
+pub const C_PICK: u64 = 10
+/// Search of the history of queries, and name of a snippet.
+pub const C_PAST: u64 = 11
+pub const C_SNIPPET: u64 = 12
+/// Search of the recent files.
+pub const C_FILES: u64 = 13
+const FIELDS: u64 = 14
 
 // Scrolling areas
 pub const R_SQL: u64 = 0
@@ -193,6 +226,19 @@ pub const R_DIFFER: u64 = 14
 pub const R_RECENT: u64 = 15
 pub const R_CONTRAST: u64 = 16
 pub const R_SUGGEST: u64 = 17
+pub const R_OBJECTS: u64 = 18
+pub const R_SIDES: u64 = 19
+pub const R_EXPLORE: u64 = 20
+pub const R_SERVERS: u64 = 21
+pub const R_PAGE: u64 = 22
+pub const R_PAGE_SQL: u64 = 23
+pub const R_PROPS: u64 = 24
+pub const R_PICK: u64 = 25
+/// Editor and results of a query.
+pub const R_QUERY: u64 = 26
+pub const R_RESULTS: u64 = 27
+pub const R_PAST: u64 = 28
+pub const R_SHELF: u64 = 29
 
 /// Scroll position that stays at the bottom when new rows arrive.
 pub const BOTTOM: f32 = 1000000000.0

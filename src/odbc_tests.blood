@@ -1,0 +1,14 @@
+namespace bmsql.odbc
+
+test "decimals under 1 have their zero" {
+    for x in [(".3150", "0.3150"), ("-.5", "-0.5"), ("1.5", "1.5"), ("-10", "-10"), ("0", "0"), ("NULL", "NULL"), ("", ""), ("-", "-")] { assert with_zero(x.0.clone()) == x.1 }
+}
+
+/// A connection for the tests that don't use it.
+pub fn nowhere() -> Conn { Conn { env: 0, dbc: 0 } }
+
+test "what is a lost connection, and what is a lock" {
+    for x in ["08S01", "08003", "57P01"] { assert is_lost(x) }
+    for x in ["", "42000", "57014", "HY000"] { assert !is_lost(x) }
+    assert is_lock("55P03", 0) && is_lock("HYT00", 1222) && !is_lock("42000", 8134)
+}

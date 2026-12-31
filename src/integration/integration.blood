@@ -94,19 +94,550 @@ priv fn says(c: Result, t: str) -> bool {
     false
 }
 
-/// Structure of a database, as text: one line per item.
-priv fn structure(d: bmsql.runner.Target) -> Vec<bmsql.schema.Item> needs { bmsql.odbc.Api, std.sys.Stdio } {
+/// Names of a database, for the editor.
+priv fn names(d: bmsql.runner.Target) -> bmsql.names.Names needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } { if look(d, .Names, 30).0 is .Names(x) { x.clone() } else { bmsql.names.Names {} } }
+
+/// Everything that is compared of a database.
+priv fn structure(d: bmsql.runner.Target) -> Vec<bmsql.definition.Object> needs { bmsql.odbc.Api, std.sys.Stdio } {
     let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
-    let r: Vec<bmsql.schema.Item> = try { bmsql.schema.read(d.conn_str, d.engine, active)? } catch { bmsql.odbc.Error.Sql { msg, .. } => { std.sys.Stdio.eprintln("        $msg"); [] } }
+    let r: Vec<bmsql.definition.Object> = try { bmsql.definition.read(d.conn_str, d.engine, active)? } catch { bmsql.odbc.Error.Sql { msg, .. } => { std.sys.Stdio.eprintln("        $msg"); [] } }
     let _ = std.sync.Mutex.into_inner(move active)
     r
 }
 
-priv fn changes(a: Vec<bmsql.schema.Item>, b: Vec<bmsql.schema.Item>, m: bmsql.sql.Engine) -> str needs { std.sys.Stdio } {
+/// The report of two databases, in one line. If nothing could be read it isn't "equal".
+priv fn changes(a: Vec<bmsql.definition.Object>, b: Vec<bmsql.definition.Object>, m: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> str needs { std.sys.Stdio } {
+    if a.len() == 0 || b.len() == 0 { return "nothing read" }
     let t: Vec<str> = []
-    for x in bmsql.schema.compare(a, b, m) { t.push("${match x.what { .Missing => "-", .Extra => "+", .Different => "~" }}${x.item.full_name()}") }
-    std.sys.Stdio.eprintln("        ${std.text.join(t, " ")}")
-    std.text.join(t, " ")
+    for l in bmsql.compare.report(bmsql.compare.compare(a, b, m, ignore), a, b, "b", m, ignore, .En) { t.push(l.trim().clone()); std.sys.Stdio.eprintln("        $l") }
+    std.text.join(t, " | ")
+}
+
+priv fn text_of(v: Vec<bmsql.definition.Object>, name: str) -> str { for x in v { if x.name == name { return x.text.clone() } }; "" }
+
+/// Runs statements one by one and says which one failed.
+priv fn prepare(d: bmsql.runner.Target, sql: Vec<str>) needs { bmsql.odbc.Api, std.sys.Stdio } {
+    for q in sql { let r = one_value(d.conn_str, q); if r.starts_with("ERROR") { std.sys.Stdio.eprintln("        $r") } }
+}
+
+const USUAL: bmsql.sql.Ignore = bmsql.sql.Ignore {}
+const WITH_COMMENTS: bmsql.sql.Ignore = bmsql.sql.Ignore { spaces: true, names: true, comments: true }
+const NOTHING: bmsql.sql.Ignore = bmsql.sql.Ignore { spaces: false, names: false, comments: false }
+
+/// Uses its own tables and removes them at the end, so that the tests that follow find the databases as they were.
+priv fn compare_structures(mut c: Tally, ds: Vec<bmsql.runner.Target>) needs { bmsql.odbc.Api, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Compare structures: SQL Server")
+    let (a, b) = (ds[0].clone(), ds[1].clone())
+    check(mut c, "the automatic name of the key only counts if asked", changes(structure(a), structure(b), .SqlServer, USUAL) == "" && changes(structure(a), structure(b), .SqlServer, NOTHING).starts_with("Different (1) | table dbo.customers | - CONSTRAINT [PK__customer"))
+    let long = "SELECT '${"0123456789".repeat(2500)}' AS a, N'日本 ñ' AS b"
+    let encrypted = "CREATE PROCEDURE hidden WITH ENCRYPTION AS SELECT 1"
+    for d in [a.clone(), b.clone()] { prepare(d, ["CREATE TABLE orders (id int IDENTITY(5,2) NOT NULL CONSTRAINT pk_orders PRIMARY KEY, customer_id int NOT NULL, code varchar(20) COLLATE Latin1_General_BIN NULL, price decimal(10,2) NOT NULL DEFAULT 0, total AS (price * 2) PERSISTED, at datetime2(3) NULL, CONSTRAINT uq_code UNIQUE (code))", encrypted.clone()]) }
+    prepare(a, ["ALTER TABLE orders ADD CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers (id)", "ALTER TABLE orders ADD CONSTRAINT ck_price CHECK (price >= 0)", "CREATE INDEX ix_at ON orders (at DESC) INCLUDE (price) WHERE at IS NOT NULL",
+        "CREATE PROCEDURE same_code AS\n  -- one\n  SELECT 1 AS a", "CREATE PROCEDURE long_code AS $long", "CREATE VIEW only_a AS SELECT id FROM customers", "CREATE TRIGGER tr ON orders AFTER DELETE AS RETURN"])
+    let x = structure(a)
+    check(mut c, "nothing differs from itself", changes(x, structure(a), .SqlServer, NOTHING) == "Couldn't be compared: definition not available (1) | procedure dbo.hidden")
+    prepare(b, ["ALTER TABLE orders ALTER COLUMN at datetime2(7) NOT NULL", "ALTER TABLE orders ADD CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE CASCADE", "ALTER TABLE orders ADD CONSTRAINT ck_price CHECK (price > 0)", "CREATE UNIQUE INDEX ix_at ON orders (at) INCLUDE (price, total)",
+        "CREATE PROCEDURE same_code AS SELECT 1   AS a", "CREATE PROCEDURE long_code AS ${long.replace("N'日本 ñ'", "N'日本 n'")}", "CREATE TABLE only_b (d date)", "CREATE FUNCTION fn(@a int) RETURNS int AS BEGIN RETURN @a END",
+        "DECLARE @s nvarchar(400) = (SELECT 'ALTER TABLE orders DROP CONSTRAINT ' + name FROM sys.default_constraints); EXEC(@s); ALTER TABLE orders ADD DEFAULT 1 FOR price"])
+    let y = structure(b)
+    let t = changes(x, y, .SqlServer, USUAL)
+    check(mut c, "groups", t.starts_with("Different (3) | table dbo.orders |") && t.contains("| procedure dbo.long_code | procedure dbo.same_code | Missing in b (2) | view dbo.only_a | trigger dbo.orders.tr | Only in b (2) | table dbo.only_b | function dbo.fn | Couldn't be compared"))
+    check(mut c, "column", t.contains("- [at] datetime2(3) NULL | + [at] datetime2(7) NOT NULL"))
+    check(mut c, "default", t.contains("DEFAULT ((0)) | + [price] decimal(10,2) NOT NULL CONSTRAINT [DF__") && t.contains("DEFAULT ((1))"))
+    check(mut c, "foreign key", t.contains("- CONSTRAINT [fk_customer] FOREIGN KEY ([customer_id]) REFERENCES [dbo].[customers] ([id]) | + CONSTRAINT [fk_customer] FOREIGN KEY ([customer_id]) REFERENCES [dbo].[customers] ([id]) ON DELETE CASCADE"))
+    check(mut c, "check", t.contains("- CONSTRAINT [ck_price] CHECK ([price]>=(0)) | + CONSTRAINT [ck_price] CHECK ([price]>(0))"))
+    check(mut c, "index", t.contains("- CREATE NONCLUSTERED INDEX [ix_at] ON [dbo].[orders] ([at] DESC) INCLUDE ([price]) WHERE ([at] IS NOT NULL) | + CREATE UNIQUE NONCLUSTERED INDEX [ix_at] ON [dbo].[orders] ([at]) INCLUDE ([price], [total])"))
+    check(mut c, "what is equal in the table isn't reported", !t.contains("[code]") && !t.contains("pk_orders") && !t.contains("[customer_id] int") && !t.contains("PERSISTED"))
+    check(mut c, "identity, collation and computed column", { let s = ""; for o in x { if o.name == "orders" { for p in o.parts { s.push("${p.shown()};") } } }; s.contains("[id] int IDENTITY(5,2) NOT NULL;") && s.contains("[code] varchar(20) COLLATE Latin1_General_BIN NULL;") && s.contains("[total] AS ([price]*(2)) PERSISTED;") && !s.contains("[name]") })
+    check(mut c, "white space and comments", !changes(x, y, .SqlServer, WITH_COMMENTS).contains("same_code"))
+    check(mut c, "a long definition arrives whole", text_of(x, "long_code") == "CREATE PROCEDURE long_code AS $long")
+    for d in [a.clone(), b.clone()] { prepare(d, ["DROP TABLE orders", "DROP PROCEDURE hidden", "DROP PROCEDURE same_code", "DROP PROCEDURE long_code"]) }
+    prepare(a, ["DROP VIEW only_a"])
+    prepare(b, ["DROP TABLE only_b", "DROP FUNCTION fn"])
+    check(mut c, "left as they were", structure(a).len() == 1 && structure(b).len() == 1)
+
+    std.sys.Stdio.eprintln("Compare structures: PostgreSQL")
+    let (p, q) = (ds[3].clone(), ds[4].clone())
+    check(mut c, "equal databases", changes(structure(p), structure(q), .Postgres, NOTHING) == "")
+    let body = "BEGIN\n  -- one\n  RETURN 1;\nEND"
+    for d in [p.clone(), q.clone()] { prepare(d, ["CREATE TABLE orders (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id int NOT NULL, code varchar(20) COLLATE \"C\", price numeric(10,2) NOT NULL DEFAULT 0, total numeric GENERATED ALWAYS AS (price * 2) STORED, at timestamp(3), UNIQUE (code))"]) }
+    prepare(p, ["ALTER TABLE orders ADD FOREIGN KEY (customer_id) REFERENCES customers (id)", "ALTER TABLE orders ADD CONSTRAINT ck_price CHECK (price >= 0)", "CREATE INDEX ix_at ON orders (at DESC) INCLUDE (price) WHERE at IS NOT NULL", "CREATE INDEX orders_price_idx ON orders (price)",
+        "CREATE FUNCTION same_code() RETURNS int LANGUAGE plpgsql AS $$$$$body$$$$", "CREATE FUNCTION long_code() RETURNS text LANGUAGE sql AS $$$$ $long $$$$".replace(" AS b", "").replace(" AS a, ", " || "), "CREATE VIEW only_a AS SELECT id FROM customers", "CREATE TABLE \"Case\" (a int)",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'", "CREATE TRIGGER tr AFTER DELETE ON orders FOR EACH ROW EXECUTE FUNCTION f()", "CREATE AGGREGATE add_up(int) (SFUNC = int4pl, STYPE = int, INITCOND = '0')"])
+    let m = structure(p)
+    check(mut c, "nothing differs from itself", changes(m, structure(p), .Postgres, NOTHING) == "")
+    prepare(q, ["ALTER TABLE orders ADD CONSTRAINT orders_customer_id_fkey1 FOREIGN KEY (customer_id) REFERENCES customers (id)", "ALTER TABLE orders ADD CONSTRAINT ck_price CHECK (price > 0)", "CREATE UNIQUE INDEX ix_at ON orders (at)", "CREATE INDEX orders_price_idx1 ON orders (price)",
+        "CREATE FUNCTION same_code() RETURNS int LANGUAGE plpgsql AS $$$$BEGIN RETURN 1; END$$$$", "CREATE FUNCTION long_code() RETURNS text LANGUAGE sql AS $$$$ ${long.replace("ñ", "n")} $$$$".replace(" AS b", "").replace(" AS a, ", " || "), "CREATE TABLE \"case\" (a int)", "CREATE PROCEDURE p2(z int) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'", "CREATE AGGREGATE add_up(int) (SFUNC = int4pl, STYPE = int, INITCOND = '5')", "ALTER TABLE orders ALTER COLUMN price SET DEFAULT 1", "ALTER TABLE orders ALTER COLUMN at TYPE timestamp(6)"])
+    let n = structure(q)
+    let g = changes(m, n, .Postgres, USUAL)
+    check(mut c, "groups", g.starts_with("Different (4) | table public.orders |") && g.contains("| function public.add_up(integer) | function public.long_code() | function public.same_code() | Missing in b (3) | table public.Case | view public.only_a | trigger public.orders.tr | Only in b (2) | table public.case | procedure public.p2("))
+    check(mut c, "column and default", g.contains("- at timestamp(3) without time zone | + at timestamp(6) without time zone") && g.contains("- price numeric(10,2) DEFAULT 0 NOT NULL | + price numeric(10,2) DEFAULT 1 NOT NULL"))
+    check(mut c, "check", g.contains("- CONSTRAINT ck_price CHECK ((price >= (0)::numeric)) | + CONSTRAINT ck_price CHECK ((price > (0)::numeric))"))
+    check(mut c, "index", g.contains("- CREATE INDEX ix_at ON public.orders USING btree (at DESC) INCLUDE (price) WHERE (at IS NOT NULL) | + CREATE UNIQUE INDEX ix_at ON public.orders USING btree (at)"))
+    check(mut c, "automatic names", !g.contains("fkey") && !g.contains("price_idx") && changes(m, n, .Postgres, NOTHING).contains("orders_customer_id_fkey1") && changes(m, n, .Postgres, NOTHING).contains("orders_price_idx1"))
+    check(mut c, "identity, collation and generated column", { let s = ""; for o in m { if o.name == "orders" { for w in o.parts { s.push("${w.shown()};") } } }; s.contains("id integer GENERATED ALWAYS AS IDENTITY NOT NULL;") && s.contains("COLLATE \"C\"") && s.contains("STORED;") })
+    check(mut c, "white space and comments", !changes(m, n, .Postgres, WITH_COMMENTS).contains("same_code"))
+    check(mut c, "a long definition arrives whole", text_of(m, "long_code()").contains("${"0123456789".repeat(2500)}'") && text_of(m, "long_code()").contains("日本 ñ"))
+    prepare(p, ["DROP VIEW only_a; DROP TABLE \"Case\""])
+    prepare(q, ["DROP PROCEDURE p2; DROP TABLE \"case\""])
+    for d in [p.clone(), q.clone()] { prepare(d, ["DROP TABLE orders; DROP FUNCTION f; DROP FUNCTION same_code; DROP FUNCTION long_code; DROP AGGREGATE add_up(int)"]) }
+    check(mut c, "left as they were", structure(p).len() == 1 && structure(q).len() == 1)
+}
+
+/// Reads something as the explorer does.
+priv fn look(d: bmsql.runner.Target, what: bmsql.reader.What, limit_s: u64) -> (bmsql.reader.Found, u64) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let l = look_all([bmsql.reader.Job { id: 1, server: 9001, engine: d.engine, conn_str: d.conn_str.clone(), what: what.clone(), limit_s }])
+    if l[0].0.found is .Failed(m) { std.sys.Stdio.eprintln("        $m") }
+    (l[0].0.found.clone(), l[0].1)
+}
+
+/// Answers in the order they arrived, with the milliseconds each one took.
+priv fn look_all(jobs: Vec<bmsql.reader.Job>) -> Vec<(bmsql.reader.Answer, u64)> needs { bmsql.odbc.Api, std.tasks.Tasks } {
+    let r = bmsql.reader.Reader.new(.En, 4, 2)
+    let out: Vec<(bmsql.reader.Answer, u64)> = []
+    let t0 = std.perf.now_ns()
+    scope {
+        let t = fork { bmsql.reader.serve(r) }
+        for j in jobs { r.ask(j.clone()) }
+        let f = std.sync.WaitFlag.new()
+        while out.len() < jobs.len() {
+            let _ = f.wait_timeout(10_000_000)
+            for a in r.take() { out.push((a.clone(), (std.perf.now_ns() - t0) / 1_000_000)) }
+        }
+        std.sync.WaitFlag.close(move f)
+        r.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.reader.Reader.close(move r)
+    out
+}
+
+priv fn contents_of(d: bmsql.runner.Target) -> bmsql.catalog.Contents needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } { if look(d, .Contents, 30).0 is .Contents(x) { x.clone() } else { bmsql.catalog.Contents { entries: [] } } }
+
+priv fn detail_of(d: bmsql.runner.Target, kind: bmsql.schema.Kind, schema: str, parent: str, name: str) -> bmsql.catalog.Detail needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    if look(d, .Detail { kind, schema: schema.clone(), parent: parent.clone(), name: name.clone() }, 30).0 is .Detail(x) { x.clone() } else { bmsql.catalog.Detail {} }
+}
+
+priv fn rows_of(d: bmsql.runner.Target, schema: str, name: str, limit: u64) -> bmsql.odbc.Table needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    if look(d, .Rows { schema: schema.clone(), name: name.clone(), limit }, 30).0 is .Rows(x) { x.clone() } else { bmsql.odbc.Table { columns: [], rows: [], truncated: false } }
+}
+
+priv fn code_of(d: bmsql.catalog.Detail) -> str { let s = ""; for l in d.lines { for p in l { s.push(p.text) }; s.push("\n") }; s }
+
+/// "column type null | ...", "index (columns) unique primary | ..." and "> table (columns)".
+priv fn outline(d: bmsql.catalog.Detail) -> str {
+    let l: Vec<str> = []
+    for c in d.columns { l.push("${c.name} ${c.kind}${if c.nullable { " null" } else { "" }}") }
+    if d.indexes is .Some(v) { for i in v { l.push("${i.name} (${std.text.join(i.columns, ", ")})${if i.unique { " unique" } else { "" }}${if i.primary { " primary" } else { "" }}${if i.kb is .None { " no size" } else { "" }}") } }
+    if d.relations is .Some(v) { for r in v { l.push("${if r.out { ">" } else { "<" }} ${r.other} ${std.text.join(r.columns, ", ")} = ${std.text.join(r.other_columns, ", ")}") } }
+    std.text.join(l, " | ")
+}
+
+priv fn explorer(mut c: Tally, sa: str, pg: str, ds: Vec<bmsql.runner.Target>) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let (a, p) = (ds[0].clone(), ds[3].clone())
+    // A name with everything that has to be quoted.
+    let odd = "it's [a] \"b\""
+    prepare(a, ["CREATE SCHEMA sales", "CREATE TABLE sales.orders (id int IDENTITY PRIMARY KEY, customer_id int NOT NULL CONSTRAINT fk_c REFERENCES customers (id), code varchar(20) NULL)", "CREATE UNIQUE INDEX ix_code ON sales.orders (code, id)",
+        "INSERT sales.orders (customer_id, code) SELECT 1, CONVERT(varchar(20), v.number) FROM master..spt_values v WHERE v.type = 'P' AND v.number < 1200", "CREATE TABLE [it's [a]] \"b\"] ([x ]]y] int)", "INSERT [it's [a]] \"b\"] VALUES (7)",
+        "CREATE VIEW recent AS SELECT id, code FROM sales.orders", "CREATE PROCEDURE list_orders AS SELECT 1 AS one", "CREATE FUNCTION twice(@n int) RETURNS int AS BEGIN RETURN @n * 2 END", "CREATE TRIGGER sales.tr ON sales.orders AFTER DELETE AS RETURN"])
+    prepare(p, ["CREATE SCHEMA sales", "CREATE TABLE sales.orders (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id int NOT NULL CONSTRAINT fk_c REFERENCES customers (id), code varchar(20))", "CREATE UNIQUE INDEX ix_code ON sales.orders (code, id)",
+        "INSERT INTO sales.orders (customer_id, code) SELECT 1, n::text FROM generate_series(0, 1199) n", "CREATE TABLE \"it's [a] \"\"b\"\"\" (\"x ]y\" int)", "INSERT INTO \"it's [a] \"\"b\"\"\" VALUES (7)",
+        "CREATE VIEW recent AS SELECT id, code FROM sales.orders", "CREATE PROCEDURE list_orders() LANGUAGE sql AS 'SELECT 1'", "CREATE FUNCTION twice(n int) RETURNS int LANGUAGE sql AS 'SELECT n * 2'", "ANALYZE"])
+    for d in [a.clone(), p.clone()] {
+        let sql_server = d.engine == .SqlServer
+        // In PostgreSQL there may be several with the same name and other arguments.
+        let (procedure, function) = if sql_server { ("list_orders", "twice") } else { ("list_orders()", "twice(n integer)") }
+        std.sys.Stdio.eprintln("Explorer: ${d.engine.name()}")
+        let (server, _) = look(d, .Server, 30)
+        let found = false
+        if server is .Server(x) { for b in x.dbs { if b.name == "bm_1" { found = x.version.contains(d.engine.name()) && (b.kb ?? 0) > 0 && (b.log_kb is .None) != sql_server && (if sql_server { b.backup is .Never } else { b.backup is .Unknown }) } } }
+        check(mut c, "databases with their size and backup", found)
+        let x = contents_of(d)
+        let kinds = ""
+        let rows: Option<u64> = .None
+        let measured = false
+        for e in x.entries { kinds.push("${e.kind.name(.En)[0..2]} ${e.schema}.${e.name};"); if e.name == "orders" { rows = e.rows; measured = (e.data_kb ?? 0) > 0 && (e.index_kb ?? 0) > 0 } }
+        check(mut c, "objects of each kind", kinds.contains("sales.orders;") && kinds.contains(".recent;") && kinds.contains(".$procedure;") && kinds.contains(".$function;") && kinds.contains(".$odd;") && (!sql_server || kinds.contains("sales.tr;")))
+        check(mut c, "rows and space of a table", (rows ?? 0) == 1200 && measured)
+        check(mut c, "size, connections and permissions", (x.kb ?? 0) > 0 && !(x.connections is .None) && x.permissions.len() > 0)
+        let t = outline(detail_of(d, .Table, "sales", "", "orders"))
+        std.sys.Stdio.eprintln("        $t")
+        check(mut c, "columns", t.starts_with(if sql_server { "id int | customer_id int | code varchar(20) null | " } else { "id integer | customer_id integer | code character varying(20) null | " }))
+        check(mut c, "indexes and relations", t.contains("ix_code (code, id) unique | ") && t.contains("(id) unique primary | ") && t.contains("> customers customer_id = id") && !t.contains("no size"))
+        check(mut c, "who uses a table", outline(detail_of(d, .Table, bmsql.catalog.default_schema(d.engine), "", "customers")).contains("< sales.orders id = customer_id"))
+        check(mut c, "definition of a table", code_of(detail_of(d, .Table, "sales", "", "orders")).contains("fk_c"))
+        check(mut c, "definition of a view, a procedure and a function", { let s = bmsql.catalog.default_schema(d.engine); code_of(detail_of(d, .View, s, "", "recent")).contains("orders") && code_of(detail_of(d, .Procedure, s, "", procedure)).contains("SELECT 1") && code_of(detail_of(d, .Function, s, "", function)).contains("* 2") })
+        let few = rows_of(d, "sales", "orders", 50)
+        let all = rows_of(d, "sales", "orders", 5000)
+        check(mut c, "the first rows, and all", few.rows.len() == 50 && few.truncated && all.rows.len() == 1200 && !all.truncated)
+        let strange = rows_of(d, bmsql.catalog.default_schema(d.engine), odd, 50)
+        check(mut c, "a name with quotes and brackets", strange.rows.len() == 1 && strange.columns[0] == "x ]y" && detail_of(d, .Table, bmsql.catalog.default_schema(d.engine), "", odd).columns.len() == 1)
+    }
+    std.sys.Stdio.eprintln("Explorer: it only reads")
+    for d in [a.clone(), p.clone()] {
+        let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+        let refused: bool = try {
+            let k = bmsql.catalog.open(d.conn_str, d.engine, active, 0, 0)?
+            defer k.close()
+            let _ = k.run("DELETE FROM sales.orders", active)?
+            false
+        } catch { bmsql.odbc.Error.Sql { .. } => true }
+        let _ = std.sync.Mutex.into_inner(move active)
+        check(mut c, "a write is ${if refused { "refused" } else { "rolled back" }} in ${d.engine.name()}", one_value(d.conn_str, "SELECT COUNT(*) FROM sales.orders") == "1200" && refused == (d.engine == .Postgres))
+    }
+
+    std.sys.Stdio.eprintln("Explorer: a user who can hardly read")
+    // The password is the one of the tests, which is in the connection string.
+    let secret = sa[(sa.find("PWD=") ?? 0) + 4..sa.len()]
+    let password = secret[0..secret.find(";") ?? secret.len()]
+    let _ = one_value("$sa;Database=master", "IF SUSER_ID('bm_reader') IS NOT NULL DROP LOGIN bm_reader")
+    let _ = one_value("$sa;Database=master", "CREATE LOGIN bm_reader WITH PASSWORD = ${bmsql.catalog.literal(.SqlServer, password)}")
+    let _ = one_value(a.conn_str, "CREATE USER bm_reader FOR LOGIN bm_reader; GRANT SELECT ON customers TO bm_reader")
+    let _ = one_value("$pg;Database=postgres", "DROP ROLE IF EXISTS bm_reader")
+    let _ = one_value("$pg;Database=postgres", "CREATE ROLE bm_reader LOGIN PASSWORD ${bmsql.catalog.literal(.Postgres, password)}")
+    let poor_a = bmsql.runner.Target { db: 0, engine: .SqlServer, conn_str: a.conn_str.replace("UID=sa", "UID=bm_reader") }
+    let poor_p = bmsql.runner.Target { db: 3, engine: .Postgres, conn_str: p.conn_str.replace("Uid=postgres", "Uid=bm_reader") }
+    let (server, _) = look(poor_a, .Server, 30)
+    check(mut c, "SQL Server: the databases are read", { let n = false; if server is .Server(x) { for b in x.dbs { if b.name == "bm_1" { n = true } } }; n })
+    let seen = contents_of(poor_a)
+    check(mut c, "SQL Server: only what it can see", seen.entries.len() == 1 && seen.entries[0].name == "customers" && seen.permissions.len() > 0)
+    check(mut c, "PostgreSQL: the rest appears", contents_of(poor_p).entries.len() > 3)
+    check(mut c, "PostgreSQL: a table without permission says why", look(poor_p, .Rows { schema: "sales", name: "orders", limit: 50 }, 30).0 is .Failed(_))
+
+    std.sys.Stdio.eprintln("Explorer: a table locked by another user")
+    let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+    let held: Vec<(bmsql.reader.Answer, u64)> = try {
+        let k = bmsql.odbc.Conn.open(a.conn_str)?
+        defer k.close()
+        k.begin()?
+        let _ = k.run("UPDATE sales.orders SET code = code", active)?
+        let slow = bmsql.reader.Job { id: 1, server: 9001, engine: .SqlServer, conn_str: a.conn_str.clone(), what: .Rows { schema: "sales", name: "orders", limit: 50 }, limit_s: 2 }
+        let jobs: Vec<bmsql.reader.Job> = []
+        for i in 1..=6u64 { let j = slow.clone(); j.id = i; jobs.push(move j) }
+        jobs.push(bmsql.reader.Job { id: 7, server: 9003, engine: .Postgres, conn_str: p.conn_str.clone(), what: .Contents })
+        look_all(jobs)
+    } catch { bmsql.odbc.Error.Sql { .. } => [] }
+    let _ = std.sync.Mutex.into_inner(move active)
+    check(mut c, "the other server answers first", held.len() == 7 && held[0].0.id == 7 && held[0].1 < 1500)
+    check(mut c, "the locked one is canceled at its limit", held.len() == 7 && held[1].0.found is .Failed(_) && held[1].1 >= 1900 && held[1].1 < 4000)
+
+    let _ = one_value(a.conn_str, "DROP USER bm_reader")
+    let _ = one_value("$sa;Database=master", "DROP LOGIN bm_reader")
+    let _ = one_value("$pg;Database=postgres", "DROP ROLE bm_reader")
+    prepare(a, ["DROP VIEW recent", "DROP PROCEDURE list_orders", "DROP FUNCTION twice", "DROP TABLE [it's [a]] \"b\"]", "DROP TABLE sales.orders", "DROP SCHEMA sales"])
+    prepare(p, ["DROP VIEW recent", "DROP PROCEDURE list_orders", "DROP FUNCTION twice", "DROP TABLE \"it's [a] \"\"b\"\"\"", "DROP TABLE sales.orders", "DROP SCHEMA sales"])
+    check(mut c, "left as they were", contents_of(a).entries.len() == 1 && contents_of(p).entries.len() == 1)
+}
+
+/// What the queries of a tab answered.
+priv struct Heard { tables: Vec<bmsql.odbc.Table> = [], plans: Vec<bmsql.plan.Plan> = [], pieces: Vec<u64> = [], messages: str = "", end: bmsql.querier.Ending = bmsql.querier.Ending {}, ended: bool = false }
+
+/// Sends the SQL as it is, without looking at what it does: here it is the connection that has to stop it.
+priv fn send(r: bmsql.reader.Reader, id: u64, tab: u64, d: bmsql.runner.Target, sql: str, limit: u64) {
+    r.ask(bmsql.reader.Job { id, server: 9001, engine: d.engine, conn_str: d.conn_str.clone(), what: .Queries { tab, pieces: bmsql.sql.pieces(sql, d.engine), limit }, limit_s: 0 })
+}
+
+/// Waits for the end of a request, up to 60 seconds. The answers to the others are dropped.
+priv fn hear(r: bmsql.reader.Reader, id: u64) -> Heard needs { std.sys.Stdio } {
+    let h = Heard {}
+    let f = std.sync.WaitFlag.new()
+    let t0 = std.perf.now_ns()
+    while !h.ended && std.perf.now_ns() - t0 < 60_000_000_000 {
+        let _ = f.wait_timeout(5_000_000)
+        for a in r.take() {
+            if a.id != id { continue }
+            match a.found {
+                .Part(p) => { if p.table is .Some(t) { h.tables.push(t.clone()); h.pieces.push(p.piece) }; for m in p.messages { h.messages.push("$m\n") }; for x in p.plans { h.plans.push(x.clone()) } }
+                .Ended(e) => { h.end = e.clone(); h.ended = true }
+                _ => {}
+            }
+        }
+    }
+    std.sync.WaitFlag.close(move f)
+    if h.end.error.len() > 0 { std.sys.Stdio.eprintln("        ${h.end.error}") }
+    h
+}
+
+priv fn pause(ms: u64) { let f = std.sync.WaitFlag.new(); let _ = f.wait_timeout(ms * 1_000_000); std.sync.WaitFlag.close(move f) }
+
+/// The text would be refused before sending it.
+priv fn is_refused(d: bmsql.runner.Target, sql: str) -> bool { for p in bmsql.sql.pieces(sql, d.engine) { if !(bmsql.sql.refusal(p, d.engine) is .None) { return true } }; false }
+
+/// First suggestions where the `|` is.
+priv fn suggested(t: str, engine: bmsql.sql.Engine, known: bmsql.names.Names) -> str {
+    let none: Map<str, u64> = Map.new()
+    let out: Vec<str> = []
+    for x in bmsql.sql.complete(t.replace("|", ""), t.find("|") ?? 0, engine, known, none, false, .En).list { if out.len() < 4 { out.push(x.insert.clone()) } }
+    std.text.join(out, "; ")
+}
+
+/// Keys of several columns, two to the same table and to itself, as each engine gives them.
+priv fn suggestions(mut c: Tally, ds: Vec<bmsql.runner.Target>) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    for d in [ds[0].clone(), ds[3].clone()] {
+        let ms = d.engine == .SqlServer
+        std.sys.Stdio.eprintln("Suggestions: ${d.engine.name()}")
+        prepare(d, [
+            "CREATE SCHEMA sales"
+            "CREATE TABLE people (id int PRIMARY KEY, boss_id int REFERENCES people (id), rate decimal(8,4))"
+            // The key isn't in the order of the columns.
+            "CREATE TABLE sales.orders (year int NOT NULL, number int NOT NULL, buyer_id int REFERENCES people (id), seller_id int REFERENCES people (id), PRIMARY KEY (number, year))"
+            "CREATE TABLE sales.lines (id int PRIMARY KEY, order_year int, order_number int, CONSTRAINT lines_order FOREIGN KEY (order_number, order_year) REFERENCES sales.orders (number, year))"
+            "INSERT INTO people VALUES (1, NULL, 0.315), (2, 1, -0.5), (3, 1, 12.5)"
+            if ms { "CREATE FUNCTION dbo.twice(@n int) RETURNS int AS BEGIN RETURN @n * 2 END" } else { "CREATE FUNCTION twice(n int) RETURNS int LANGUAGE sql AS 'SELECT n * 2'" }
+        ])
+        let k = names(d)
+        check(mut c, "tables, keys and functions", k.tables.len() == 4 && k.links.len() == 4 && k.routines.len() == 1 && k.routines[0].name == "twice")
+        let keys: Vec<str> = []
+        for x in k.columns { if x.key { keys.push(x.name.clone()) } }
+        keys.sort_by { a, b => std.text.cmp(a, b) }
+        check(mut c, "primary keys: ${std.text.join(keys, ", ")}", std.text.join(keys, ",") == "id,id,id,number,year")
+        let t = suggested("SELECT * FROM sales.lines l JOIN |", d.engine, k)
+        check(mut c, t, t.starts_with("sales.orders o ON o.number = l.order_number AND o.year = l.order_year; "))
+        let t2 = suggested("SELECT * FROM sales.orders o JOIN pe|", d.engine, k)
+        check(mut c, t2, t2.starts_with("people p ON p.id = o.buyer_id; people p ON p.id = o.seller_id; "))
+        let t3 = suggested("SELECT * FROM people a JOIN people b ON |", d.engine, k)
+        check(mut c, t3, t3 == "b.boss_id = a.id; b.id = a.boss_id")
+        // `.3150`, as SQL Server sends it, but not in a text.
+        let r = look(d, .Rows { schema: if ms { "dbo" } else { "public" }, name: "people", limit: 10 }, 30)
+        check(mut c, "decimals under 1 with their zero", if r.0 is .Rows(x) { x.rows[0][2] == "0.3150" && x.rows[1][2] == "-0.5000" && x.rows[2][2] == "12.5000" } else { false })
+        check(mut c, "not in a text", one_value(d.conn_str, "SELECT '.5'") == ".5")
+        for x in bmsql.snippets.initial(.En).for_engine(.Some(d.engine)) {
+            let p = bmsql.snippets.initial(.En).list[x].clone()
+            if p.only == 0 { continue }
+            let v = one_value(d.conn_str, p.sql)
+            check(mut c, "snippet: ${p.name} $v", !v.starts_with("ERROR"))
+        }
+        prepare(d, ["DROP TABLE sales.lines", "DROP TABLE sales.orders", "DROP TABLE people", "DROP SCHEMA sales", if ms { "DROP FUNCTION dbo.twice" } else { "DROP FUNCTION twice" }])
+    }
+}
+
+/// A database of 5,000 tables and 60,000 columns, each table with a key to another one.
+priv fn large() -> bmsql.names.Names {
+    let v: Vec<bmsql.schema.Item> = []
+    let keys: Vec<Vec<str>> = []
+    let links: Vec<Vec<str>> = []
+    for i in 0..5000u64 {
+        let name = "${["customer", "order", "invoice", "product", "payment"][i % 5]}_detail_$i"
+        v.push(bmsql.schema.Item { kind: .Table, schema: "dbo", parent: "", name: name.clone(), detail: "" })
+        for k in 0..12u64 { v.push(bmsql.schema.Item { kind: .Column, schema: "dbo", parent: name.clone(), name: if k == 0 { "id" } else if k == 1 { "parent_id" } else { "column_$k" }, detail: "int not null" }) }
+        keys.push(["dbo", name.clone(), "id"])
+        if i > 0 { let j = i / 7; links.push(["fk_$i", "dbo", name.clone(), "parent_id", "dbo", "${["customer", "order", "invoice", "product", "payment"][j % 5]}_detail_$j", "id"]) }
+    }
+    bmsql.names.build(v, keys, links, [])
+}
+
+/// Writes a query key by key, and measures what the suggestions take.
+priv fn speed(mut c: Tally) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Suggestions with 5,000 tables and 60,000 columns")
+    let t0 = std.perf.now_ns()
+    let k = large()
+    std.sys.Stdio.eprintln("        prepared in ${(std.perf.now_ns() - t0) / 1_000_000} ms, on the thread that reads")
+    let used: Map<str, u64> = Map.new()
+    for i in 0..500u64 { used.insert("order_detail_${i * 5 + 1}", i) }
+    let before = "SELECT 1 FROM t WHERE x = 'y';\n".repeat(3000)
+    for y in [("the query alone", ""), ("after 90 KB of others", before)] {
+        for x in ["SELECT * FROM customer_detail_0 c JOIN order_detail_1 o ON o.parent_id = c.id", "SELECT c.column_3, column_4 FROM customer_detail_0 c JOIN order_detail_1 o ON 1 = 1 WHERE column_5 = 3 ORDER BY detail", "SELECT * FROM zzzzzz", "SELECT * FROM e JOIN t"] {
+            let (worst, total) = (0u64, 0u64)
+            let at = ""
+            for i in 1..=x.len() {
+                let t = "${y.1}${x[0..i]}"
+                let a = std.perf.now_ns()
+                let _ = bmsql.sql.complete(t, t.len(), .SqlServer, k, used, false, .En)
+                let ns = std.perf.now_ns() - a
+                total += ns
+                if ns > worst { worst = ns; at = x[0..i].clone() }
+            }
+            check(mut c, "${y.0}: worst ${worst / 1000} us, average ${total / x.len() / 1000} us, at \"$at\"", worst < 5_000_000)
+        }
+    }
+}
+
+priv fn queries(mut c: Tally, ds: Vec<bmsql.runner.Target>) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let (a, p) = (ds[0].clone(), ds[3].clone())
+    prepare(p, ["CREATE FUNCTION add_customer(n int) RETURNS int LANGUAGE plpgsql AS $$$$ BEGIN INSERT INTO customers VALUES (n, 'x'); RETURN n; END $$$$", "CREATE SEQUENCE numbers"])
+    let r = bmsql.reader.Reader.new(.En, 8, 8)
+    scope {
+        let t = fork { bmsql.reader.serve(r) }
+        let id: u64 = 0
+        for d in [a.clone(), p.clone()] {
+            let ms = d.engine == .SqlServer
+            std.sys.Stdio.eprintln("Queries: ${d.engine.name()}")
+            let tab: u64 = if ms { 1 } else { 2 }
+            let rows = "SELECT count(*) FROM customers"
+            id += 1
+            send(r, id, tab, d, "SELECT id, name FROM customers ORDER BY id;\nSELECT 'a;b' AS t;\nSELECT 3 AS n, NULL AS nothing", 100)
+            let h = hear(r, id)
+            check(mut c, "three results, in order", h.tables.len() == 3 && h.pieces == [0, 1, 2] && h.tables[0].rows[1][1] == "日本 Ω" && h.tables[1].rows[0][0] == "a;b" && h.tables[2].rows[0][1] == "NULL" && h.end.error.len() == 0 && !h.end.unsure)
+
+            id += 1
+            send(r, id, tab, d, "SELECT 1 AS a;\nSELECT 2 AS b;\n\nSELECT *\nFROM missing_table;\nSELECT 4 AS d", 100)
+            h = hear(r, id)
+            check(mut c, "an error keeps what came before, and says its line", h.tables.len() == 2 && h.end.piece == 2 && h.end.line == (if ms { 4 } else { 5 }) && h.end.error.contains("missing_table") && !h.end.unsure)
+
+            id += 1
+            let many = if ms { "SELECT TOP 3000000 a.number AS n FROM master..spt_values a CROSS JOIN master..spt_values b" } else { "SELECT n FROM generate_series(1, 3000000) n" }
+            send(r, id, tab, d, many, 100)
+            h = hear(r, id)
+            check(mut c, "the first 100 of 3 million, without waiting for the rest (${h.end.ms} ms)", h.tables.len() == 1 && h.tables[0].rows.len() == 100 && h.tables[0].truncated && h.end.ms < 1500)
+
+            id += 1
+            let long = if ms { "SELECT REPLICATE(CONVERT(varchar(max), 'x'), 50000) AS t" } else { "SELECT repeat('x', 50000) AS t" }
+            send(r, id, tab, d, long, 100)
+            h = hear(r, id)
+            check(mut c, "a long value, whole", h.tables.len() == 1 && h.tables[0].rows[0][0].len() == 50000)
+
+            std.sys.Stdio.eprintln("Queries: trying to write in ${d.engine.name()}")
+            let attempts: Vec<(str, str)> = if ms { [
+                ("a write", "DELETE FROM customers"),
+                ("several", "SELECT 1; UPDATE customers SET name = 'x'; CREATE TABLE left_over (a int)"),
+                ("hidden in a comment", "SELECT 1 /* ; */ DELETE /* x */ FROM customers -- SELECT"),
+                ("SELECT INTO", "SELECT * INTO left_over FROM customers"),
+                ("a CTE that writes", "WITH c AS (SELECT * FROM customers) DELETE FROM c"),
+                ("SQL in a text", "EXEC('DELETE FROM customers')"),
+                ("changes its options", "SET IMPLICIT_TRANSACTIONS OFF; DELETE FROM customers"),
+            ] } else { [
+                ("a write", "DELETE FROM customers"),
+                ("several", "SELECT 1; UPDATE customers SET name = 'x'; CREATE TABLE left_over (a int)"),
+                ("hidden in a comment", "/* SELECT */ DELETE /* x */ FROM customers -- SELECT"),
+                ("SELECT INTO", "SELECT * INTO left_over FROM customers"),
+                ("a CTE that writes", "WITH c AS (DELETE FROM customers RETURNING id) SELECT * FROM c"),
+                ("SQL in a text", "DO $$$$ BEGIN EXECUTE 'DELETE FROM customers'; END $$$$"),
+                ("changes its options", "SET TRANSACTION READ WRITE; DELETE FROM customers"),
+            ] }
+            for x in attempts {
+                id += 1
+                send(r, id, tab, d, x.1, 100)
+                h = hear(r, id)
+                check(mut c, "${x.0}: not sent, and if it were nothing would remain", is_refused(d, x.1) && h.ended && !h.end.unsure && one_value(d.conn_str, rows) == "2" && one_value(d.conn_str, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'left_over'") == "0")
+            }
+            if ms {
+                id += 1
+                send(r, id, tab, d, "SELECT 1 AS a\nEXEC('INSERT customers VALUES (50, ''x''); COM' + 'MIT')", 100)
+                h = hear(r, id)
+                check(mut c, "a COMMIT inside dynamic SQL: not sent, and if it were it is detected", is_refused(d, "EXEC('COM' + 'MIT')") && h.end.unsure)
+                let _ = one_value(d.conn_str, "DELETE customers WHERE id = 50")
+                id += 1
+                send(r, id, tab, d, "DECLARE @a int = 5\nSELECT @a AS a\nSELECT @a + 1 AS b\nPRINT 'hello'", 100)
+                h = hear(r, id)
+                check(mut c, "variables: the batch goes whole, with its results and messages", h.tables.len() == 2 && h.tables[1].rows[0][0] == "6" && h.messages.contains("hello"))
+                id += 1
+                send(r, id, tab, d, "SELECT 1 AS a\nGO 3\nSELECT 'GO' AS b\nGO", 100)
+                h = hear(r, id)
+                check(mut c, "GO with repetitions", h.tables.len() == 4)
+            } else {
+                for x in [("a function that writes", "SELECT add_customer(9)"), ("a sequence", "SELECT nextval('numbers')"), ("back to writing with set_config", "SELECT set_config('transaction_read_only', 'off', false); SELECT add_customer(9)"), ("the option of the session", "SET default_transaction_read_only = off; SELECT add_customer(9)")] {
+                    id += 1
+                    send(r, id, tab, d, x.1, 100)
+                    h = hear(r, id)
+                    check(mut c, "${x.0}: the server refuses it", h.end.error.len() > 0 && !h.end.unsure && one_value(d.conn_str, rows) == "2")
+                }
+                id += 1
+                send(r, id, tab, d, "SELECT add_customer(9)", 100)
+                h = hear(r, id)
+                check(mut c, "and the next run is still read-only", h.end.error.len() > 0 && one_value(d.conn_str, rows) == "2")
+                id += 1
+                send(r, id, tab, d, "COMMIT; INSERT INTO customers VALUES (60, 'x')", 100)
+                h = hear(r, id)
+                check(mut c, "a COMMIT: not sent, and if it were it can't write either", is_refused(d, "COMMIT; SELECT 1") && one_value(d.conn_str, rows) == "2")
+            }
+
+            std.sys.Stdio.eprintln("Queries: several at once in ${d.engine.name()}")
+            let slow = if ms { "WAITFOR DELAY '00:00:30'" } else { "SELECT pg_sleep(30)" }
+            send(r, 100 * tab, 10 * tab, d, slow, 100)
+            send(r, 100 * tab + 1, 10 * tab + 1, d, slow, 100)
+            pause(700)
+            id += 1
+            send(r, id, tab, d, "SELECT 1 AS a", 100)
+            h = hear(r, id)
+            check(mut c, "another tab doesn't wait (${h.end.ms} ms)", h.tables.len() == 1 && h.end.ms < 2000)
+            let t0 = std.perf.now_ns()
+            let _ = r.drop(100 * tab)
+            h = hear(r, 100 * tab)
+            let took = (std.perf.now_ns() - t0) / 1_000_000
+            check(mut c, "stopping it cancels it on the server ($took ms)", h.end.stopped && h.end.error.len() == 0 && !h.end.unsure && took < 2000)
+            // The same thread takes something else, and the late order to stop the first one doesn't reach it.
+            send(r, 100 * tab + 2, 10 * tab, d, if ms { "WAITFOR DELAY '00:00:01'; SELECT 7 AS n" } else { "SELECT 7 AS n, pg_sleep(1)" }, 100)
+            for _ in 0..20u64 { let _ = r.drop(100 * tab); pause(40) }
+            h = hear(r, 100 * tab + 2)
+            check(mut c, "stopping again the one that ended doesn't touch the next", h.tables.len() == 1 && !h.end.stopped && h.end.error.len() == 0)
+            r.leave(10 * tab + 1, 100 * tab + 1)
+            h = hear(r, 100 * tab + 1)
+            check(mut c, "closing a tab stops what it was running", h.end.stopped)
+
+            id += 1
+            send(r, id, tab, d, if ms { "SELECT @@SPID" } else { "SELECT pg_backend_pid()" }, 100)
+            let mine = hear(r, id).tables[0].rows[0][0].clone()
+            id += 1
+            send(r, id, tab, d, if ms { "SELECT @@SPID" } else { "SELECT pg_backend_pid()" }, 100)
+            check(mut c, "the tab keeps its connection", hear(r, id).tables[0].rows[0][0] == mine)
+            id += 1
+            send(r, id, tab, d, slow, 100)
+            pause(500)
+            let _ = one_value(d.conn_str, if ms { "KILL $mine" } else { "SELECT pg_terminate_backend($mine)" })
+            h = hear(r, id)
+            check(mut c, "a lost connection says so", h.end.error.contains("The connection was lost") && !h.end.unsure)
+            id += 1
+            send(r, id, tab, d, "SELECT 1 AS a", 100)
+            check(mut c, "and the next run connects again", hear(r, id).tables.len() == 1)
+            let _ = one_value(d.conn_str, "SELECT 1")
+        }
+        r.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.reader.Reader.close(move r)
+    prepare(p, ["DROP FUNCTION add_customer", "DROP SEQUENCE numbers"])
+    check(mut c, "left as they were", contents_of(a).entries.len() == 1 && contents_of(p).entries.len() == 1)
+}
+
+/// What a tab on `d` does with a text: the database where it ends, and what that database answered. The reason goes first if nothing is run.
+priv fn moved(r: bmsql.reader.Reader, h: bmsql.explore.Host, d: bmsql.runner.Target, id: u64, sql: str) -> (str, str, str) needs { std.sys.Stdio } {
+    let (from, rest) = ("bm_1", sql.clone())
+    if bmsql.sql.lead(sql, d.engine) is .To { name, rest: after } {
+        rest = after.clone()
+        if !(bmsql.sql.use_line(rest, d.engine) is .None) { return ("another USE", from, "") }
+        match bmsql.sql.seek(h, name, d.engine) { .There(n) => from = n.clone(), .Closed(_) => return ("closed", from, ""), _ => return ("missing", from, "") }
+    } else if !(bmsql.sql.use_line(rest, d.engine) is .None) { return ("another USE", from, "") }
+    let there = d.clone()
+    there.conn_str = d.conn_str.replace("Database=bm_1", "Database=$from")
+    if is_refused(there, rest) { return ("read-only", from, "") }
+    send(r, id, id, there, rest, 100)
+    let x = hear(r, id)
+    ("", from, if x.end.error.len() > 0 { "line ${x.end.line}" } else if x.tables.len() > 0 && x.tables[0].rows.len() > 0 { x.tables[0].rows[0][0].clone() } else { "" })
+}
+
+priv fn uses(mut c: Tally, ds: Vec<bmsql.runner.Target>, sa: str, pg: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("USE at the beginning of a query")
+    let _ = one_value("$sa;Database=master", "ALTER DATABASE bm_3 SET OFFLINE WITH ROLLBACK IMMEDIATE")
+    let _ = one_value("$pg;Database=postgres", "DROP DATABASE IF EXISTS bm_3")
+    let _ = one_value("$pg;Database=postgres", "CREATE DATABASE bm_3 ALLOW_CONNECTIONS false")
+    let r = bmsql.reader.Reader.new(.En, 4, 4)
+    scope {
+        let t = fork { bmsql.reader.serve(r) }
+        let id: u64 = 100
+        for d in [ds[0].clone(), ds[3].clone()] {
+            let e = d.engine.name()
+            let which = if d.engine == .SqlServer { "SELECT DB_NAME()" } else { "SELECT current_database()" }
+            let count = "SELECT COUNT(*) FROM customers"
+            let h = bmsql.explore.Host { id: 9001 }
+            let (server, _) = look(d, .Server, 30)
+            if server is .Server(x) { h.update(x) }
+            id += 10
+            check(mut c, "$e: the rest runs on the database of the USE", moved(r, h, d, id, "-- first\nUSE bm_2;\n$which") == ("", "bm_2", "bm_2"))
+            check(mut c, "$e: without a USE, on its own", moved(r, h, d, id + 1, which) == ("", "bm_1", "bm_1"))
+            check(mut c, "$e: the line of an error is the one of the text", moved(r, h, d, id + 2, "USE BM_2\n\n\nSELECT nothing_here FROM customers").2 == "line 4")
+            let before = one_value(d.conn_str.replace("Database=bm_1", "Database=bm_2"), count)
+            check(mut c, "$e: a USE further down runs nothing", moved(r, h, d, id + 3, "USE bm_2;\n$which;\nUSE bm_1;\n$which") == ("another USE", "bm_1", "") && moved(r, h, d, id + 4, "$which;\nUSE bm_2") == ("another USE", "bm_1", ""))
+            check(mut c, "$e: without permission, changes don't run after a USE", moved(r, h, d, id + 5, "USE bm_2;\nDELETE FROM customers") == ("read-only", "bm_2", "") && one_value(d.conn_str.replace("Database=bm_1", "Database=bm_2"), count) == before)
+            check(mut c, "$e: a database that doesn't exist runs nothing", moved(r, h, d, id + 6, "USE bm_none;\n$which") == ("missing", "bm_1", ""))
+            check(mut c, "$e: one that can't be used is known", moved(r, h, d, id + 7, "USE bm_3;\n$which") == ("closed", "bm_1", ""))
+        }
+        r.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.reader.Reader.close(move r)
+    let _ = one_value("$sa;Database=master", "ALTER DATABASE bm_3 SET ONLINE")
+    let _ = one_value("$pg;Database=postgres", "DROP DATABASE bm_3")
 }
 
 priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
@@ -143,26 +674,19 @@ priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tas
     check(mut c, "nothing was left applied", left_over)
     check(mut c, "the procedure doesn't exist", one_value(ds[0].conn_str, "SELECT COUNT(*) FROM sys.procedures") == "0")
 
-    std.sys.Stdio.eprintln("Compare structures")
-    let same = structure(ds[0])
-    check(mut c, "table and columns with their type", same.len() == 3 && same[0].kind == .Column && same[0].detail == "int not null" && same[1].detail == "nvarchar(50) null" && same[2].name == "customers")
-    check(mut c, "equal databases", changes(same, structure(ds[1]), .SqlServer) == "")
-    for q in ["ALTER TABLE customers ADD price decimal(10,2) NOT NULL DEFAULT 0", "ALTER TABLE customers ALTER COLUMN name varchar(max)", "CREATE TABLE extra (d datetime2(3), i int identity)", "CREATE VIEW v AS SELECT id FROM customers"] { let _ = one_value(ds[1].conn_str, q) }
-    for i in 0..2u64 { let _ = one_value(ds[i].conn_str, "CREATE PROCEDURE q AS SELECT $i") }
-    let _ = one_value(ds[1].conn_str, "CREATE TRIGGER tr ON customers AFTER DELETE AS RETURN")
-    let _ = one_value(ds[1].conn_str, "CREATE FUNCTION fn(@a int) RETURNS int AS BEGIN RETURN @a END")
-    let other = structure(ds[1])
-    check(mut c, "SQL Server differences", changes(structure(ds[0]), other, .SqlServer) == "~dbo.customers.name ~dbo.q +dbo.extra +dbo.v +dbo.customers.price +dbo.fn +dbo.customers.tr")
-    check(mut c, "the other way around", changes(other, structure(ds[0]), .SqlServer).starts_with("-dbo.extra -dbo.v"))
-    let types = ""
-    for x in other { if x.kind == .Column { types.push("${x.detail};") } }
-    check(mut c, "types: $types", types.contains("varchar(max) null") && types.contains("decimal(10,2) not null") && types.contains("datetime2(3) null") && types.contains("int identity not null"))
-    let _ = one_value(ds[4].conn_str, "CREATE TABLE \"Extra\" (a numeric(8,2), b text not null); CREATE VIEW v AS SELECT id FROM customers; CREATE FUNCTION f2(x int, y text) RETURNS int AS 'SELECT 1' LANGUAGE sql; CREATE PROCEDURE p2(z int) AS 'SELECT 1' LANGUAGE sql; ALTER TABLE customers DROP COLUMN name")
-    check(mut c, "PostgreSQL differences", changes(structure(ds[3]), structure(ds[4]), .Postgres) == "-public.customers.name +public.Extra +public.v +public.p2(IN z integer) +public.f2(x integer, y text)")
-    // Leaves them as they were, for the tests that follow.
-    for q in ["DROP TRIGGER tr", "DROP FUNCTION fn", "DROP VIEW v", "DROP TABLE extra", "ALTER TABLE customers ALTER COLUMN name nvarchar(50)", "DECLARE @s nvarchar(400) = (SELECT 'ALTER TABLE customers DROP CONSTRAINT ' + name FROM sys.default_constraints); EXEC(@s); ALTER TABLE customers DROP COLUMN price"] { let _ = one_value(ds[1].conn_str, q) }
-    for i in 0..2u64 { let _ = one_value(ds[i].conn_str, "DROP PROCEDURE q") }
-    let _ = one_value(ds[4].conn_str, "DROP VIEW v; DROP TABLE \"Extra\"; DROP FUNCTION f2; DROP PROCEDURE p2; ALTER TABLE customers ADD name varchar(50)")
+    std.sys.Stdio.eprintln("Names for the editor")
+    let known = names(ds[0])
+    check(mut c, "table and columns with their type", known.tables.len() == 1 && known.tables[0].name == "customers" && known.columns.len() == 2 && known.columns[0].kind == "int" && known.columns[1].kind == "nvarchar(50) null")
+    check(mut c, "also in PostgreSQL", names(ds[3]).columns.len() == 2)
+    suggestions(mut c, ds)
+    uses(mut c, ds, sa, pg)
+    speed(mut c)
+
+    compare_structures(mut c, ds)
+    explorer(mut c, sa, pg, ds)
+    queries(mut c, ds)
+    changes_from_tab(mut c, ds)
+    plans(mut c, ds, sa, pg)
 
     std.sys.Stdio.eprintln("Roll back all: database 3 fails")
     let _ = one_value(ds[2].conn_str, "INSERT customers VALUES (4, N'clash')")

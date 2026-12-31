@@ -1,0 +1,25 @@
+namespace bmsql.window
+
+priv fn planned() -> bmsql.plan.Plan {
+    bmsql.plan.Plan { sql: "SELECT 1", steps: [bmsql.plan.Step { act: .Return, name: "" }, bmsql.plan.Step { act: .ReadAll, name: "Seq Scan", object: "orders", up: 0 }], notes: [bmsql.plan.Note { text: "a note ".repeat(30) }, bmsql.plan.Note { text: "an index", copy: "CREATE INDEX" }] }
+}
+
+test "several plans go one below the other, each with its statement" {
+    let one = plan_lines([planned()], 800.0)
+    assert one[0] == .Titles && one[1] == .Step { plan: 0, step: 0 } && one[3] is .Note { note: 0, from: 0, .. } && one[one.len() - 1] is .Note { note: 1, .. }
+    let l = plan_lines([planned(), bmsql.plan.failed("DROP TABLE a", 4, "It has none.")], 800.0)
+    assert l[0] == .Head(0) && l[l.len() - 3] == .Gap && l[l.len() - 2] == .Head(1) && l[l.len() - 1] is .Problem { plan: 1, .. }
+    // A narrow window takes more lines, and none is lost.
+    assert plan_lines([planned()], 300.0).len() > one.len() && plan_lines([], 800.0).len() == 0
+}
+
+test "what stops an estimate is told with the plan, and the last results stay" {
+    let (s, q) = with_query()
+    s.x.queries[q].messages = ["12:00:00 a message"]
+    assert s.not_run(q, "SELECT 1\nGO\nUSE stock", 0, .SqlServer, .Estimate)
+    assert s.x.queries[q].output == 2 && s.x.queries[q].plan_error.contains("Line 3") && s.x.queries[q].problem == "" && s.x.queries[q].messages.len() == 1
+    let many: Vec<bmsql.plan.Plan> = []
+    for _ in 0..150u64 { many.push(planned()) }
+    s.add_plans(q, move many)
+    assert s.x.queries[q].plans.len() == bmsql.plan.MOST_PLANS
+}

@@ -1,0 +1,73 @@
+namespace bmsql.window
+
+const S: u64 = 1_000_000_000
+
+fn with_query() -> (State, u64) { let s = state(); let q = s.add_query(bmsql.explore.Spot { server: 1, db: "sales" }, "Query 1", "UPDATE t SET a = 1"); (move s, q) }
+
+fn pending(count: bmsql.sql.Count, risk: str) -> bmsql.querier.Change { bmsql.querier.Change { state: .Open, count, risk: risk.clone(), until: 300 * S } }
+
+fn told(s: State, q: u64, now: u64) -> str { if s.strip_text(s.x.queries[q], now) is .Some(x) { "${x.0} ${x.1}" } else { "" } }
+
+test "a tab only reads until the user allows changes, and forgets it when it is saved" {
+    let (s, q) = with_query()
+    assert !s.x.queries[q].writes && !s.x.queries[q].manual
+    s.allow(q)
+    s.x.queries[q].manual = true
+    assert s.x.queries[q].writes
+    provide { std.sys.MemFs } {
+        s.cfg.queries = s.saved_tabs().0
+        let again = State { dir: "cfg", cfg: s.cfg.clone() }
+        again.restore_tabs()
+        assert again.x.queries[0].manual && !again.x.queries[0].writes
+    }
+}
+
+test "the notice says how many rows, why it waits and how long is left" {
+    let (s, q) = with_query()
+    assert told(s, q, 0) == ""
+    s.x.queries[q].deal = pending(.Exact(3), "")
+    assert told(s, q, 1) == "3 rows affected, not committed. It rolls back by itself in 5:00. Meanwhile, others may have to wait for this data."
+    s.x.queries[q].deal = pending(.Exact(1), "DELETE")
+    let t = told(s, q, 293 * S)
+    assert t.starts_with("1 row affected, not committed. It has no WHERE: it deletes every row.") && t.contains("in 0:07")
+    s.x.queries[q].deal = pending(.Silent, "TRUNCATE")
+    assert told(s, q, 0).contains("The server didn't report how many rows.")
+    s.x.queries[q].deal.state = .Broken
+    assert told(s, q, 0).contains("only accepts rolling back")
+    s.x.queries[q].deal.state = .Expired
+    assert told(s, q, 0).contains("5 minutes passed") && !s.undecided()
+}
+
+test "what can't be known is never told as good news" {
+    let (s, q) = with_query()
+    s.x.queries[q].writes = true
+    s.x.queries[q].deal = bmsql.querier.Change { state: .Unknown, count: .Exact(3) }
+    s.x.queries[q].end = .Some(bmsql.querier.Ending { piece: 0, error: "No connection", change: .Some(s.x.queries[q].deal.clone()) })
+    assert s.good_news(s.x.queries[q]) == "" && s.empty_query(s.x.queries[q]) == ""
+    let l = s.notes_of(s.x.queries[q])
+    assert l[0].0.starts_with("Check manually") && !l[1].0.contains("nothing was changed")
+}
+
+test "a run that failed says what was undone" {
+    let (s, q) = with_query()
+    s.x.queries[q].writes = true
+    for x in [(bmsql.transaction.State.RolledBack, "nothing was changed."), (.Open, "is still pending.")] {
+        s.x.queries[q].deal = bmsql.querier.Change { state: x.0, until: S }
+        s.x.queries[q].end = .Some(bmsql.querier.Ending { piece: 0, error: "Bad", change: .Some(s.x.queries[q].deal.clone()) })
+        assert s.notes_of(s.x.queries[q])[0].0.ends_with(x.1)
+    }
+}
+
+test "the tab with the least time left is the one that is announced" {
+    let (s, q) = with_query()
+    let other = s.add_query(bmsql.explore.Spot { server: 2, db: "sales" }, "Query 2", "")
+    s.x.queries[q].deal = pending(.Exact(1), "")
+    s.x.queries[other].deal = bmsql.querier.Change { state: .Open, until: 100 * S }
+    s.cfg.space = .Run
+    assert s.elsewhere() == .Some((other, 2))
+    // The one being seen has its own notice.
+    s.cfg.space = .Explore
+    s.x.page = 1
+    assert s.elsewhere() == .Some((q, 1))
+    assert s.held_by(1).starts_with("Query 1 has changes") && s.held_by(3) == ""
+}

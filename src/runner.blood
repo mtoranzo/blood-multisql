@@ -274,11 +274,26 @@ priv fn work(c: Channel, p: Request, d: Target) -> Opened needs { bmsql.odbc.Api
 
 priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 
-priv fn ago(hours: str, lang: bmsql.lang.Lang) -> str {
+pub fn ago(hours: str, lang: bmsql.lang.Lang) -> str {
     if hours.len() == 0 || hours == "NULL" { return lang.tr("none recorded", "ninguno registrado") }
     let h = number(hours)
     if h < 1 { lang.tr("less than 1 h ago", "hace menos de 1 h") } else if h < 48 { lang.tr("$h h ago", "hace $h h") } else { lang.tr("${h / 24} days ago", "hace ${h / 24} días") }
 }
+
+/// What an engine answers as its version, as people call it.
+pub fn version_name(m: bmsql.sql.Engine, v: str) -> str { match m { .SqlServer => version_sql(v), .Postgres => "PostgreSQL $v", .MySql => "MySQL $v" } }
+
+/// Asks for: version, size in MB, whether the structure and the data can be changed, and whether it only allows reading.
+pub fn facts_sql(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')), (SELECT SUM(CONVERT(bigint, size)) / 128 FROM sys.database_files), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UPDATE'), CASE WHEN DATABASEPROPERTYEX(DB_NAME(), 'Updateability') = 'READ_ONLY' THEN 1 ELSE 0 END"
+        .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1), pg_database_size(current_database()) / 1048576, CASE WHEN has_schema_privilege(coalesce(current_schema(), 'public'), 'CREATE') THEN 1 ELSE 0 END, 1, CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END"
+        .MySql => "SELECT VERSION(), (SELECT CAST(COALESCE(SUM(data_length + index_length), 0) / 1048576 AS UNSIGNED) FROM information_schema.tables WHERE table_schema = DATABASE()), 1, 1, @@read_only"
+    }
+}
+
+/// The permissions in the answer to `facts_sql`.
+pub fn permissions_code(m: bmsql.sql.Engine, f: Vec<str>) -> str { if f[4] == "1" { "read" } else if m == .MySql { "unknown" } else if f[2] == "1" { "schema" } else if f[3] == "1" { "write" } else { "read" } }
 
 priv fn version_sql(v: str) -> str {
     let cut = v.find(".") ?? v.len()
@@ -292,22 +307,17 @@ priv fn check(c: Channel, d: Target) -> bool needs { bmsql.odbc.Api } {
     try {
         let conn = bmsql.odbc.Conn.open(d.conn_str)?
         defer conn.close()
-        let sql = match d.engine {
-            .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')), (SELECT SUM(CONVERT(bigint, size)) / 128 FROM sys.database_files), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UPDATE'), CASE WHEN DATABASEPROPERTYEX(DB_NAME(), 'Updateability') = 'READ_ONLY' THEN 1 ELSE 0 END"
-            .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1), pg_database_size(current_database()) / 1048576, CASE WHEN has_schema_privilege(coalesce(current_schema(), 'public'), 'CREATE') THEN 1 ELSE 0 END, 1, CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END"
-            .MySql => "SELECT VERSION(), (SELECT CAST(COALESCE(SUM(data_length + index_length), 0) / 1048576 AS UNSIGNED) FROM information_schema.tables WHERE table_schema = DATABASE()), 1, 1, @@read_only"
-        }
-        let s = conn.run(sql, c.active)?
-        if s.tables.len() == 0 || s.tables[0].rows.len() == 0 { fail bmsql.odbc.Error.Sql { msg: c.lang.tr("The database didn't report its details.", "La base no informó sus datos."), line: 0, denied: false } }
+        let s = conn.run(facts_sql(d.engine), c.active)?
+        if s.tables.len() == 0 || s.tables[0].rows.len() == 0 { fail bmsql.odbc.Error.Sql { msg: c.lang.tr("The database didn't report its details.", "La base no informó sus datos."), line: 0, denied: false, state: "", code: 0 } }
         let f = s.tables[0].rows[0].clone()
-        let version = match d.engine { .SqlServer => version_sql(f[0]), .Postgres => "PostgreSQL ${f[0]}", .MySql => "MySQL ${f[0]}" }
-        let permissions = if f[4] == "1" { "read" } else if d.engine == .MySql { "unknown" } else if f[2] == "1" { "schema" } else if f[3] == "1" { "write" } else { "read" }
+        let version = version_name(d.engine, f[0])
+        let permissions = permissions_code(d.engine, f)
         let backup = c.lang.tr("not reported by the engine", "no lo informa el motor")
         // Without permission on msdb it's unknown, and that is no reason to stop.
         if d.engine == .SqlServer { backup = try { ago(conn.scalar("SELECT DATEDIFF(hour, MAX(backup_finish_date), GETDATE()) FROM msdb.dbo.backupset WHERE database_name = DB_NAME() AND type = 'D'", c.active)?, c.lang) } catch { bmsql.odbc.Error.Sql { .. } => c.lang.tr("no permission to see it", "sin permiso para verlo") } }
         if d.engine == .MySql {
             let n = conn.scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND engine <> 'InnoDB'", c.active)?
-            if n != "0" { fail bmsql.odbc.Error.Sql { msg: c.lang.tr("It has $n tables that aren't InnoDB and can't be rolled back.", "Tiene $n tablas que no son InnoDB y no pueden volver atrás."), line: 0, denied: false } }
+            if n != "0" { fail bmsql.odbc.Error.Sql { msg: c.lang.tr("It has $n tables that aren't InnoDB and can't be rolled back.", "Tiene $n tablas que no son InnoDB y no pueden volver atrás."), line: 0, denied: false, state: "", code: 0 } }
         }
         c.emit(.Facts { db: d.db, version, mb: number(f[1]), backup, permissions })
         c.state(d.db, .Connected, "")
@@ -340,7 +350,7 @@ priv fn roll_back(c: Channel, mode: Mode, db: u64, conn: bmsql.odbc.Conn, res: O
         .Bad => c.state(db, .Error, c.lang.tr("No changes", "Sin cambios"))
         .Cut => if mode == .Validate { c.state(db, .Canceled, c.lang.tr("No changes", "Sin cambios")) } else { c.state(db, .RolledBack, c.lang.tr("Stopped, no changes", "Se detuvo, sin cambios")) }
         .Closed => c.state(db, .Unsure, c.lang.tr("Check manually", "Revisar a mano"))
-        .Good => if mode == .Validate { c.state(db, .Valid, c.lang.tr("Validated, no changes", "Validada, sin cambios")) } else { c.state(db, .RolledBack, c.lang.tr("Rolled back", "Se deshizo")) }
+        .Good => if mode == .Validate { c.state(db, .Valid, c.lang.tr("Validated, no changes", "Validada, sin cambios")) } else { c.state(db, .RolledBack, c.lang.tr("Rolled back", "Volvió atrás")) }
     }
 }
 

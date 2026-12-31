@@ -61,3 +61,13 @@ int32_t bmsql_spanish(void) {
     if (GetEnvironmentVariableW(L"BMSQL_LANG", lang, 16)) return lang[0] == L'e' && lang[1] == L's';
     return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_SPANISH;
 }
+
+// `ui` ignores the key that opens the context menu. Here it becomes F10, which the application doesn't use for anything else.
+static LRESULT CALLBACK on_key(int code, WPARAM w, LPARAM l) {
+    MSG *m = (MSG *)l;
+    if (code == HC_ACTION && (m->message == WM_KEYDOWN || m->message == WM_KEYUP) && m->wParam == VK_APPS) m->wParam = VK_F10;
+    return CallNextHookEx(NULL, code, w, l);
+}
+
+// It is called from the thread of the window.
+void bmsql_menu_key(void) { SetWindowsHookExW(WH_GETMESSAGE, on_key, NULL, GetCurrentThreadId()); }

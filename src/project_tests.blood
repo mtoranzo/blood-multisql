@@ -4,7 +4,7 @@ priv fn sample() -> bmsql.config.Config {
     let c = bmsql.config.blank(.En)
     c.next_id = 3
     c.servers.push(bmsql.config.Server { id: 1, name: "Ñandú", host: "10.0.0.1", user: "sa", trust: true })
-    c.servers.push(bmsql.config.Server { id: 2, name: "pg", engine: .Postgres, host: "h", user: "ana" })
+    c.servers.push(bmsql.config.Server { id: 2, name: "pg", engine: .Postgres, host: "h", user: "ana", environment: .Test })
     c.lists[0].dbs = [bmsql.config.Db { server: 1, name: "a", include: true }, bmsql.config.Db { server: 2, name: "b", include: false }]
     c.files.push(bmsql.config.File { path: "C:\\s\\1.sql", include: false, only: 2 })
     c.all = false
@@ -39,6 +39,22 @@ test "on another machine it adds the servers without trusting the certificate" {
     assert c.lists.len() == 2 && c.list == 1 && c.lists[1].name == "Main list (project)"
     let other: Vec<u64> = try { apply(mut c, read(text(), .En)?, .En) } catch { Error.Invalid { .. } => [99] }
     assert other.len() == 0 && c.lists.len() == 2
+}
+
+test "a server keeps the most delicate environment" {
+    let c = bmsql.config.blank(.En)
+    let _: Vec<u64> = try { apply(mut c, read(text(), .En)?, .En) } catch { Error.Invalid { .. } => [] }
+    assert c.servers[0].environment == .Production && c.servers[1].environment == .Test
+    c.servers[0].environment = .Development
+    c.servers[1].environment = .Production
+    let _: Vec<u64> = try { apply(mut c, read(text(), .En)?, .En) } catch { Error.Invalid { .. } => [] }
+    assert c.servers[0].environment == .Production && c.servers[1].environment == .Production
+    // Before, only the project had an environment.
+    let old = text().replace("\"user\":\"sa\",\"environment\":\"production\"", "\"user\":\"sa\"").replace("\"environment\":\"production\"", "\"environment\":\"development\"")
+    let d = bmsql.config.blank(.En)
+    let _: Vec<u64> = try { apply(mut d, read(old, .En)?, .En) } catch { Error.Invalid { .. } => [] }
+    assert d.servers[0].environment == .Development && d.servers[1].environment == .Test
+    assert failure(text().replace("\"environment\":\"test\"", "\"environment\":\"other\""))
 }
 
 test "rejects foreign or damaged files" {

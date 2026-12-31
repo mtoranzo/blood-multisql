@@ -1,0 +1,164 @@
+namespace bmsql.compare
+
+const ALL: bmsql.sql.Ignore = bmsql.sql.Ignore { spaces: true, names: true, comments: true }
+const USUAL: bmsql.sql.Ignore = bmsql.sql.Ignore {}
+const NOTHING: bmsql.sql.Ignore = bmsql.sql.Ignore { spaces: false, names: false, comments: false }
+
+/// Objects as the queries return them: `what|parent|name|sql`, in the schema `dbo`. A name chosen by the engine goes between `~`.
+priv fn objects(rows: Vec<str>, engine: bmsql.sql.Engine) -> Vec<bmsql.definition.Object> {
+    let v: Vec<Vec<str>> = []
+    for r in rows { let p = r.split("|"); v.push([p[0].clone(), "dbo", p[1].clone(), p[2].clone(), p[3].replace("~", "\u{1}"), if p.len() > 4 { p[4].clone() } else { "" }]) }
+    bmsql.definition.assemble(move v, engine)
+}
+
+priv fn changes(a: Vec<str>, b: Vec<str>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Vec<str> {
+    let (x, y) = (objects(a, engine), objects(b, engine))
+    let o = compare(x, y, engine, ignore)
+    let t: Vec<str> = []
+    for p in o.pairs { t.push("${match p.what { .Missing => "-", .Extra => "+", .Different => "~", .Unknown => "?" }}${p.object(x, y).full_name()}") }
+    t.push("=${o.equal}")
+    t
+}
+
+/// The two sides, with the mark of each line.
+priv fn drawn(a: str, b: str, ignore: bmsql.sql.Ignore) -> Vec<str> { shown(sides(.Some(objects(["P||p|$a"], .SqlServer)[0].clone()), .Some(objects(["P||p|$b"], .SqlServer)[0].clone()), .SqlServer, ignore)) }
+
+priv fn shown(s: Sides) -> Vec<str> {
+    let t: Vec<str> = []
+    for l in s.lines { t.push("${text(s.left, l.left)}${match l.mark { .Same => " = ", .Changed => " ~ ", .Removed => " - ", .Added => " + " }}${text(s.right, l.right)}") }
+    t
+}
+
+priv fn text(v: Vec<Vec<bmsql.sql.Span>>, i: Option<u64>) -> str { let t = ""; if i is .Some(k) { for x in v[k] { t.push(x.text) } }; t }
+
+const CUSTOMERS: [str; 5] = ["T||customers|CREATE TABLE [dbo].[customers]", "C|customers|id|[id] int NOT NULL", "C|customers|name|[name] nvarchar(50) NULL", "Y|customers|PK__cust__1|~CONSTRAINT [PK__cust__1] ~PRIMARY KEY CLUSTERED ([id])", "I|customers|ix_name|CREATE NONCLUSTERED INDEX [ix_name] ON [dbo].[customers] ([name])"]
+
+priv fn with(more: Vec<str>) -> Vec<str> { let v: Vec<str> = []; for x in CUSTOMERS { v.push(x.clone()) }; for x in more { v.push(x.clone()) }; v }
+
+test "each object is reported once, in its group" {
+    let a = with(["T||orders|CREATE TABLE [dbo].[orders]", "C|orders|id|[id] int NOT NULL", "R|orders|tr|CREATE TRIGGER tr", "P||p|SELECT 1", "V||v|SELECT 2", "R|customers|gone|CREATE TRIGGER gone"])
+    let b = with(["T||audit|CREATE TABLE [dbo].[audit]", "C|audit|x|[x] int NULL", "R|audit|tr|CREATE TRIGGER tr", "P||p|SELECT 3", "V||v|SELECT 2"])
+    // A column, a key and an index that change are a single difference, that of their table.
+    b[2] = "C|customers|name|[name] nvarchar(80) NULL"
+    b[3] = "Y|customers|PK__cust__9|~CONSTRAINT [PK__cust__9] ~PRIMARY KEY NONCLUSTERED ([id])"
+    b[4] = "I|customers|ix_name|CREATE UNIQUE NONCLUSTERED INDEX [ix_name] ON [dbo].[customers] ([name])"
+    assert changes(a, b, .SqlServer, USUAL) == ["~dbo.customers", "~dbo.p", "-dbo.orders", "-dbo.customers.gone", "+dbo.audit", "=1"]
+    assert changes(b, a, .SqlServer, USUAL) == ["~dbo.customers", "~dbo.p", "-dbo.audit", "+dbo.orders", "+dbo.customers.gone", "=1"]
+    assert changes(a, a, .SqlServer, NOTHING) == ["=6"]
+}
+
+test "names chosen by the engine only count if asked" {
+    let b = with([])
+    b[3] = "Y|customers|PK__cust__9|~CONSTRAINT [PK__cust__9] ~PRIMARY KEY CLUSTERED ([id])"
+    assert changes(with([]), b, .SqlServer, USUAL) == ["=1"] && changes(with([]), b, .SqlServer, NOTHING) == ["~dbo.customers", "=0"]
+    // A name chosen by someone always counts.
+    b[3] = "Y|customers|PK_customers|CONSTRAINT [PK_customers] PRIMARY KEY CLUSTERED ([id])"
+    assert changes(with([]), b, .SqlServer, USUAL) == ["~dbo.customers", "=0"]
+    let c = with(["C|customers|price|[price] int NOT NULL ~CONSTRAINT [DF__1] ~DEFAULT ((0))"])
+    assert changes(c, with(["C|customers|price|[price] int NOT NULL ~CONSTRAINT [DF__2] ~DEFAULT ((0))"]), .SqlServer, USUAL) == ["=1"]
+    assert changes(c, with(["C|customers|price|[price] int NOT NULL ~CONSTRAINT [DF__2] ~DEFAULT ((1))"]), .SqlServer, USUAL) == ["~dbo.customers", "=0"]
+}
+
+test "upper and lower case are the same name, except in PostgreSQL" {
+    let a: Vec<str> = ["T||T|CREATE TABLE [T]", "C|T|ID|[ID] int NOT NULL"]
+    let b: Vec<str> = ["T||t|CREATE TABLE [t]", "C|t|id|[id] int NOT NULL"]
+    assert changes(a, b, .SqlServer, USUAL) == ["=1"]
+    assert changes(a, b, .Postgres, USUAL) == ["-dbo.T", "+dbo.t", "=0"]
+}
+
+test "a definition that can't be seen is never equal" {
+    assert changes(["P||p||N"], ["P||p||N"], .SqlServer, ALL) == ["?dbo.p", "=0"]
+    assert changes(["P||p||N"], ["P||p|SELECT 1"], .SqlServer, ALL) == ["?dbo.p", "=0"]
+    assert changes(["T||t|CREATE TABLE [t]", "K|t|c|CONSTRAINT [c] CHECK (?)|N"], ["T||t|CREATE TABLE [t]", "K|t|c|CONSTRAINT [c] CHECK (?)|N"], .SqlServer, ALL) == ["?dbo.t", "=0"]
+    let s = sides(.Some(objects(["P||p||N"], .SqlServer)[0].clone()), .Some(objects(["P||p|SELECT 1"], .SqlServer)[0].clone()), .SqlServer, ALL)
+    assert s.left.len() == 0 && s.right.len() == 1
+}
+
+test "ignoring only affects the comparison" {
+    let a: Vec<str> = ["P||p|CREATE PROC p AS\n  SELECT 1 -- one"]
+    let b: Vec<str> = ["P||p|CREATE PROC p\nAS SELECT 1"]
+    assert changes(a, b, .SqlServer, ALL) == ["=1"] && changes(a, b, .SqlServer, USUAL) == ["~dbo.p", "=0"]
+    assert objects(a, .SqlServer)[0].text == "CREATE PROC p AS\n  SELECT 1 -- one"
+}
+
+test "the body of a PostgreSQL function is compared as code" {
+    let f = "F||f()|CREATE FUNCTION f() AS $$function$$BEGIN  RETURN 1; END$$function$$\n"
+    assert changes(["$f|plpgsql"], ["${f.replace("  ", " ")}|plpgsql"], .Postgres, USUAL) == ["=1"]
+    // In Python, white space matters.
+    assert changes(["$f|plpython3u"], ["${f.replace("  ", " ")}|plpython3u"], .Postgres, USUAL) == ["~dbo.f()", "=0"]
+}
+
+test "a table is a single text, with its columns as in the reference" {
+    let b = with(["C|customers|email|[email] varchar(9) NULL", "K|customers|ck|CONSTRAINT [ck] CHECK ([id]>(0))"])
+    b[1] = "C|customers|name|[name] nvarchar(80) NULL"
+    b[2] = "C|customers|id|[id] int NOT NULL"
+    let s = sides(.Some(objects(with([]), .SqlServer)[0].clone()), .Some(objects(b, .SqlServer)[0].clone()), .SqlServer, USUAL)
+    assert shown(s) == [
+        "CREATE TABLE [dbo].[customers] ( = CREATE TABLE [dbo].[customers] (",
+        "    [id] int NOT NULL, =     [id] int NOT NULL,",
+        " +     [email] varchar(9) NULL,",
+        "    [name] nvarchar(50) NULL, ~     [name] nvarchar(80) NULL,",
+        "    CONSTRAINT [PK__cust__1] PRIMARY KEY CLUSTERED ([id]) =     CONSTRAINT [PK__cust__1] PRIMARY KEY CLUSTERED ([id]),",
+        " +     CONSTRAINT [ck] CHECK ([id]>(0))",
+        ") = )",
+        "CREATE NONCLUSTERED INDEX [ix_name] ON [dbo].[customers] ([name]) = CREATE NONCLUSTERED INDEX [ix_name] ON [dbo].[customers] ([name])",
+    ]
+    assert s.blocks == [(2, 4), (5, 6)]
+    let c: Vec<str> = [b[0].clone(), b[2].clone(), b[1].clone(), b[3].clone(), b[4].clone()]
+    b.truncate(5)
+    // The order of the columns isn't compared.
+    assert changes(b, c, .SqlServer, NOTHING) == ["=1"]
+    let one = sides(.Some(objects(with([]), .SqlServer)[0].clone()), .None, .SqlServer, USUAL)
+    assert one.left.len() == 6 && one.right.len() == 0 && one.blocks.len() == 0
+}
+
+test "aligns the lines and finds each difference" {
+    assert drawn("a\nb\nc\nd\ne", "a\nx\nc\ne\nf", NOTHING) == ["a = a", "b ~ x", "c = c", "d - ", "e = e", " + f"]
+    assert drawn("a\nb", "a\nb", NOTHING) == ["a = a", "b = b"]
+    assert drawn("a", "b\nc", NOTHING) == ["a ~ b", " + c"]
+    assert drawn("a\nb\nc\na\nb\nb\na", "c\nb\na\nb\na\nc", NOTHING).len() < 11
+    // Splitting the lines in another way isn't a difference if white space is ignored.
+    let split = "SELECT a,\n  b\nFROM t\nWHERE x = 1"
+    assert drawn(split, "SELECT a, b\nFROM t\nWHERE x = 2", USUAL) == ["SELECT a, = SELECT a, b", "  b = ", "FROM t = FROM t", "WHERE x = 1 ~ WHERE x = 2"]
+    assert drawn(split, "SELECT a, b\nFROM t\nWHERE x = 2", NOTHING)[0] == "SELECT a, ~ SELECT a, b"
+}
+
+test "two huge texts without anything in common don't take forever" {
+    let (a, b) = ("start", "start")
+    for i in 0..20000u64 { a.push("\na$i"); b.push("\nb$i") }
+    a.push("\nend")
+    b.push("\nend")
+    let s = sides(.Some(objects(["P||p|$a"], .SqlServer)[0].clone()), .Some(objects(["P||p|$b"], .SqlServer)[0].clone()), .SqlServer, USUAL)
+    assert s.crude && s.lines.len() == 20002 && s.blocks == [(1, 20001)]
+}
+
+test "filters by type and by name" {
+    let a = objects(with(["P||customer_report|SELECT 1", "P||other|SELECT 1", "R|customers|tr|x"]), .SqlServer)
+    let b = objects(["P||other|SELECT 2"], .SqlServer)
+    let o = compare(a, b, .SqlServer, USUAL)
+    assert rows(o, a, b, .None, "") == [.Title { what: .Different, count: 1 }, .Object(0), .Title { what: .Missing, count: 2 }, .Object(1), .Object(2)]
+    assert rows(o, a, b, .Some(.Procedure), " CUSTOMER") == [.Title { what: .Missing, count: 1 }, .Object(2)]
+    assert rows(o, a, b, .Some(.View), "").len() == 0 && rows(o, a, b, .None, "zzz").len() == 0
+}
+
+test "the report says what changes in each table" {
+    let c = with(["P||p|SELECT 1"])
+    c[2] = "C|customers|name|[name] nvarchar(80) NULL"
+    let (a, b) = (objects(with([]), .SqlServer), objects(c, .SqlServer))
+    assert report(compare(a, b, .SqlServer, USUAL), a, b, "x", .SqlServer, USUAL, .En) == ["  Different (1)", "    table dbo.customers", "      - [name] nvarchar(50) NULL", "      + [name] nvarchar(80) NULL", "  Only in x (1)", "    procedure dbo.p"]
+}
+
+test "what is marked agrees with what is compared" {
+    // Texts made of the same few pieces, in every combination.
+    let pieces: Vec<str> = ["a", " ", "\n", "(", "'x'", "-- c\n", "="]
+    let texts: Vec<str> = []
+    for a in pieces { for b in pieces { for c in pieces { texts.push("s$a$b${c}e") } } }
+    for i in 0..texts.len() {
+        for j in [(i * 7 + 3) % texts.len(), (i * 31 + 1) % texts.len(), (i + 7) % texts.len()] {
+            for x in [ALL, USUAL, NOTHING, bmsql.sql.Ignore { spaces: false, names: false, comments: true }] {
+                let (a, b) = (objects(["P||p|${texts[i]}"], .SqlServer), objects(["P||p|${texts[j]}"], .SqlServer))
+                assert (sides(.Some(a[0].clone()), .Some(b[0].clone()), .SqlServer, x).blocks.len() == 0) == (compare(a, b, .SqlServer, x).equal == 1)
+            }
+        }
+    }
+}

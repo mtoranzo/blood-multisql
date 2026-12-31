@@ -1,0 +1,25 @@
+namespace bmsql.sql
+
+priv fn whole(sql: str) -> Piece { Piece { sql: sql.clone(), start: 0, end: 0, line: 1, times: 1, single: true } }
+
+test "only one statement, of those that have a plan, is explained" {
+    for e in [Engine.Postgres, Engine.MySql] {
+        for x in ["SELECT 1", "-- note\n(SELECT 1)", "with a as (select 1) delete from b", "UPDATE a SET b = ';'"] { assert has_plan(whole(x), e) }
+        for x in ["SELECT 1; DELETE FROM a", "ANALYZE DELETE FROM a", "(ANALYZE) DELETE FROM a", "CREATE TABLE a (b int)", "CALL p()", "COMMIT", ""] { assert !has_plan(whole(x), e) }
+    }
+}
+
+test "in SQL Server the text can't turn the plans off" {
+    for x in ["SET SHOWPLAN_XML OFF", "set /* x */ showplan_all off; DELETE FROM a"] { assert handles_plans(whole(x), .SqlServer) }
+    assert !handles_plans(whole("SELECT 'SHOWPLAN_XML' -- SHOWPLAN_XML"), .SqlServer) && !handles_plans(whole("SELECT showplan"), .Postgres)
+}
+
+test "an estimate never measures, and the text can't close its quotes" {
+    let x = estimate_sql(whole("DELETE FROM a WHERE b = '$$bmsql0_text$$'"), .Postgres)
+    assert x.contains("$$bmsql1_text$$EXPLAIN (FORMAT JSON) DELETE FROM a") && !x.contains("ANALYZE") && !x.contains("\nEXPLAIN")
+    assert estimate_sql(whole("SELECT 1"), .MySql) == "EXPLAIN FORMAT=JSON SELECT 1"
+}
+
+test "real rows are asked for only where there is one statement" {
+    assert measure_sql(whole("SELECT 1"), .Postgres).starts_with("EXPLAIN (ANALYZE") && measure_sql(whole("SELECT 1; DELETE FROM a"), .Postgres) == "SELECT 1; DELETE FROM a" && measure_sql(whole("SELECT 1"), .SqlServer) == "SELECT 1"
+}

@@ -1,0 +1,156 @@
+/// Sessions of a server: who is connected, what each one does and who blocks whom. It only looks: ending a session is up to whoever administers the server.
+/// The text of the statements stays in memory, because it can have data of others.
+namespace bmsql.sessions
+
+pub const NONE: u64 = bmsql.querier.NONE
+/// Sessions that are read.
+pub const MOST: u64 = 2000
+/// Letters of a statement.
+const LETTERS: u64 = 1000
+
+/// `Open` keeps a transaction without doing anything, and `Unseen` is one that the user can't look into.
+@derive(Copy, Eq) pub enum Doing { Waiting, Active, Open, Idle, Unseen }
+
+/// `ms` is how long it has been doing that. `by` are the ones that block it, and `own` says that it is of this application.
+pub struct Session { pub id: u64, pub user: str, pub db: str, pub doing: Doing, pub ms: Option<u64> = .None, pub by: Vec<u64> = [], pub own: bool = false, pub sql: str = "" }
+
+/// A session in its place. `level` is how many there are between it and the one that starts the blocking, and `blocks` how many wait for it directly.
+@derive(Copy, Eq) pub struct Line { pub session: u64, pub level: u64 = 0, pub blocks: u64 = 0 }
+
+/// `partial`: the permission of the user doesn't let all of them be seen, or not what they do.
+pub struct Reading { pub list: Vec<Session>, pub lines: Vec<Line>, pub partial: bool }
+
+priv fn weight(d: Doing) -> u64 { match d { .Waiting => 0, .Active => 1, .Open => 2, .Idle => 3, .Unseen => 4 } }
+
+/// Before another one: what it does, and then the one that has been at it the longest.
+priv fn compared(a: Session, b: Session) -> std.Ordering {
+    let (x, y) = (weight(a.doing), weight(b.doing))
+    if x != y { return if x < y { .Less } else { .Greater } }
+    let (m, n) = (a.ms ?? 0, b.ms ?? 0)
+    if m != n { return if m > n { .Less } else { .Greater } }
+    if a.id < b.id { .Less } else { .Greater }
+}
+
+/// First each blocking, from the one that starts it down to the last one that waits, and then the rest. Those that block each other in a circle go from the first one of it.
+pub fn arrange(list: Vec<Session>) -> Vec<Line> {
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..list.len() { at.insert(list[i].id, i) }
+    let below: Vec<Vec<u64>> = []
+    for _ in 0..list.len() { below.push([]) }
+    let waits = Vec.filled<bool>(list.len(), false)
+    for i in 0..list.len() { for b in list[i].by { if at.lookup(b) is .Some(k) { if k != i && !below[k].contains(i) { below[k].push(i); waits[i] = true } } } }
+    let order: Vec<u64> = []
+    for i in 0..list.len() { order.push(i) }
+    order.sort_by { a, b => compared(list[a], list[b]) }
+    let out: Vec<Line> = []
+    let placed = Vec.filled<bool>(list.len(), false)
+    // In the second round, only those of a circle are left among the ones that block.
+    for round in 0u64..3 {
+        for r in order {
+            if placed[r] || (round == 0 && (below[r].len() == 0 || waits[r])) || (round == 1 && below[r].len() == 0) { continue }
+            let left: Vec<(u64, u64)> = [(r, 0)]
+            while left.len() > 0 {
+                let (i, level) = left[left.len() - 1]
+                let _ = try left.pop()
+                if placed[i] { continue }
+                placed[i] = true
+                out.push(Line { session: i, level, blocks: below[i].len() })
+                let next = below[i].clone()
+                next.sort_by { a, b => compared(list[b], list[a]) }
+                for k in next { left.push((k, level + 1)) }
+            }
+        }
+    }
+    out
+}
+
+/// How many wait for another one.
+pub fn blocked(list: Vec<Session>) -> u64 { let n: u64 = 0; for x in list { if x.by.len() > 0 { n += 1 } }; n }
+
+pub fn Doing.text(d: Doing, lang: bmsql.lang.Lang) -> str {
+    match d {
+        .Waiting => lang.tr("waiting", "esperando")
+        .Active => lang.tr("active", "activa")
+        .Open => lang.tr("transaction open", "transacción abierta")
+        .Idle => lang.tr("idle", "sin actividad")
+        .Unseen => lang.tr("not available", "no disponible")
+    }
+}
+
+/// "blocked by 63", and "blocks 2" for the one that starts it.
+pub fn blocking_text(x: Session, l: Line, lang: bmsql.lang.Lang) -> str {
+    let out: Vec<str> = []
+    if x.by.len() > 0 { let ids: Vec<str> = []; for b in x.by { ids.push("$b") }; let t = std.text.join(ids, ", "); out.push(if ids.len() == 1 { lang.tr("blocked by $t", "la bloquea $t") } else { lang.tr("blocked by $t", "la bloquean $t") }) }
+    if l.blocks > 0 { out.push(lang.tr("blocks ${l.blocks}", "bloquea a ${l.blocks}")) }
+    std.text.join(out, ", ")
+}
+
+/// Rows as the queries return them: number, user, database, what it does, milliseconds, who blocks it separated by blanks, whether it is of this application, and its statement.
+pub fn build(rows: Vec<Vec<str>>) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for r in rows {
+        let id = number(r[0]) ?? 0
+        let by: Vec<u64> = []
+        for t in r[5].split(" ") { if number(t) is .Some(n) { if n != 0 && n != id && !by.contains(n) { by.push(n) } } }
+        // A session can be running several things at once: it is seen once, with what holds it up.
+        if out.len() > 0 { if out[out.len() - 1].id == id { let k = out.len() - 1; for b in by { if !out[k].by.contains(b) { out[k].by.push(b) } }; if by.len() > 0 { out[k].doing = .Waiting }; continue } }
+        let doing: Doing = if by.len() > 0 { .Waiting } else { match r[3] { "active" => .Active, "open" => .Open, "idle" => .Idle, _ => .Unseen } }
+        out.push(Session { id, user: text(r[1]), db: text(r[2]), doing, ms: number(r[4]), by: move by, own: r[6] == "1", sql: bmsql.run.flat(text(r[7])).trim().clone() })
+    }
+    out
+}
+
+priv fn text(t: str) -> str { if t == "NULL" { "" } else { t.clone() } }
+
+/// A clock that moved back gives a negative time: it isn't known.
+priv fn number(t: str) -> Option<u64> { try { .Some(std.num.parse_u64(t.trim())?) } catch { _ => .None } }
+
+// ---- Reading
+
+const ALLOWED: str = "SELECT CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') = 1 OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE') = 1 THEN '1' ELSE '0' END"
+
+/// `whole`: the user can see every session. Without that permission, asking for the texts would be an error.
+fn list_sql(engine: bmsql.sql.Engine, whole: bool) -> str {
+    match engine {
+        // The number of the process, given by the driver, tells this application from another copy of it.
+        .SqlServer => {
+            let sql = if whole { "LEFT(COALESCE(SUBSTRING(x.text, r.statement_start_offset / 2 + 1, CASE WHEN r.statement_end_offset > 0 THEN (r.statement_end_offset - r.statement_start_offset) / 2 + 1 ELSE $LETTERS END), x.text), $LETTERS)" } else { "''" }
+            let texts = if whole { "OUTER APPLY (SELECT TOP 1 c.most_recent_sql_handle FROM sys.dm_exec_connections c WHERE c.session_id = s.session_id ORDER BY c.connect_time) c OUTER APPLY sys.dm_exec_sql_text(COALESCE(r.sql_handle, c.most_recent_sql_handle)) x" } else { "" }
+            let since = if whole { "(SELECT MIN(a.transaction_begin_time) FROM sys.dm_tran_session_transactions t JOIN sys.dm_tran_active_transactions a ON a.transaction_id = t.transaction_id WHERE t.session_id = s.session_id)" } else { "NULL" }
+            "SELECT TOP $MOST s.session_id, s.login_name, DB_NAME(s.database_id), CASE WHEN r.session_id IS NOT NULL THEN 'active' WHEN s.open_transaction_count > 0 THEN 'open' ELSE 'idle' END, CASE WHEN r.session_id IS NOT NULL THEN CONVERT(bigint, r.total_elapsed_time) ELSE CONVERT(bigint, DATEDIFF(second, CASE WHEN s.open_transaction_count > 0 THEN COALESCE($since, s.last_request_end_time) ELSE s.last_request_end_time END, GETDATE())) * 1000 END, COALESCE(r.blocking_session_id, 0), CASE WHEN s.host_process_id = me.host_process_id AND s.host_name = me.host_name THEN 1 ELSE 0 END, $sql FROM sys.dm_exec_sessions s JOIN sys.dm_exec_sessions me ON me.session_id = @@SPID LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id $texts WHERE s.is_user_process = 1 AND s.session_id <> @@SPID ORDER BY s.session_id"
+        }
+        // The driver doesn't give the number of the process: it is of this application if it has its name, its user and its address.
+        .Postgres => "SELECT a.pid, a.usename, a.datname, CASE WHEN a.state IS NULL THEN '' WHEN a.state LIKE 'idle in transaction%' THEN 'open' WHEN a.state LIKE 'idle%' THEN 'idle' ELSE 'active' END, floor(extract(epoch FROM clock_timestamp() - CASE WHEN a.state LIKE 'idle in transaction%' THEN a.xact_start WHEN a.state LIKE 'idle%' THEN a.state_change ELSE a.query_start END) * 1000)::bigint, array_to_string(pg_blocking_pids(a.pid), ' '), CASE WHEN a.application_name = me.application_name AND a.usename = me.usename AND a.client_addr IS NOT DISTINCT FROM me.client_addr THEN 1 ELSE 0 END, left(a.query, $LETTERS) FROM pg_stat_activity a, pg_stat_activity me WHERE me.pid = pg_backend_pid() AND a.pid <> me.pid AND a.datid IS NOT NULL AND COALESCE(to_jsonb(a)->>'backend_type', 'client backend') = 'client backend' ORDER BY a.pid LIMIT $MOST"
+        .MySql => "SELECT p.id, p.user, p.db, CASE WHEN p.command = 'Sleep' THEN 'idle' ELSE 'active' END, p.time * 1000, '', 0, LEFT(p.info, $LETTERS) FROM information_schema.processlist p WHERE p.id <> CONNECTION_ID() ORDER BY p.id LIMIT $MOST"
+    }
+}
+
+/// What MySQL has in other places, which may not be allowed: open transactions, blockings and what is of this application.
+const MYSQL_OPEN: str = "SELECT trx_mysql_thread_id, TIMESTAMPDIFF(SECOND, trx_started, NOW()) * 1000 FROM information_schema.innodb_trx"
+const MYSQL_BLOCKS: str = "SELECT waiting_pid, blocking_pid FROM sys.innodb_lock_waits"
+const MYSQL_OWN: str = "SELECT a.processlist_id, '1' FROM performance_schema.session_account_connect_attrs a JOIN performance_schema.session_account_connect_attrs b ON b.processlist_id = CONNECTION_ID() AND b.attr_name = '_pid' AND b.attr_value = a.attr_value WHERE a.attr_name = '_pid'"
+
+/// Never tried against a real server.
+fn complete_mysql(mut rows: Vec<Vec<str>>, opened: Vec<Vec<str>>, blocks: Vec<Vec<str>>, own: Vec<Vec<str>>) {
+    for i in 0..rows.len() {
+        for x in opened { if x[0] == rows[i][0] && rows[i][3] == "idle" { rows[i][3] = "open"; rows[i][4] = x[1].clone() } }
+        for x in blocks { if x[0] == rows[i][0] { rows[i][5] = "${rows[i][5]} ${x[1]}" } }
+        for x in own { if x[0] == rows[i][0] { rows[i][6] = "1" } }
+    }
+}
+
+const HIDDEN: str = "<insufficient privilege>"
+
+pub fn read(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Reading needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let whole = engine != .SqlServer || c.scalar(ALLOWED, active)? == "1"
+    let rows = bmsql.catalog.rows_of(c, list_sql(engine, whole), active)?
+    let partial = !whole
+    if engine == .MySql {
+        let opened = bmsql.catalog.optional(c, MYSQL_OPEN, active)
+        partial = opened is .None
+        complete_mysql(mut rows, opened ?? [], bmsql.catalog.optional(c, MYSQL_BLOCKS, active) ?? [], bmsql.catalog.optional(c, MYSQL_OWN, active) ?? [])
+    }
+    for i in 0..rows.len() { if rows[i][7] == HIDDEN { rows[i][7] = ""; partial = true } }
+    let list = build(rows)
+    Reading { lines: arrange(list), list: move list, partial }
+}

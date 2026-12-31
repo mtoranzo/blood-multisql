@@ -89,7 +89,7 @@ pub fn outcome(phases: Vec<bmsql.runner.Phase>, canceled: bool, lang: bmsql.lang
         match f { .Committed => committed += 1, .Error => errors += 1, .Unsure => unsure += 1, _ => rest += 1 }
     }
     let t = ""
-    add_count(mut t, committed, lang.tr("committed", "aplicada"), lang.tr("committed", "aplicadas"))
+    add_count(mut t, committed, lang.tr("committed", "confirmada"), lang.tr("committed", "confirmadas"))
     add_count(mut t, errors, lang.tr("failed", "con error"), lang.tr("failed", "con error"))
     add_count(mut t, unsure, lang.tr("to check", "para revisar"), lang.tr("to check", "para revisar"))
     add_count(mut t, rest, lang.tr("unchanged", "sin cambios"), lang.tr("unchanged", "sin cambios"))

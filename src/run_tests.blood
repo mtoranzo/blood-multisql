@@ -37,6 +37,17 @@ test "the status of a script depends on how the database ended" {
     assert d.len() == 2 && d[0].db == 1 && different(d) == 1
 }
 
+test "the report counts the databases, in agreement" {
+    let c = sample()
+    assert bmsql.report.text(c).contains("Databases (2): 2 committed")
+    c.lang = .Es
+    assert bmsql.report.text(c).contains("Bases (2): 2 confirmadas")
+    c.phases[1] = .Unsure
+    assert bmsql.report.text(c).contains("Bases (2): 1 confirmada, 1 revisar a mano")
+    c.phases = [.RolledBack, .RolledBack]
+    assert bmsql.report.text(c).contains("Bases (2): 2 volvieron atrás")
+}
+
 test "the PDF has a correct offset table" {
     let p = bmsql.report.pdf("Validación (1)\n${"x".repeat(200)}")
     let k = p.find("2 0 obj") ?? 0

@@ -1,0 +1,61 @@
+/// Pieces of SQL with a name, to use them again. They are in %APPDATA%\BloodMultiSQL\snippets.json.
+namespace bmsql.snippets
+
+/// `only`: 0 is for all, 1 SQL Server, 2 PostgreSQL, 3 MySQL.
+@derive(std.Eq, std.Json) pub struct Snippet { pub name: str = "", pub sql: str = "", pub only: u64 = 0 }
+
+@derive(std.Eq, std.Json) pub struct Shelf { pub list: Vec<Snippet> = [] }
+
+pub const MOST: u64 = 500
+pub const MOST_TEXT: u64 = 500_000
+
+pub enum Error { Failed { reason: str } }
+
+priv fn number(engine: bmsql.sql.Engine) -> u64 { match engine { .SqlServer => 1, .Postgres => 2, .MySql => 3 } }
+
+/// Positions of the ones that are of use on an engine; without one, all.
+pub fn Shelf.for_engine(x: Shelf, engine: Option<bmsql.sql.Engine>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..x.list.len() { if engine is .Some(e) { if x.list[i].only != 0 && x.list[i].only != number(e) { continue } }; out.push(i) }
+    out
+}
+
+/// The ones that come with the application. They only read.
+pub fn initial(lang: bmsql.lang.Lang) -> Shelf {
+    let sizes = lang.tr("Tables by size", "Tablas por tamaño")
+    let sessions = lang.tr("Open sessions", "Sesiones abiertas")
+    let find = lang.tr("Find a column by name", "Buscar una columna por nombre")
+    let twice = lang.tr("Repeated values of a column", "Valores repetidos de una columna")
+    let change = lang.tr("-- Change id for the text to look for\n", "-- Cambiá id por el texto que buscás\n")
+    let column = lang.tr("<column, name>", "<columna, nombre>")
+    let table = lang.tr("<table, name>", "<tabla, nombre>")
+    let repeated = "SELECT $column, COUNT(*) AS times\nFROM $table\nGROUP BY $column\nHAVING COUNT(*) > 1\nORDER BY times DESC;"
+    Shelf { list: [
+        Snippet { only: 1, name: sizes.clone(), sql: "SELECT TOP 50 s.name AS [schema], t.name AS [table],\n    SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count END) AS [rows],\n    SUM(p.reserved_page_count) * 8 / 1024 AS mb\nFROM sys.dm_db_partition_stats p\nJOIN sys.tables t ON t.object_id = p.object_id\nJOIN sys.schemas s ON s.schema_id = t.schema_id\nGROUP BY s.name, t.name\nORDER BY SUM(p.reserved_page_count) DESC;" }
+        Snippet { only: 1, name: sessions.clone(), sql: "SELECT s.session_id, s.login_name, s.host_name, DB_NAME(s.database_id) AS [database], s.status,\n    r.command, r.wait_type, r.blocking_session_id, s.last_request_start_time\nFROM sys.dm_exec_sessions s\nLEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id\nWHERE s.is_user_process = 1\nORDER BY s.session_id;" }
+        Snippet { only: 1, name: find.clone(), sql: "${change}SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE\nFROM INFORMATION_SCHEMA.COLUMNS\nWHERE COLUMN_NAME LIKE '%id%'\nORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME;" }
+        Snippet { only: 2, name: sizes.clone(), sql: "SELECT n.nspname AS schema, c.relname AS table, c.reltuples::bigint AS about_rows,\n    pg_total_relation_size(c.oid) / 1048576 AS mb\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')\nORDER BY pg_total_relation_size(c.oid) DESC\nLIMIT 50;" }
+        Snippet { only: 2, name: sessions.clone(), sql: "SELECT pid, usename, datname, client_addr, state, wait_event_type, query_start, query\nFROM pg_stat_activity\nWHERE backend_type = 'client backend'\nORDER BY pid;" }
+        Snippet { only: 2, name: find.clone(), sql: "${change}SELECT table_schema, table_name, column_name, data_type\nFROM information_schema.columns\nWHERE column_name ILIKE '%id%'\nORDER BY table_schema, table_name, column_name;" }
+        Snippet { only: 3, name: sizes, sql: "SELECT table_name, table_rows AS about_rows, ROUND((data_length + index_length) / 1048576) AS mb\nFROM information_schema.tables\nWHERE table_schema = DATABASE()\nORDER BY data_length + index_length DESC\nLIMIT 50;" }
+        Snippet { only: 3, name: sessions, sql: "SELECT id, user, host, db, command, time, state\nFROM information_schema.processlist\nORDER BY id;" }
+        Snippet { only: 3, name: find, sql: "${change}SELECT table_name, column_name, column_type\nFROM information_schema.columns\nWHERE table_schema = DATABASE() AND column_name LIKE '%id%'\nORDER BY table_name, column_name;" }
+        Snippet { name: twice, sql: repeated }
+    ] }
+}
+
+/// Without a file, the initial ones.
+pub fn load(dir: str, lang: bmsql.lang.Lang) -> Shelf needs { std.sys.Fs } fails { Error } {
+    let path = "$dir\\snippets.json"
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return initial(lang) }
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't read $path", "No se pudo leer $path") } }
+    std.json.decode<Shelf>(bmsql.file.decode_bytes(b)) catch { std.json.Bad { .. } => fail Error.Failed { reason: lang.tr("The snippets are damaged: $path", "Los fragmentos están dañados: $path") } }
+}
+
+pub fn save(dir: str, x: Shelf, lang: bmsql.lang.Lang) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\snippets.json", std.bytes.of_str(std.json.encode(x)))?
+    } catch { std.sys.IoError { .. } => fail Error.Failed { reason: lang.tr("Couldn't save the snippets in $dir", "No se pudieron guardar los fragmentos en $dir") } }
+}
