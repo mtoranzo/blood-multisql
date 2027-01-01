@@ -1,0 +1,330 @@
+/// Changes from a query tab, plans and sessions on Oracle. After each case, another connection looks at what remained. Drops and recreates the users BM_1 to BM_3 and BM_POOR.
+namespace bmsql.integration
+
+const ME: str = "SELECT sid || ',' || serial# AS x FROM v$$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')"
+/// It takes long and has no code that could commit.
+const SLOW: str = "SELECT COUNT(*) AS n FROM all_objects a, all_objects b, all_objects c WHERE a.object_id + b.object_id + c.object_id = -1"
+/// Rows and sum of the prices, seen from outside.
+const GOODS: str = "SELECT COUNT(*) || ' ' || SUM(price) FROM goods"
+const THINGS: str = "SELECT COUNT(*) || ' ' || SUM(amount) FROM stock"
+
+priv fn apart(h: Heard) -> bmsql.querier.Apart { if h.end.change is .Some(x) { x.apart } else { .Nothing } }
+
+/// Ends one of the sessions opened here.
+priv fn kill(system: str, session: str) needs { bmsql.odbc.Api } { let _ = one_value(system, "ALTER SYSTEM KILL SESSION '$session' IMMEDIATE") }
+
+priv fn oracle_changes(mut c: Tally, password: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    if bmsql.odbc.driver_oracle().len() == 0 { return }
+    let system = oracle_at("SYSTEM", password, "")
+    if one_value(system, "SELECT 1 FROM dual") != "1" { return }
+    drop_users(system)
+    let admin = bmsql.runner.Target { db: 0, engine: .Oracle, conn_str: system.clone() }
+    prepare(admin, ["CREATE USER BM_1 NO AUTHENTICATION DEFAULT TABLESPACE SYSAUX", "GRANT CREATE TABLE, UNLIMITED TABLESPACE TO BM_1", "CREATE USER BM_POOR IDENTIFIED BY \"$password\"", "GRANT CREATE SESSION TO BM_POOR"])
+    let a = bmsql.runner.Target { db: 0, engine: .Oracle, conn_str: oracle_at("SYSTEM", password, "BM_1") }
+    let poor = bmsql.runner.Target { db: 1, engine: .Oracle, conn_str: oracle_at("BM_POOR", password, "BM_1") }
+    prepare(a, ["CREATE TABLE goods (id INT PRIMARY KEY, price INT CHECK (price >= 0))", "CREATE TABLE seen (x INT)", "CREATE TABLE late (x INT UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO goods VALUES (1, 10)", "INSERT INTO goods VALUES (2, 20)", "INSERT INTO goods VALUES (3, 30)",
+        "CREATE PROCEDURE p_commit IS BEGIN COMMIT; END;",
+        "CREATE PROCEDURE p_more IS BEGIN COMMIT; UPDATE goods SET price = price WHERE id = 1; END;",
+        "CREATE PROCEDURE p_roll IS BEGIN ROLLBACK; END;",
+        "CREATE PROCEDURE p_apart IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN INSERT INTO seen VALUES (1); COMMIT; END;",
+        "CREATE FUNCTION f_apart RETURN NUMBER IS BEGIN p_apart; RETURN 1; END;",
+        "CREATE PROCEDURE p_table IS BEGIN EXECUTE IMMEDIATE 'CREATE TABLE made (a INT)'; END;",
+        "CREATE PROCEDURE p_wait(s NUMBER) IS BEGIN DBMS_SESSION.SLEEP(s); END;",
+        "CREATE FUNCTION wipe RETURN NUMBER IS BEGIN EXECUTE IMMEDIATE 'DELETE FROM BM_1.stock'; RETURN 1; END;",
+        "CREATE TABLE stock (id INT PRIMARY KEY, name VARCHAR2(40), amount INT, lasts INTERVAL DAY TO SECOND)",
+        "INSERT INTO stock SELECT level, 'item ' || level, MOD(level, 100), NUMTODSINTERVAL(level, 'SECOND') FROM dual CONNECT BY level <= 20000",
+        "BEGIN DBMS_STATS.GATHER_TABLE_STATS('BM_1', 'STOCK'); END;"])
+    prepare(admin, ["GRANT SELECT, UPDATE ON BM_1.goods TO BM_POOR", "GRANT SELECT ON BM_1.stock TO BM_POOR", "GRANT EXECUTE ON BM_1.p_apart TO BM_POOR", "GRANT EXECUTE ON BM_1.p_commit TO BM_POOR"])
+    let r = bmsql.reader.Reader.new(.En, 8, 8)
+    scope {
+        let t = fork { bmsql.reader.serve(r) }
+        oracle_tab(mut c, r, a, poor, system)
+        oracle_plans(mut c, r, a, poor)
+        oracle_sessions(mut c, r, a, poor, system)
+        r.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+    bmsql.reader.Reader.close(move r)
+    drop_users(system)
+}
+
+priv fn oracle_tab(mut c: Tally, r: bmsql.reader.Reader, a: bmsql.runner.Target, poor: bmsql.runner.Target, system: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let at = a.conn_str.clone()
+    let id: u64 = 3000
+    let tab: u64 = 300
+    std.sys.Stdio.eprintln("Oracle: changes from a tab")
+    std.sys.Stdio.eprintln("  Automatic")
+    id += 1
+    change(r, id, tab, a, "INSERT INTO goods VALUES (4, 40);\nUPDATE goods SET price = 11 WHERE id = 1;\nSELECT price FROM goods WHERE id = 1", Way {})
+    let h = hear(r, id)
+    check(mut c, "commits everything, and it is there", state(h) == .Committed && one_value(at, GOODS) == "4 101" && h.tables.len() == 1 && h.tables[0].rows[0][0] == "11")
+    check(mut c, "counts each statement and the total", count(h) == .Exact(2) && apart(h) == .Nothing && h.messages.contains("Line 1: 1 row affected.") && h.messages.contains("Line 2: 1 row affected."))
+    id += 1
+    change(r, id, tab, a, "UPDATE goods SET price = 99 WHERE id = 1;\nDELETE FROM goods WHERE id = 4;\nUPDATE goods SET price = -1 WHERE id = 2;\nDELETE FROM goods WHERE id = 3", Way {})
+    h = hear(r, id)
+    check(mut c, "an error in the middle undoes everything", state(h) == .RolledBack && h.end.piece == 2 && h.end.line == 3 && one_value(at, GOODS) == "4 101")
+    for x in [SLOW, "BEGIN p_wait(25); END;"] {
+        id += 1
+        change(r, id, tab, a, "UPDATE goods SET price = 99 WHERE id = 1;\n${x.clone()}\n/\nDELETE FROM goods WHERE id = 3", Way {})
+        pause(1500)
+        let t0 = std.perf.now_ns()
+        let _ = r.drop(id)
+        h = hear(r, id)
+        check(mut c, "stopping in the middle undoes everything (${(std.perf.now_ns() - t0) / 1_000_000} ms)", state(h) == .RolledBack && h.end.stopped && one_value(at, GOODS) == "4 101" && std.perf.now_ns() - t0 < 10_000_000_000)
+    }
+    id += 1
+    change(r, id, tab, a, "SELECT * FROM goods", Way {})
+    h = hear(r, id)
+    check(mut c, "what only reads leaves nothing open", state(h) == .None && h.tables[0].rows.len() == 4)
+    id += 1
+    change(r, id, tab, a, "SELECT id, lasts FROM stock ORDER BY id", Way {})
+    h = hear(r, id)
+    check(mut c, "and shows what its driver doesn't know how to give", h.end.error == "" && h.tables.len() == 1 && h.tables[0].rows.len() == 5 && h.tables[0].rows[0][1].contains("00:00:01"))
+    id += 1
+    change(r, id, tab, a, "BEGIN\n  UPDATE goods SET price = 12 WHERE id = 1;\n  DBMS_OUTPUT.PUT_LINE('hello ñ');\nEND;", Way {})
+    h = hear(r, id)
+    check(mut c, "a block is committed, says what it says, and its rows aren't invented", state(h) == .Committed && count(h) == .Silent && h.messages.contains("hello ñ\n") && one_value(at, "SELECT price FROM goods WHERE id = 1") == "12")
+    id += 1
+    change(r, id, tab, a, "MERGE INTO goods g USING (SELECT 1 k FROM dual UNION SELECT 40 FROM dual) s ON (g.id = s.k) WHEN MATCHED THEN UPDATE SET price = 11 WHEN NOT MATCHED THEN INSERT VALUES (40, 2);\nDELETE FROM goods WHERE id > 30", Way {})
+    h = hear(r, id)
+    check(mut c, "MERGE", state(h) == .Committed && h.messages.contains("Line 1: 2 rows affected.\n") && one_value(at, GOODS) == "4 101")
+
+    std.sys.Stdio.eprintln("  What isn't committed by itself")
+    for commits in [false, true] {
+        id += 1
+        change(r, id, tab, a, "UPDATE goods SET price = price + 1", Way {})
+        h = hear(r, id)
+        check(mut c, "an UPDATE without WHERE waits, with its rows", state(h) == .Open && count(h) == .Exact(4) && (h.end.change ?? bmsql.querier.Change { state: .None }).risk == "UPDATE" && one_value(at, GOODS) == "4 101")
+        let end = settle(r, tab, a, commits).0
+        check(mut c, if commits { "committed, it stays" } else { "rolled back, it is as it was" }, end == (if commits { bmsql.transaction.State.Committed } else { .RolledBack }) && one_value(at, GOODS) == (if commits { "4 105" } else { "4 101" }))
+    }
+
+    std.sys.Stdio.eprintln("  Manual")
+    tab += 1; id += 1
+    change(r, id, tab, a, "DELETE FROM goods WHERE id = 4", Way { manual: true })
+    h = hear(r, id)
+    check(mut c, "it waits", state(h) == .Open && count(h) == .Exact(1))
+    id += 1
+    change(r, id, tab, a, "UPDATE goods SET price = 60 WHERE id = 3;\nUPDATE goods SET price = -5 WHERE id = 2", Way { manual: true, joins: true })
+    h = hear(r, id)
+    check(mut c, "one that fails only undoes itself", state(h) == .Open && h.end.error.len() > 0 && count(h) == .Exact(1))
+    id += 1
+    change(r, id, tab, a, "SELECT COUNT(*) || ' ' || SUM(price) AS x FROM goods", Way { manual: true, joins: true })
+    h = hear(r, id)
+    check(mut c, "what came before is still pending, and only that", h.tables[0].rows[0][0] == "3 64" && state(h) == .Open)
+    id += 1
+    change(r, id, tab, a, "DELETE FROM goods WHERE id = 2;\n$SLOW", Way { manual: true, joins: true })
+    pause(1500)
+    let _ = r.drop(id)
+    h = hear(r, id)
+    check(mut c, "stopping one only undoes that one", state(h) == .Open && h.end.stopped)
+    check(mut c, "and the rest is committed", settle(r, tab, a, true).0 == .Committed && one_value(at, GOODS) == "3 64")
+
+    std.sys.Stdio.eprintln("  What commits without being asked")
+    for x in ["BEGIN p_commit; END;", "BEGIN p_more; END;", "BEGIN p_roll; END;", "BEGIN p_table; END;", "DECLARE s VARCHAR2(20) := 'COM'; BEGIN s := s || 'MIT'; EXECUTE IMMEDIATE s; END;"] {
+        id += 1
+        change(r, id, tab, a, "UPDATE goods SET price = price WHERE id = 1;\n$x", Way { manual: true })
+        h = hear(r, id)
+        check(mut c, "$x: it isn't claimed either way", state(h) == .Unknown)
+    }
+    id += 1
+    change(r, id, tab, poor, "UPDATE goods SET price = price WHERE id = 1;\nBEGIN p_commit; END;", Way { manual: true })
+    h = hear(r, id)
+    check(mut c, "nor by who can't see the commits", state(h) == .Unknown)
+    let _ = one_value(at, "DELETE FROM seen")
+    id += 1
+    change(r, id, tab, a, "UPDATE goods SET price = 1 WHERE id = 1;\nBEGIN p_apart; END;", Way { manual: true })
+    h = hear(r, id)
+    let told_apart = false
+    for m in h.messages.split("\n") { if m.contains("Line 2") && m.contains("apart") { told_apart = true } }
+    check(mut c, "what is committed apart is told, and the rest still waits", state(h) == .Open && apart(h) == .Something && told_apart)
+    check(mut c, "going back undoes only what was pending", settle(r, tab, a, false).0 == .RolledBack && one_value(at, GOODS) == "3 64" && one_value(at, "SELECT COUNT(*) FROM seen") == "1")
+    id += 1
+    change(r, id, tab, a, "SELECT f_apart() AS x FROM dual", Way {})
+    h = hear(r, id)
+    check(mut c, "also from a function of a SELECT", state(h) == .None && apart(h) == .Something && one_value(at, "SELECT COUNT(*) FROM seen") == "2")
+    id += 1
+    change(r, id, tab, poor, "BEGIN p_apart; END;", Way { manual: true })
+    h = hear(r, id)
+    check(mut c, "without permission it says that it can't know", state(h) == .Open && apart(h) == .Unseen && settle(r, tab, poor, false).0 == .RolledBack)
+    id += 1
+    change(r, id, tab, a, "INSERT INTO late VALUES (1);\nINSERT INTO late VALUES (1)", Way {})
+    h = hear(r, id)
+    check(mut c, "a COMMIT that the server refuses is undone, with its reason", state(h) == .RolledBack && h.end.error.contains("ORA-02091") && one_value(at, "SELECT COUNT(*) FROM late") == "0")
+    for x in ["COMMIT", "SAVEPOINT x", "CREATE TABLE x (a INT)", "TRUNCATE TABLE goods", "SET ECHO ON", "ALTER SESSION SET CURRENT_SCHEMA = SYS"] { check(mut c, "$x isn't sent", is_barred(a, x)) }
+
+    std.sys.Stdio.eprintln("  Time and connection")
+    let before = one_value(at, GOODS)
+    tab += 1; id += 1
+    change(r, id, tab, a, "UPDATE goods SET price = 1 WHERE id = 1", Way { manual: true, wait_s: 2 })
+    h = hear(r, id)
+    check(mut c, "goes back by itself after its time", state(h) == .Open && settled(r, tab, 20).0 == .Expired && one_value(at, GOODS) == before)
+    id += 1
+    change(r, id, tab, a, "DELETE FROM goods", Way { manual: true, joins: true })
+    h = hear(r, id)
+    check(mut c, "what came late isn't run on its own", h.end.error.contains("wasn't run") && one_value(at, GOODS) == before)
+    id += 1
+    change(r, id, tab, a, "$ME;\nUPDATE goods SET price = 1 WHERE id = 1", Way { manual: true })
+    h = hear(r, id)
+    kill(system, h.tables[0].rows[0][0])
+    check(mut c, "a session ended while it waits: seen without asking, and undone", settled(r, tab, 30).0 == .Lost && one_value(at, GOODS) == before)
+    id += 1
+    change(r, id, tab, a, "$ME;\nUPDATE goods SET price = 1 WHERE id = 1", Way { manual: true })
+    h = hear(r, id)
+    kill(system, h.tables[0].rows[0][0])
+    check(mut c, "ended just before committing: undone, not doubtful", settle(r, tab, a, true).0 == .Lost && one_value(at, GOODS) == before)
+    for hidden in [false, true] {
+        id += 1
+        change(r, id, tab, a, "$ME;\nUPDATE goods SET price = 1 WHERE id = 1;\n${if hidden { "BEGIN p_wait(25); END;" } else { SLOW }}", Way {})
+        let mine = ""
+        let f0 = std.perf.now_ns()
+        while mine.len() == 0 && std.perf.now_ns() - f0 < 10_000_000_000 { pause(20); for x in r.take() { if x.found is .Part(part) { if part.table is .Some(tb) { mine = tb.rows[0][0].clone() } } } }
+        pause(1000)
+        kill(system, mine)
+        h = hear(r, id)
+        check(mut c, if hidden { "with code that isn't seen, it isn't claimed" } else { "a session ended during a run: undone" }, state(h) == (if hidden { bmsql.transaction.State.Unknown } else { .Lost }) && one_value(at, GOODS) == before)
+    }
+
+    std.sys.Stdio.eprintln("  Locks")
+    let other = tab + 50
+    id += 1
+    change(r, id, other, a, "UPDATE goods SET price = 7 WHERE id = 1", Way { manual: true })
+    let _ = hear(r, id)
+    tab += 1; id += 1
+    change(r, id, tab, a, "UPDATE goods SET price = 8 WHERE id = 3", Way { manual: true })
+    let _ = hear(r, id)
+    id += 1
+    change(r, id, tab, a, "UPDATE goods SET price = 8 WHERE id = 1", Way { manual: true, joins: true })
+    pause(1500)
+    let t0 = std.perf.now_ns()
+    let _ = r.drop(id)
+    h = hear(r, id)
+    check(mut c, "one that waits for a lock can be stopped (${(std.perf.now_ns() - t0) / 1_000_000} ms)", h.end.stopped && state(h) == .Open && std.perf.now_ns() - t0 < 10_000_000_000)
+    id += 1
+    t0 = std.perf.now_ns()
+    change(r, id, tab, a, "UPDATE goods SET price = 8 WHERE id = 1", Way { manual: true, joins: true })
+    h = hear(r, id)
+    let took = (std.perf.now_ns() - t0) / 1_000_000
+    check(mut c, "or it doesn't wait forever ($took ms), and what it had is still pending", h.end.error.contains("It waited 30 s") && !h.end.stopped && state(h) == .Open && took > 25000 && took < 45000)
+    check(mut c, "each one keeps its own", settle(r, tab, a, true).0 == .Committed && settle(r, other, a, false).0 == .RolledBack && one_value(at, "SELECT price FROM goods WHERE id = 3") == "8" && one_value(at, "SELECT price FROM goods WHERE id = 1") != "7")
+
+    std.sys.Stdio.eprintln("  A closed tab")
+    before = one_value(at, GOODS)
+    id += 1
+    change(r, id, tab, a, "DELETE FROM goods", Way {})
+    let _ = hear(r, id)
+    r.leave(tab, 0)
+    pause(1000)
+    check(mut c, "what it had pending is undone", one_value(at, GOODS) == before && one_value(system, "SELECT COUNT(*) FROM gv$$transaction") == "0")
+}
+
+priv fn oracle_plans(mut c: Tally, r: bmsql.reader.Reader, a: bmsql.runner.Target, poor: bmsql.runner.Target) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    let at = a.conn_str.clone()
+    let id: u64 = 4000
+    std.sys.Stdio.eprintln("Oracle: plans")
+    let was = one_value(at, THINGS)
+    check(mut c, "there is something to look at: $was", was.starts_with("20000 "))
+    for x in ["SELECT * FROM stock WHERE amount = 7", "UPDATE stock SET amount = 0", "DELETE FROM stock", "INSERT INTO stock SELECT id + 100000, name, 1, NULL FROM stock", "MERGE INTO stock s USING stock o ON (s.id = o.id) WHEN MATCHED THEN UPDATE SET amount = 0", "SELECT id, lasts FROM stock"] {
+        id += 1
+        let h = estimate(r, id, a, x)
+        check(mut c, "estimated without running: $x (${told(h)})", good(h) == 1 && !h.plans[0].real && h.plans[0].tables == "STOCK" && h.tables.len() == 0 && h.end.error == "" && one_value(at, THINGS) == was)
+    }
+    id += 1
+    let h = estimate(r, id, a, "SELECT * FROM stock;\nDELETE FROM stock;\nSELECT * FROM missing;\nBEGIN DELETE FROM stock; END;\n/\nUPDATE stock SET amount = 1 WHERE id = 3 -- end")
+    check(mut c, "several, with one wrong and one without a plan: ${told(h)}", h.plans.len() == 5 && good(h) == 3 && h.plans[2].problem.contains("ORA-00942") && h.plans[2].line == 3 && h.plans[3].problem.contains("no plan"))
+    for x in ["SELECT wipe() FROM dual", "COMMIT", "CREATE TABLE extra AS SELECT * FROM stock", "SELECT 1 FROM dual FOR UPDATE; DELETE FROM stock; COMMIT"] {
+        id += 1
+        let k = estimate(r, id, a, x)
+        check(mut c, "it doesn't run either: $x (${told(k)})", k.ended && one_value(at, THINGS) == was)
+    }
+    id += 1
+    h = estimate(r, id, poor, "SELECT * FROM stock WHERE id = 5")
+    check(mut c, "it needs no permission", good(h) == 1 && h.plans[0].tables == "STOCK")
+    check(mut c, "and leaves nothing behind", one_value(at, "SELECT COUNT(*) FROM all_tables WHERE table_name = 'PLAN_TABLE' AND owner LIKE 'BM\\_%' ESCAPE '\\'") == "0")
+
+    std.sys.Stdio.eprintln("  With its real rows")
+    id += 1
+    measure(r, id, 400, a, "SELECT id, name FROM stock WHERE amount < 50", false)
+    h = hear(r, id)
+    check(mut c, "all the rows count, although few are shown (${told(h)})", good(h) == 1 && h.plans[0].real && h.plans[0].returned() == .Some(10000) && h.plans[0].tables == "STOCK" && h.tables.len() == 1 && h.tables[0].rows.len() == 5 && h.tables[0].truncated)
+    id += 1
+    measure(r, id, 400, a, "SELECT id, lasts FROM stock WHERE amount < 50", false)
+    h = hear(r, id)
+    let own = good(h) == 1 && h.plans[0].steps.len() == 2
+    check(mut c, "with columns that have to be converted, the plan is still the one of the query (${told(h)})", own && h.plans[0].returned() == .Some(10000) && h.plans[0].sql == "SELECT id, lasts FROM stock WHERE amount < 50" && h.tables.len() == 0 && h.end.error == "")
+    id += 1
+    measure(r, id, 400, a, "SELECT /*+ LEADING(a) USE_NL(b) */ COUNT(b.name) AS n FROM stock a JOIN stock b ON b.id = a.id + 1 WHERE a.amount = 7", false)
+    h = hear(r, id)
+    let loops = false
+    for p in h.plans { for x in p.steps { if x.act == .Seek && x.real == .Some(200.0) && x.times == 200 { loops = true } } }
+    check(mut c, "what is repeated says how many times", good(h) == 1 && loops && h.plans[0].returned() == .Some(1))
+    id += 1
+    send(r, id, 400, a, "SELECT 5 AS x FROM dual", 5)
+    h = hear(r, id)
+    check(mut c, "the next run is a normal one", h.tables.len() == 1 && h.tables[0].rows[0][0] == "5" && h.plans.len() == 0)
+    for x in ["DELETE FROM stock", "SELECT wipe() AS x FROM dual"] {
+        id += 1
+        measure(r, id, 401, a, x, false)
+        h = hear(r, id)
+        check(mut c, "without permission for changes, nothing stays: $x", one_value(at, THINGS) == was)
+    }
+    id += 1
+    measure(r, id, 402, a, "UPDATE stock SET amount = amount WHERE id <= 40", true)
+    h = hear(r, id)
+    let seen = false
+    for p in h.plans { for x in p.steps { if x.real == .Some(40.0) { seen = true } } }
+    check(mut c, "a change that is allowed is committed, with its plan and its rows", state(h) == .Committed && seen && count(h) == .Exact(40))
+    id += 1
+    measure(r, id, 403, a, SLOW, false)
+    pause(1500)
+    let t0 = std.perf.now_ns()
+    let _ = r.drop(id)
+    h = hear(r, id)
+    check(mut c, "it can be stopped", h.end.stopped && std.perf.now_ns() - t0 < 10_000_000_000)
+    for writes in [false, true] {
+        id += 1
+        measure(r, id, 404, poor, "SELECT id FROM stock WHERE id = 5", writes)
+        h = hear(r, id)
+        check(mut c, "without permission it isn't run, and says which one is missing", h.end.error.contains("Not run") && h.end.error.contains("V$$SESSION and V$$SQL_PLAN_STATISTICS_ALL") && h.tables.len() == 0 && h.plans.len() == 0)
+    }
+
+    std.sys.Stdio.eprintln("  With something pending")
+    id += 1
+    change(r, id, 410, a, "UPDATE stock SET amount = 1000 WHERE id = 1", Way { manual: true })
+    h = hear(r, id)
+    id += 1
+    let k = estimate(r, id, a, "SELECT * FROM stock WHERE id = 1")
+    check(mut c, "estimating doesn't touch it", state(h) == .Open && good(k) == 1)
+    check(mut c, "and it is still there to be rolled back", settle(r, 410, a, false).0 == .RolledBack && one_value(at, THINGS) == was)
+}
+
+priv fn oracle_sessions(mut c: Tally, r: bmsql.reader.Reader, a: bmsql.runner.Target, poor: bmsql.runner.Target, system: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Oracle: sessions")
+    change(r, 5101, 500, a, "UPDATE stock SET amount = 1 WHERE id = 1", Way { manual: true })
+    let _ = hear(r, 5101)
+    change(r, 5102, 501, a, "UPDATE stock SET amount = 2 WHERE id = 1", Way { manual: true })
+    pause(4500)
+    let (found, _) = look(a, .Sessions, 30)
+    check(mut c, "the one that blocks is first, and the one that waits below", if found is .Sessions(x) {
+        let at: u64 = 0
+        while at + 2 < x.lines.len() && x.lines[at].blocks == 0 { at += 1 }
+        let (l, m) = (x.lines[at], x.lines[at + 1])
+        let (first, second) = (x.list[l.session].clone(), x.list[m.session].clone())
+        std.sys.Stdio.eprintln("        ${first.id} ${first.doing.text(.En)} ${bmsql.sessions.blocking_text(first, l, .En)} | ${second.id} ${second.doing.text(.En)} ${bmsql.sessions.blocking_text(second, m, .En)}: ${second.sql}")
+        !x.partial && l.blocks == 1 && l.level == 0 && m.level == 1 && second.by == [first.id] && first.doing == .Open && second.doing == .Waiting && first.own && second.own && second.user == "SYSTEM" && second.db == "BM_1" && second.sql.contains("UPDATE stock") && (second.ms ?? 0) >= 1000 && (first.ms ?? 0) >= 1000 && bmsql.sessions.blocked(x.list) == 1
+    } else { false })
+    let (less, _) = look(poor, .Sessions, 30)
+    check(mut c, "without permission it says which one is missing, and not that there are none", if less is .Failed(m) { m.contains("GV$$SESSION") && !m.contains("ORA-") } else { false })
+    let _ = one_value(system, "GRANT SELECT_CATALOG_ROLE TO BM_POOR")
+    let (more, _) = look(poor, .Sessions, 30)
+    check(mut c, "with SELECT_CATALOG_ROLE it sees them", if more is .Sessions(x) { !x.partial && bmsql.sessions.blocked(x.list) == 1 } else { false })
+    measure(r, 5103, 502, poor, "SELECT id FROM stock WHERE id = 5", false)
+    let h = hear(r, 5103)
+    check(mut c, "and the real rows of a plan", good(h) == 1 && h.plans[0].returned() == .Some(1) && h.tables.len() == 1)
+    let _ = settle(r, 500, a, false)
+    // Its answer arrived while waiting for the other one.
+    pause(1500)
+    let _ = settle(r, 501, a, false)
+    check(mut c, "nothing changed in the end", one_value(a.conn_str, "SELECT amount FROM stock WHERE id = 1") == "1")
+}

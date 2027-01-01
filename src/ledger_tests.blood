@@ -20,3 +20,12 @@ test "saves and reads back" {
         assert ok
     }
 }
+
+test "the size saved by an earlier version still counts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("cfg")?
+        std.sys.write_text("cfg\\ledger.json", "{\"facts\":[{\"db\":\"a\",\"version\":\"16\",\"mb\":7,\"backup\":\"\",\"permissions\":\"\",\"last\":\"\"}],\"done\":[]}")?
+        let r = load("cfg", .En)?
+        assert r.facts[0].size() == 7168 && Facts { mb: 0, kb: 128 }.size() == 128
+    }
+}

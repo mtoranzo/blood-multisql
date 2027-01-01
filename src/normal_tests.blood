@@ -52,3 +52,13 @@ test "each line keeps its place" {
     for x in [SPACES, COMMENTS, BOTH, NOTHING] { assert normal(t, .SqlServer, x, "", false).len() == 7 && colorize(t, .SqlServer).len() == 7 }
     assert normal("[ID] int DEFAULT ('A')", .SqlServer, SPACES, "", true) == ["[id] int default('A')"]
 }
+
+test "in Oracle, a name is the same with or without quotes if it doesn't need them" {
+    for i in [SPACES, NOTHING] {
+        assert equal("SELECT \"ID\",\"A_B\" FROM T", "SELECT ID,A_B FROM T", .Oracle, i)
+        for x in [("\"Id\"", "Id"), ("\"id\"", "ID"), ("\"A B\"", "A B"), ("\"LEVEL\"", "LEVEL")] { assert !equal(x.0, x.1, .Oracle, i) }
+        // Two words don't become one.
+        assert !equal("AS\"X\"", "ASX", .Oracle, i) && equal("AS\"X\"", "AS X", .Oracle, i)
+    }
+    assert !equal("\"ID\"", "ID", .Postgres, SPACES)
+}

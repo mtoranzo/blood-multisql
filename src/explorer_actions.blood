@@ -249,7 +249,7 @@ fn State.take_answers(mut s: State, m: bmsql.worker.Desk) -> bool needs { std.sy
 priv fn widths(t: bmsql.odbc.Table) -> Vec<u64> {
     let out: Vec<u64> = []
     for c in 0..t.columns.len() {
-        let n = if t.columns[c].len() == 0 { 13 } else { std.num.max(some_letters(t.columns[c]), 4) }
+        let n = if t.columns[c].len() == 0 { 13 } else { std.num.max(title_letters(t.columns[c]), 4) }
         for r in 0..std.num.min(t.rows.len(), 500) { n = std.num.max(n, some_letters(t.rows[r][c])) }
         out.push(n)
     }

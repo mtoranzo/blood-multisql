@@ -396,9 +396,9 @@ priv fn dbs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
                         cell(mut v, "n", b.name, cb - 27.0, t.ink, ui.FACE_REGULAR, false)
                     }
                     cell(mut v, "s", server, cs, t.dim, ui.FACE_REGULAR, false)
-                    let mb: u64 = 0
-                    if s.facts(i) is .Some(f) { mb = f.mb }
-                    cell(mut v, "z", if mb > 0 { size_text(mb, t.lang) } else { "–" }, ct, if mb > 0 { t.ink } else { t.dim }, ui.FACE_REGULAR, true)
+                    let kb: u64 = 0
+                    if s.facts(i) is .Some(f) { kb = f.size() }
+                    cell(mut v, "z", if kb > 0 { bmsql.explore.kb_text(kb, t.lang) } else { "–" }, ct, if kb > 0 { t.ink } else { t.dim }, ui.FACE_REGULAR, true)
                     match s.db_status(i) { .Some(e) => cell(mut v, "e", e.0, ce, t.tone(e.1), ui.FACE_REGULAR, false), .None => cell(mut v, "e", "–", ce, t.dim, ui.FACE_REGULAR, false) }
                 }
             }
@@ -416,7 +416,7 @@ priv fn dbs(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
                 let half = (w - 22.0) / 2.0
                 v.row("a", ui.Box { h: fixed(20.0) }) { mut v =>
                     fact(mut v, t, "v", t.lang.tr("Version", "Versión"), if missing { t.lang.tr("not checked", "sin comprobar") } else { f.version }, 80.0, half, t.ink)
-                    fact(mut v, t, "z", t.lang.tr("Size", "Tamaño"), if missing { "–" } else { size_text(f.mb, t.lang) }, 88.0, half, t.ink)
+                    fact(mut v, t, "z", t.lang.tr("Size", "Tamaño"), if missing { "–" } else if f.no_size { t.lang.tr("not available", "no disponible") } else { bmsql.explore.kb_text(f.size(), t.lang) }, 88.0, half, t.ink)
                 }
                 v.row("b", ui.Box { h: fixed(20.0) }) { mut v =>
                     fact(mut v, t, "p", t.lang.tr("Permissions", "Permisos"), if missing { "–" } else { permissions_text(f.permissions, t.lang) }, 80.0, half, if f.permissions == "schema" { t.ok } else if f.permissions == "read" { t.warn } else { t.ink })

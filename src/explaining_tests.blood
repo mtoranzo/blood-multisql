@@ -23,3 +23,11 @@ test "an estimate never measures, and the text can't close its quotes" {
 test "real rows are asked for only where there is one statement" {
     assert measure_sql(whole("SELECT 1"), .Postgres).starts_with("EXPLAIN (ANALYZE") && measure_sql(whole("SELECT 1; DELETE FROM a"), .Postgres) == "SELECT 1; DELETE FROM a" && measure_sql(whole("SELECT 1"), .SqlServer) == "SELECT 1"
 }
+
+test "Oracle: only one query or change is explained, and never run" {
+    for x in ["SELECT 1 FROM dual", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f() FROM dual", "-- a\nMERGE INTO t USING s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET b = 1", "DELETE FROM a"] { assert has_plan(whole(x), .Oracle) }
+    for x in ["BEGIN p; END;", "CALL p()", "CREATE TABLE a AS SELECT 1 a FROM dual", "SELECT 1 FROM dual; DELETE FROM a", "COMMIT", "SET ECHO ON", ""] { assert !has_plan(whole(x), .Oracle) }
+    assert estimate_sql(whole("SELECT 1\nFROM dual"), .Oracle) == "EXPLAIN PLAN INTO sys.plan_table$$ FOR SELECT 1\nFROM dual"
+    // What is measured is the query as it was written.
+    assert measure_sql(whole("SELECT 1 FROM dual"), .Oracle) == "SELECT 1 FROM dual"
+}

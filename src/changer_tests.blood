@@ -1,0 +1,11 @@
+namespace bmsql.changer
+
+test "the mark of Oracle: its transaction, and the commits if they can be seen" {
+    assert oracle_parts("4.27.913/2") == ("4.27.913", "2") && oracle_parts("4.27.913") == ("4.27.913", "") && oracle_parts("none/3") == ("none", "3")
+}
+
+test "a transaction of Oracle is looked for by its numbers" {
+    assert oracle_over("1.4.27.913").ends_with("inst_id = 1 AND xidusn = 4 AND xidslot = 27 AND xidsqn = 913")
+    // Without them nothing is claimed.
+    assert !oracle_over("1.none").contains("over")
+}

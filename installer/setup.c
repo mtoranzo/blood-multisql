@@ -15,7 +15,6 @@
 #define APP_FILE L"BloodMultiSQL.exe"
 #define UNINSTALL_FILE L"uninstall.exe"
 #define UNINSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BloodMultiSQL"
-#define DRIVER_URL L"https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server"
 #define WIDEN2(x) L##x
 #define WIDEN(x) WIDEN2(x)
 #define VERSION_W WIDEN(APP_VERSION)
@@ -27,16 +26,10 @@ static wchar_t folder[MAX_PATH], app[MAX_PATH], uninstaller[MAX_PATH];
 
 static const wchar_t *tr(const wchar_t *en, const wchar_t *es) { return spanish ? es : en; }
 
-static HRESULT CALLBACK on_dialog(HWND h, UINT m, WPARAM w, LPARAM l, LONG_PTR data) {
-    (void)w; (void)data;
-    if (m == TDN_HYPERLINK_CLICKED) ShellExecuteW(h, L"open", (const wchar_t *)l, NULL, NULL, SW_SHOWNORMAL);
-    return S_OK;
-}
-
 // Asks with a Windows dialog. `action` is an extra button besides `common`; NULL leaves it out.
 static int ask(const wchar_t *title, const wchar_t *text, const wchar_t *action, int id, TASKDIALOG_COMMON_BUTTON_FLAGS common, const wchar_t *check, BOOL *checked, bool warning) {
     TASKDIALOG_BUTTON b = {id, action};
-    TASKDIALOGCONFIG c = {.cbSize = sizeof c, .hInstance = GetModuleHandleW(NULL), .dwFlags = TDF_ENABLE_HYPERLINKS | TDF_USE_HICON_MAIN | TDF_SIZE_TO_CONTENT, .dwCommonButtons = common, .pszWindowTitle = NAME, .pszMainInstruction = title, .pszContent = text, .cButtons = action ? 1 : 0, .pButtons = &b, .nDefaultButton = action ? id : 0, .pszVerificationText = check, .pfCallback = on_dialog};
+    TASKDIALOGCONFIG c = {.cbSize = sizeof c, .hInstance = GetModuleHandleW(NULL), .dwFlags = TDF_USE_HICON_MAIN | TDF_SIZE_TO_CONTENT, .dwCommonButtons = common, .pszWindowTitle = NAME, .pszMainInstruction = title, .pszContent = text, .cButtons = action ? 1 : 0, .pButtons = &b, .nDefaultButton = action ? id : 0, .pszVerificationText = check};
     c.hMainIcon = LoadIconW(c.hInstance, MAKEINTRESOURCEW(1));
     if (warning) { c.dwFlags &= ~TDF_USE_HICON_MAIN; c.pszMainIcon = TD_WARNING_ICON; }
     int button = 0;
@@ -160,7 +153,7 @@ static int install(void) {
     if (quiet) return 0;
     bool driver = has_driver(L"ODBC Driver 18 for SQL Server");
     const wchar_t *text = driver ? tr(L"You will find it in the Start menu.", L"Lo vas a encontrar en el menú Inicio.")
-        : tr(L"You will find it in the Start menu.\n\nTo connect to SQL Server, this PC still needs <a href=\"" DRIVER_URL L"\">Microsoft's ODBC driver</a>.", L"Lo vas a encontrar en el menú Inicio.\n\nPara conectarse a SQL Server, a esta PC le falta el <a href=\"" DRIVER_URL L"\">controlador ODBC de Microsoft</a>.");
+        : tr(L"You will find it in the Start menu.\n\nThis PC doesn't have Microsoft's driver to connect to SQL Server. When you add a server, the application offers to install it.", L"Lo vas a encontrar en el menú Inicio.\n\nA esta PC le falta el controlador de Microsoft para conectarse a SQL Server. Al agregar un servidor, la aplicación ofrece instalarlo.");
     if (ask(tr(L"Blood MultiSQL is installed", L"Blood MultiSQL quedó instalado"), text, tr(L"Open", L"Abrir"), OPEN, TDCBF_CLOSE_BUTTON, NULL, NULL, false) == OPEN) ShellExecuteW(NULL, L"open", app, NULL, folder, SW_SHOWNORMAL);
     return 0;
 }

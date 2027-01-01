@@ -70,6 +70,7 @@ priv fn State.analyze(mut s: State, i: u64) {
         for n in an.blockers { add_note(mut blockers, n) }
     }
     s.scripts[i].warnings = move warnings
+    s.scripts[i].uncounted = ms.contains(.Oracle) && bmsql.sql.has_blocks(sql)
     s.scripts[i].blockers = move blockers
     s.scripts[i].lines = bmsql.sql.colorize(sql, ms[0])
 }
@@ -627,13 +628,11 @@ priv fn State.go_on(mut s: State, p: Pending) needs { std.sys.Fs } {
 /// Connection string, or the reason it can't be built.
 fn State.connection(s: State, srv: bmsql.config.Server, db: str) -> (str, str) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
     if !bmsql.config.valid_db(srv.engine, db) { return ("", s.lang.tr("${srv.name}.$db: the database name has characters the driver doesn't accept.", "${srv.name}.$db: el nombre de la base tiene caracteres que el driver no admite.")) }
+    let driver = bmsql.odbc.driver_of(srv.engine)
+    if driver.len() == 0 { return ("", s.lang.tr("${srv.name}: the ${srv.engine.name()} driver is missing on this PC. Edit the server to install it.", "${srv.name}: falta el controlador de ${srv.engine.name()} en esta PC. Editá el servidor para instalarlo.")) }
     let password = ""
     if !srv.windows { if bmsql.credentials.read(srv.id) is .Some(c) { password = c.clone() } else { return ("", s.lang.tr("${srv.name}: the password is missing. Enter it by editing the server.", "${srv.name}: falta la contraseña. Cargala editando el servidor.")) } }
-    let driver = ""
-    if srv.engine == .MySql {
-        driver = bmsql.odbc.driver_mysql()
-        if driver.len() == 0 { return ("", s.lang.tr("${srv.name}: the MySQL ODBC driver isn't installed.", "${srv.name}: falta instalar el driver ODBC de MySQL.")) }
-    }
+    if srv.engine == .Oracle && !srv.accepts(password) { return ("", s.lang.tr("${srv.name}: the Oracle ODBC driver doesn't accept passwords with ; or quotes. Use a user with another password.", "${srv.name}: el driver ODBC de Oracle no acepta contraseñas con ; ni comillas. Usá un usuario con otra contraseña.")) }
     (srv.conn_str(db, password, driver), "")
 }
 
@@ -758,10 +757,12 @@ priv fn State.receive(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, st
                 .State { db, phase, details } => { s.runs[0].phases[db] = phase; s.runs[0].details[db] = details.clone() }
                 .Step { db, script, step, affected } => { s.runs[0].cells[db][script].step = .Some(step); s.runs[0].cells[db][script].affected = affected }
                 .Message { db, kind, script, line, text } => s.say(h, db, script, line, kind, text)
-                .Facts { db, version, mb, backup, permissions } => {
+                .Facts { db, version, kb, backup, permissions } => {
                     let k = s.ledger.ensure(s.runs[0].dbs[db].key)
                     s.ledger.facts[k].version = version.clone()
-                    s.ledger.facts[k].mb = mb
+                    s.ledger.facts[k].mb = (kb ?? 0) / 1024
+                    s.ledger.facts[k].kb = kb ?? 0
+                    s.ledger.facts[k].no_size = kb is .None
                     s.ledger.facts[k].backup = backup.clone()
                     s.ledger.facts[k].permissions = permissions.clone()
                     facts = true
@@ -940,6 +941,7 @@ priv fn State.preview(mut s: State) {
         .SqlServer => "SET LOCK_TIMEOUT 30000;\nBEGIN TRANSACTION;\nCREATE TABLE #bmsql_mark (x int);"
         .Postgres => "BEGIN;\nSET lock_timeout = '30s';"
         .MySql => "SET SESSION innodb_lock_wait_timeout = 30;\nSTART TRANSACTION;\nSAVEPOINT bmsql_mark;"
+        .Oracle => "ALTER SESSION SET CURRENT_SCHEMA = ${bmsql.catalog.quoted(.Oracle, l.dbs[s.preview_db].name)};\nSELECT DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE) FROM dual;"
     }
     s.step(mut n, srv.engine, s.lang.tr("Open the transaction", "Abrir la transacción"), open, "")
     for i in 0..s.cfg.files.len() {
@@ -952,7 +954,7 @@ priv fn State.preview(mut s: State) {
         let batches = bmsql.sql.batches(s.scripts[i].sql, srv.engine)
         if batches.len() == 0 { s.step(mut n, srv.engine, name, "", s.lang.tr("The script is empty.", "El script está vacío.")) }
         for k in 0..batches.len() {
-            let t = if batches.len() > 1 { s.lang.tr("$name, batch ${k + 1} of ${batches.len()}", "$name, lote ${k + 1} de ${batches.len()}") } else { name.clone() }
+            let t = if batches.len() > 1 && srv.engine == .Oracle { s.lang.tr("$name, statement ${k + 1} of ${batches.len()}", "$name, sentencia ${k + 1} de ${batches.len()}") } else if batches.len() > 1 { s.lang.tr("$name, batch ${k + 1} of ${batches.len()}", "$name, lote ${k + 1} de ${batches.len()}") } else { name.clone() }
             if batches[k].times != 1 { t.push(s.lang.tr(" (${batches[k].times} times)", " (${batches[k].times} veces)")) }
             s.step(mut n, srv.engine, t, batches[k].sql.trim(), "")
         }
@@ -990,11 +992,10 @@ priv fn State.compare(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credenti
     for i in 0..l.dbs.len() {
         if !l.dbs[i].include { continue }
         let .Some(srv) = s.cfg.server(l.dbs[i].server) else { continue }
-        let key = s.db_key(i)
         let (conn_str, bad) = s.connection(srv, l.dbs[i].name)
         if i == s.db || s.structures.len() == 0 { s.reference = s.structures.len() }
-        s.structures.push(Structure { server: srv.id, db: l.dbs[i].name.clone(), key: key.clone(), name: s.full_db_name(i), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
-        if bad.len() == 0 { requests.push(bmsql.worker.SchemaQuery { key, engine: srv.engine, conn_str }) }
+        s.structures.push(Structure { server: srv.id, db: l.dbs[i].name.clone(), name: s.full_db_name(i), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
+        if bad.len() == 0 { requests.push(bmsql.worker.SchemaQuery { server: srv.id, db: l.dbs[i].name.clone(), engine: srv.engine, conn_str }) }
     }
     s.compared = if s.reference == 0 { 1 } else { 0 }
     s.list_objects("")
@@ -1021,9 +1022,8 @@ priv fn State.include(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Sp
     for i in 0..s.structures.len() { if s.structures[i].server == spot.server && s.structures[i].db == spot.db { return i } }
     let .Some(srv) = s.cfg.server(spot.server) else { return NONE }
     let (conn_str, bad) = s.connection(srv, spot.db)
-    let key = srv.db_key(spot.db)
-    s.structures.push(Structure { server: srv.id, db: spot.db.clone(), picked: true, key: key.clone(), name: s.full_name(spot), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
-    if bad.len() == 0 { m.ask(.ReadSchemas { batch: s.batch, dbs: [bmsql.worker.SchemaQuery { key, engine: srv.engine, conn_str }] }) }
+    s.structures.push(Structure { server: srv.id, db: spot.db.clone(), picked: true, name: s.full_name(spot), engine: srv.engine, done: bad.len() > 0, error: bad.clone() })
+    if bad.len() == 0 { m.ask(.ReadSchemas { batch: s.batch, dbs: [bmsql.worker.SchemaQuery { server: srv.id, db: spot.db.clone(), engine: srv.engine, conn_str }] }) }
     s.structures.len() - 1
 }
 
@@ -1053,6 +1053,8 @@ priv fn State.pick(mut s: State, m: bmsql.worker.Desk, spot: bmsql.explore.Spot,
         // The one that was the reference takes the place of the new one.
         if s.compared == i { s.compared = s.reference }
         s.reference = i
+        // The type that was chosen may not exist in this engine.
+        if s.object_kind is .Some(x) { if !s.object_kinds().contains(x) { s.object_kind = .None } }
     } else { s.compared = i }
     s.trim_comparison()
     if reference { s.compare_all() } else { s.compare_one(s.compared) }
@@ -1088,17 +1090,18 @@ priv fn State.list_picks(mut s: State) {
     s.picks = move out
 }
 
-priv fn State.take_reading(mut s: State, move r: bmsql.worker.Reading) {
+fn State.take_reading(mut s: State, move r: bmsql.worker.Reading) {
     if r.batch != s.batch { return }
-    let bmsql.worker.Reading { key, objects, error, .. } = move r
+    let bmsql.worker.Reading { server, db, structure, error, .. } = move r
+    let bmsql.definition.Structure { objects, whole } = move structure
     for x in mut objects {
         let t = std.mem.take(mut x.text)
         if !s.texts.contains(x.source) { s.texts.insert(x.source.clone(), move t) }
     }
     for i in 0..s.structures.len() {
-        // The same database may be twice, through two servers: each answer is for one of them.
-        if s.structures[i].key != key || s.structures[i].done { continue }
+        if s.structures[i].server != server || s.structures[i].db != db || s.structures[i].done { continue }
         s.structures[i].objects = move objects
+        s.structures[i].whole = whole
         s.structures[i].error = move error
         s.structures[i].done = true
         if s.reference == NONE { break }
@@ -1114,7 +1117,7 @@ priv fn State.compare_one(mut s: State, i: u64) {
     let a = s.structures[s.reference]
     let b = s.structures[i]
     let ready = i != s.reference && a.done && b.done && a.error.len() == 0 && b.error.len() == 0 && a.engine == b.engine
-    let o = if ready { bmsql.compare.compare(a.objects, b.objects, a.engine, s.cfg.ignore) } else { bmsql.compare.Outcome {} }
+    let o = if ready { bmsql.compare.compare_seen(a.objects, b.objects, (a.whole, b.whole), a.engine, s.cfg.ignore) } else { bmsql.compare.Outcome {} }
     s.structures[i].outcome = move o
     s.copied = false
 }
@@ -1205,7 +1208,7 @@ priv fn State.comparison_text(s: State) -> str {
 
 // ---- Lists and servers
 
-priv fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
     let requests: Vec<bmsql.worker.Query> = []
     for x in s.cfg.servers.clone() {
         if !(only is .None) && only != .Some(x.id) { continue }
@@ -1222,7 +1225,7 @@ priv fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) ne
     if requests.len() > 0 { m.ask(.ListDbs { servers: move requests }) }
 }
 
-pub fn State.listing(s: State) -> bool { if s.testing || s.unread() > 0 || s.exploring() || !(s.x.leaving is .None) { return true }; for k in s.known { if k.ticket != 0 { return true } }; for c in s.catalog { if c.loading { return true } }; false }
+pub fn State.listing(s: State) -> bool { if s.testing || s.driver.job != 0 || s.unread() > 0 || s.exploring() || !(s.x.leaving is .None) { return true }; for k in s.known { if k.ticket != 0 { return true } }; for c in s.catalog { if c.loading { return true } }; false }
 
 /// The list being edited changed.
 priv fn State.list_touched(mut s: State) needs { std.sys.Fs } {
@@ -1242,16 +1245,18 @@ priv fn State.forget_test(mut s: State) needs { bmsql.credentials.Api } {
     s.testing = false
 }
 
-priv fn State.edit_server(mut s: State, srv: bmsql.config.Server) needs { bmsql.credentials.Api } {
+priv fn State.edit_server(mut s: State, srv: bmsql.config.Server) needs { bmsql.credentials.Api, bmsql.odbc.Api, bmsql.driver.Api } {
     s.fields[C_NAME].set(if srv.name == srv.host { "" } else { srv.name })
     s.fields[C_HOST].set(srv.host)
     s.fields[C_PORT].set(srv.port)
     s.fields[C_USER].set(srv.user)
     s.fields[C_ALIAS].set(srv.alias)
+    s.fields[C_SERVICE].set(srv.service)
     s.form = srv.clone()
     s.form_error = ""
     s.forget_test()
     s.from_lists = s.dialog == .Lists
+    s.look_for_driver(srv.engine)
     s.dialog = .Server
 }
 
@@ -1262,6 +1267,7 @@ priv fn State.collect(mut s: State) -> bool {
     if s.form.name.len() == 0 { s.form.name = s.form.host.clone() }
     s.form.port = s.fields[C_PORT].value.trim().clone()
     s.form.alias = s.fields[C_ALIAS].value.trim().clone()
+    s.form.service = if s.form.engine == .Oracle { s.fields[C_SERVICE].value.trim().clone() } else { "" }
     s.form.user = if s.form.windows { "" } else { s.fields[C_USER].value.trim().clone() }
     s.form_error = if s.form.host.len() == 0 { s.lang.tr("The address is missing.", "Falta la dirección.") } else { s.form.problem(s.lang) }
     s.form_error.len() == 0
@@ -1364,7 +1370,7 @@ priv fn frozen(m: Msg) -> bool {
 }
 
 pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api, bmsql.system.Api } {
+    needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api, bmsql.system.Api, bmsql.driver.Api } {
     // The queries of the explorer go on during a run.
     let typing = match msg { .Type { .. } | .Suggested(_) => !(s.query() is .None), .OverwriteYes => !(s.query() is .None), _ => false }
     if s.running && frozen(msg) && !typing { return }
@@ -1378,6 +1384,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .ScrollTo { what, .. } => { if what != R_SUGGEST { s.forget_suggestions() } }
         _ => s.forget_suggestions()
     }
+    if s.offer_driver(msg) { return }
     let li = s.cfg.list
     match move msg {
         .Tick => {
@@ -1385,6 +1392,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             s.take_parts(m)
             s.leave_on(m, mut cmds)
             s.take_looks(m, mut cmds)
+            s.take_driver(m)
             if s.take_answers(m) {
                 if picks_database(s.menu) { s.list_picks() }
                 // The names that were being waited for arrived.
@@ -1400,6 +1408,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             if focused_now {
                 s.dark = bmsql.system.dark()
                 if !s.running { s.reread(false) }
+                s.look_again(m)
             }
         }
         .AskClose => s.leave_all(m, mut cmds)
@@ -1407,7 +1416,8 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .Close => match s.dialog {
             // Closing this question is the safe answer.
             .Differ => { m.channel.answer(false); s.dialog = .NoneOpen }
-            .Server => { s.forget_test(); s.form_error = ""; s.dialog = if s.from_lists { .Lists } else { .NoneOpen } }
+            .Driver => s.close_driver(m)
+            .Server => { s.stop_download(m); s.forget_test(); s.form_error = ""; s.dialog = if s.from_lists { .Lists } else { .NoneOpen } }
             .Details => s.dialog = .History
             .Undecided => { s.x.leaving = .None; s.dialog = .NoneOpen }
             _ => { s.form_error = ""; s.pending = .Nothing; s.dialog = .NoneOpen }
@@ -1505,6 +1515,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
 
         .New => s.new_script()
         .Add => s.choose_files(m, true, mut cmds)
+        .Driver(x) => s.driving(m, x, mut cmds)
         .Files(x) => s.picking(m, move x, mut cmds)
         .MoveScript(bottom_h) => {
             let other = if bottom_h { s.sel + 1 } else if s.sel > 0 { s.sel - 1 } else { s.scripts.len() }
@@ -1760,7 +1771,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             s.save()
         }
         .ServerPassword(id) => { let held = s.held_by(id); if held.len() > 0 { s.form_error = held; return }; if s.cfg.server(id) is .Some(x) { if bmsql.credentials.ask(id, x.user, x.name, s.lang) { s.form_error = ""; s.change(); s.forget_server(m, id); s.list_dbs(m, .Some(id)) } } }
-        .ServerEngine(i) => { s.form.engine = bmsql.sql.ENGINES[i]; if i > 0 { s.form.windows = false } }
+        .ServerEngine(i) => { s.form.engine = bmsql.sql.ENGINES[i]; if i > 0 { s.form.windows = false }; s.look_for_driver(s.form.engine) }
         .ServerAccess(windows) => s.form.windows = windows
         .ServerEnvironment(k) => s.form.environment = bmsql.config.ENVIRONMENTS[k]
         .ServerTrust => s.form.trust = !s.form.trust

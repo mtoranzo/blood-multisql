@@ -288,7 +288,7 @@ fn paragraph(mut v: ui.View<Msg>, c: ui.Color, key: str, s: str, w: f32) {
 
 /// Database cylinder with the letters of the engine.
 fn cylinder(mut v: ui.View<Msg>, key: str, m: bmsql.sql.Engine) {
-    let (engine_letters, c) = match m { .SqlServer => ("MS", rgb(0xB3252B)), .Postgres => ("PG", rgb(0x31648C)), .MySql => ("My", rgb(0xA35F00)) }
+    let (engine_letters, c) = match m { .SqlServer => ("MS", rgb(0xB3252B)), .Postgres => ("PG", rgb(0x31648C)), .MySql => ("My", rgb(0xA35F00)), .Oracle => ("Or", rgb(0x6B4FA0)) }
     v.stack(key, ui.Box { w: fixed(21.0), h: fixed(18.0) }) { mut v =>
         let back_color = v.style(ui.Style { bg: .Some(c), radius: 5.0 })
         v.rect("f", ui.Box { w: .Fill, h: .Fill, style: back_color })

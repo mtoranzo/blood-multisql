@@ -38,12 +38,13 @@ Está escrita en [BLOOD](https://blood.so) 0.0.28, un lenguaje en etapa pre-alfa
 - **Reintentar** solo en las bases que quedaron sin cambios, después de un error.
 - **Resultados al instante** por base, estado por script, comparación con la validación e informe (HTML, PDF o texto). Exporta a Excel, CSV o texto.
 - **Diferencias**: señala las bases que devolvieron algo distinto del resto, fila por fila.
-- **Comparar estructuras** de dos bases cualesquiera, o de varias con una: qué tablas, vistas, procedimientos, funciones y triggers le faltan a cada base, tiene de más o tiene distintos, con el SQL de las dos lado a lado.
+- **Comparar estructuras** de dos bases cualesquiera, o de varias con una: qué tablas, vistas, procedimientos, funciones y triggers le faltan a cada base, tiene de más o tiene distintos, con el SQL de las dos lado a lado. En Oracle, también paquetes, tipos, secuencias y sinónimos.
 - **Autocompletado** en los dos editores: tablas, columnas y uniones completas por clave foránea, con su alias y su condición. No le pregunta nada al servidor mientras escribís.
 - **Historial y fragmentos**: cada consulta que ejecutaste, con su base y su resultado, y partes de SQL para volver a usar.
 - **Tiempo máximo** por script, y aviso de Windows cuando termina una ejecución larga.
 - **Proyectos** `.bmsql` con los scripts, las bases y las opciones, sin contraseñas.
 - **Historial** de ejecuciones. No repite un script que ya se ejecutó en una base, salvo que lo pidas.
+- **Instalar los controladores** de SQL Server, PostgreSQL y Oracle, si faltan: los descarga del sitio de su fabricante, solo cuando lo pedís, y comprueba que sean los publicados.
 - **Inglés y español**: sigue el idioma de Windows. Español si Windows está en español, inglés en cualquier otro caso.
 
 ## Estado
@@ -53,21 +54,25 @@ Está escrita en [BLOOD](https://blood.so) 0.0.28, un lenguaje en etapa pre-alfa
 | SQL Server | Probado con SQL Server 2022 y usuario y contraseña. Falta probar el acceso con usuario de Windows y las versiones anteriores a 2016. |
 | PostgreSQL | Probado con PostgreSQL 16. |
 | MySQL | Escrito, pero sin probar contra un servidor real. Solo acepta scripts que cambian datos, porque MySQL no puede volver atrás los cambios de estructura. |
+| Oracle | Probado con Oracle Database 26ai Free y usuario y contraseña. Cada esquema cuenta como una base. Solo acepta scripts que cambian datos, porque Oracle no puede volver atrás los cambios de estructura. Falta probar las versiones anteriores a 26ai, los clústeres y otras formas de conectarse. La guía tiene [lo que necesita](docs/es/guia.md#conectarse-a-oracle). |
+
+La instalación de un controlador está probada hasta la descarga y sus comprobaciones. Falta probar el último paso, con el permiso de administrador de Windows en una PC sin controladores.
 
 Es un proyecto nuevo: probalo con bases de prueba antes de usarlo en producción, y leé los [límites](docs/es/guia.md#límites).
 
 ## Rendimiento
 
-| Qué | SQL Server | PostgreSQL |
-| --- | ---: | ---: |
-| Ejecutar un script de 4 sentencias en 1 base | 0,06 s | 0,06 s |
-| En 30 bases, una por una | 1,12 s | 1,68 s |
-| En 30 bases, de a 6 | 0,47 s | 0,52 s |
-| Consultar 50.000 filas | 0,17 s | 0,42 s |
+| Qué | SQL Server | PostgreSQL | Oracle |
+| --- | ---: | ---: | ---: |
+| Ejecutar un script de 4 sentencias en 1 base | 0,07 s | 0,07 s | 0,33 s |
+| En 30 bases, una por una | 1,17 s | 1,50 s | sin medir |
+| En 30 bases, de a 6 | 0,47 s | 0,55 s | sin medir |
+| Consultar 50.000 filas | 0,26 s | 0,59 s | 1,38 s |
+| Leer y comparar dos bases de 3.000 objetos | 1,30 s | 1,97 s | 4,65 s |
 
-Se abre en 0,22 s y es un solo archivo de 5 MB. Usa 156 MB de memoria recién abierta, 191 MB en el pico de esa ejecución y 207 MB con 50.000 filas en pantalla. Después de cerrarlas quedan 193 MB.
+Se abre en 0,30 s y es un solo archivo de 5,5 MB. Usa 163 MB de memoria recién abierta, 195 MB en el pico de ejecutar en 30 bases de SQL Server y 209 MB con 50.000 filas en pantalla. Después de cerrarlas quedan 194 MB. Comparar esas dos bases llega a 233 MB en SQL Server y a 315 MB en Oracle.
 
-Son medianas medidas el 30/12/2026 con un AMD Ryzen 7 7445HS, 64 GB y un disco NVMe, en Windows 11. Las bases eran chicas y estaban en contenedores en la misma PC, así que no hay demora de red: con servidores reales tarda más. La [guía](docs/es/guia.md#rendimiento) tiene todos los números y cómo repetirlos.
+Son medianas medidas el 1/1/2027 con la versión 0.6.0 y un AMD Ryzen 7 7445HS, 64 GB y un disco NVMe, en Windows 11. Las bases tenían pocos datos y estaban en contenedores en la misma PC, así que no hay demora de red: con servidores reales tarda más. La [guía](docs/es/guia.md#rendimiento) tiene todos los números y cómo repetirlos.
 
 ## Instalar
 
@@ -75,7 +80,7 @@ Descargá `BloodMultiSQL-Setup.exe` de la [última versión](https://github.com/
 
 El instalador no tiene firma digital, así que Windows puede mostrar "Windows protegió su PC". Cada versión incluye el SHA-256 de sus archivos para que puedas verificar la descarga.
 
-También hace falta el driver ODBC de cada motor que uses: [ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) o [psqlODBC](https://odbc.postgresql.org/).
+Cada motor necesita su controlador ODBC. Si en la PC falta el de SQL Server, PostgreSQL u Oracle, la aplicación ofrece descargarlo de su fabricante e instalarlo, con permiso de administrador. También podés instalarlo vos: [ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) o [psqlODBC](https://github.com/postgresql-interfaces/psqlodbc/releases). La [guía](docs/es/guia.md#controladores) lo explica.
 
 ## Compilar
 

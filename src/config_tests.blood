@@ -12,6 +12,45 @@ test "Postgres receives the user without braces" {
     assert s.problem(.En) != ""
 }
 
+priv fn oracle() -> Server { Server { name: "o", engine: .Oracle, host: "h", user: "ana", service: "SHOP" } }
+
+test "Oracle: the service, the encryption and the schema go in the connection string" {
+    let s = oracle()
+    let t = s.conn_str("SALES", "x y}z", "Oracle in instantclient_23_26")
+    assert t == "Driver={Oracle in instantclient_23_26};DBQ=(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=15)(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=SHOP))(SECURITY=(ENCRYPTION_CLIENT=REQUIRED)));BNF=T;UID=ana;PWD=\"x y}z\";Schema={SALES}"
+    assert s.accepts("x y}z=") && !s.accepts("a;b") && !s.accepts("a'b") && Server { name: "s", host: "h" }.accepts("a;b")
+    assert with_hint("ORA-12660: x", t, .En).contains("Allow unencrypted")
+    s.trust = true
+    s.port = "1600"
+    assert s.conn_str("", "p", "d").contains("(PORT=1600)") && !s.conn_str("", "p", "d").contains("ENCRYPTION")
+}
+
+test "Oracle: two services of a machine are two servers, and two schemas can differ in their case" {
+    let (a, b) = (oracle(), oracle())
+    b.service = "OTHER"
+    assert a.login() != b.login() && a.db_key("X") != b.db_key("X")
+    b.service = "shop"
+    assert a.login() == b.login() && a.db_key("X") == b.db_key("X") && a.db_key("X") != a.db_key("x")
+}
+
+test "Oracle: the details are checked" {
+    let s = oracle()
+    assert s.problem(.En) == ""
+    s.service = ""
+    assert s.problem(.En).contains("service")
+    s.service = "a)(b"
+    assert s.problem(.En) != ""
+    s = oracle()
+    s.windows = true
+    assert s.problem(.En) != ""
+    assert valid_db(.Oracle, "Sales 2") && !valid_db(.Oracle, "a\"b") && !valid_db(.Oracle, "a}b")
+}
+
+test "a server of an earlier version has no service, and its key doesn't change" {
+    let s = std.json.decode<Server>("{\"id\":1,\"name\":\"S\",\"engine\":\"SqlServer\",\"host\":\"H\",\"port\":\"1433\",\"user\":\"sa\"}") catch { std.json.Bad { .. } => oracle() }
+    assert s.service == "" && s.db_key("Shop") == "sql server|h|1433|shop" && s.login() == "SQL Server|H|1433|false|sa"
+}
+
 test "validates the server details" {
     let s = Server { name: "a", host: "h", user: "u" }
     assert s.problem(.En) == ""

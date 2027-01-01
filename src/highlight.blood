@@ -28,7 +28,7 @@ pub fn colorize(s: str, engine: Engine) -> Vec<Vec<Span>> {
         let finish_at = opaque(s, i, engine)
         let kind: Kind = .Normal
         if finish_at > i {
-            if b == '-' || b == '/' || b == '#' { kind = .Comment } else if b == '\'' || b == '$' || (b == '"' && engine == .MySql) { kind = .Quoted }
+            if b == '-' || b == '/' || b == '#' { kind = .Comment } else if b == '\'' || b == '$' || is_word_byte(b) || (b == '"' && engine == .MySql) { kind = .Quoted }
         } else if is_word_byte(b) {
             finish_at = i
             while finish_at < s.len() && is_word_byte(s.byte(finish_at)) { finish_at += 1 }

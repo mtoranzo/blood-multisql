@@ -39,7 +39,7 @@ const MAX_ROWS: u64 = 200000
 pub fn quoted(m: bmsql.sql.Engine, name: str) -> str {
     match m {
         .SqlServer => "[${name.replace("]", "]]")}]"
-        .Postgres => "\"${name.replace("\"", "\"\"")}\""
+        .Postgres | .Oracle => "\"${name.replace("\"", "\"\"")}\""
         .MySql => "`${name.replace("`", "``")}`"
     }
 }
@@ -47,7 +47,7 @@ pub fn quoted(m: bmsql.sql.Engine, name: str) -> str {
 /// A text inside a query.
 pub fn literal(m: bmsql.sql.Engine, t: str) -> str {
     let x = t.replace("'", "''")
-    match m { .SqlServer => "N'$x'", .Postgres => "'$x'", .MySql => "'${x.replace("\\", "\\\\")}'" }
+    match m { .SqlServer => "N'$x'", .Postgres | .Oracle => "'$x'", .MySql => "'${x.replace("\\", "\\\\")}'" }
 }
 
 /// Name of an object with its schema.
@@ -58,7 +58,7 @@ pub fn object_id(schema: str, name: str) -> str { "OBJECT_ID(${literal(.SqlServe
 /// The first rows of a table or view. It asks for one more, to know whether there are others.
 pub fn rows_sql(m: bmsql.sql.Engine, schema: str, name: str, limit: u64) -> str {
     let from = full(m, schema, name)
-    match m { .SqlServer => "SELECT TOP (${limit + 1}) * FROM $from", _ => "SELECT * FROM $from LIMIT ${limit + 1}" }
+    match m { .SqlServer => "SELECT TOP (${limit + 1}) * FROM $from", .Oracle => "SELECT * FROM $from FETCH FIRST ${limit + 1} ROWS ONLY", _ => "SELECT * FROM $from LIMIT ${limit + 1}" }
 }
 
 priv fn names_sql(m: bmsql.sql.Engine) -> str {
@@ -66,15 +66,16 @@ priv fn names_sql(m: bmsql.sql.Engine) -> str {
         .SqlServer => "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND database_id > 4 ORDER BY name"
         .Postgres => "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY datname"
         .MySql => "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY schema_name"
+        .Oracle => "SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY username"
     }
 }
 
-/// The ones that `names_sql` leaves out, except for those of the server: name, and 0 if only the permission is missing. MySQL only tells about the ones that can be seen.
+/// The ones that `names_sql` leaves out, except for those of the server: name, and 0 if only the permission is missing. MySQL only tells about the ones that can be seen, and Oracle about all, without saying what is allowed in them.
 priv fn closed_sql(m: bmsql.sql.Engine) -> str {
     match m {
         .SqlServer => "SELECT name, state FROM sys.databases WHERE database_id > 4 AND (state <> 0 OR COALESCE(HAS_DBACCESS(name), 0) = 0) ORDER BY name"
         .Postgres => "SELECT datname::text, CASE WHEN datallowconn THEN 0 ELSE 1 END FROM pg_database WHERE NOT datistemplate AND NOT (datallowconn AND has_database_privilege(datname, 'CONNECT')) ORDER BY datname"
-        .MySql => ""
+        .MySql | .Oracle => ""
     }
 }
 
@@ -91,6 +92,8 @@ pub fn is_own(m: bmsql.sql.Engine, name: str) -> bool {
         .SqlServer => name == "master" || name == "model" || name == "msdb" || name == "tempdb"
         .Postgres => name == "template0" || name == "template1"
         .MySql => name == "information_schema" || name == "mysql" || name == "performance_schema" || name == "sys"
+        // `names_sql` leaves them out, and they are too many to be listed here.
+        .Oracle => false
     }
 }
 
@@ -100,6 +103,7 @@ priv fn sizes_sql(m: bmsql.sql.Engine) -> str {
         .SqlServer => "SELECT DB_NAME(database_id), SUM(CONVERT(bigint, size)) * 8, SUM(CASE WHEN type = 1 THEN CONVERT(bigint, size) ELSE 0 END) * 8 FROM sys.master_files GROUP BY database_id"
         .Postgres => "SELECT datname::text, pg_database_size(oid) / 1024, NULL FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT')"
         .MySql => "SELECT table_schema, SUM(data_length + index_length) DIV 1024, NULL FROM information_schema.tables GROUP BY table_schema"
+        .Oracle => "SELECT u.username, ROUND(COALESCE(SUM(s.bytes), 0) / 1024), NULL FROM all_users u LEFT JOIN dba_segments s ON s.owner = u.username WHERE u.oracle_maintained = 'N' GROUP BY u.username"
     }
 }
 
@@ -118,8 +122,29 @@ WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0"
 FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
 WHERE c.relkind IN ('r', 'p', 'm') AND ns.nspname !~ '^pg_' AND ns.nspname <> 'information_schema'"
         .MySql => "SELECT '', table_name, table_rows, data_length DIV 1024, index_length DIV 1024 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+        // `space` asks for it in parts.
+        .Oracle => ORACLE_ROWS.replace("@CUR", bmsql.schema.ORACLE_SCHEMA)
     }
 }
+
+/// The rows are the ones of the last time that Oracle gathered statistics.
+/// These three are joined here, by `oracle_space`: the server takes more than half a minute to do it with 3,000 tables.
+const ORACLE_ROWS: str = "SELECT ' ', t.table_name, t.num_rows FROM all_tables t WHERE t.owner = @CUR"
+const ORACLE_SEGMENTS: str = "SELECT s.segment_name, ROUND(SUM(s.bytes) / 1024) FROM @SEGMENTS s WHERE @MINE GROUP BY s.segment_name"
+/// Table of what takes space with another name, and whether it is an index.
+const ORACLE_PARTS: str = "SELECT x.index_name, x.table_name, 1 FROM all_indexes x WHERE x.table_owner = @CUR AND x.index_type <> 'LOB' UNION ALL SELECT l.segment_name, l.table_name, 0 FROM all_lobs l WHERE l.owner = @CUR UNION ALL SELECT l.index_name, l.table_name, 0 FROM all_lobs l WHERE l.owner = @CUR"
+
+/// The indexes of a table, their columns, their expressions, and the constraints that use them.
+const ORACLE_INDEXES: str = "SELECT i.index_name, i.index_type, i.uniqueness FROM all_indexes i WHERE i.table_owner = @CUR AND i.table_name = @NAME AND i.index_type NOT IN ('LOB', 'IOT - TOP') ORDER BY i.index_name"
+const ORACLE_INDEX_COLUMNS: str = "SELECT x.index_name, x.column_position, x.column_name, x.descend FROM all_ind_columns x WHERE x.table_owner = @CUR AND x.table_name = @NAME ORDER BY x.index_name, x.column_position"
+const ORACLE_INDEX_EXPRESSIONS: str = "SELECT e.index_name, e.column_position, e.column_expression FROM all_ind_expressions e WHERE e.table_owner = @CUR AND e.table_name = @NAME"
+const ORACLE_INDEX_KEYS: str = "SELECT k.index_name, k.constraint_type FROM all_constraints k WHERE k.owner = @CUR AND k.table_name = @NAME AND k.constraint_type IN ('P', 'U') AND k.index_name IS NOT NULL"
+
+/// Hours since the oldest of the last backups of its files. It is of the whole database, and only of what its own tool did: without one, nothing is known.
+const ORACLE_BACKUP: str = "SELECT ROUND((SYSDATE - MIN(last)) * 24) FROM (SELECT MAX(completion_time) AS last FROM v$$backup_datafile WHERE file# > 0 AND COALESCE(incremental_level, 0) = 0 GROUP BY file#)"
+
+/// Condition that chooses an object of the schema of the connection.
+pub fn in_oracle(row: str, column: str, name: str) -> str { "$row.owner = ${bmsql.schema.ORACLE_SCHEMA} AND $row.$column = ${literal(.Oracle, name)}" }
 
 /// Without that permission SQL Server only shows one's own sessions, and the number would be false.
 priv fn connections_sql(m: bmsql.sql.Engine) -> str {
@@ -127,6 +152,7 @@ priv fn connections_sql(m: bmsql.sql.Engine) -> str {
         .SqlServer => "SELECT CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') = 1 OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE') = 1 THEN (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID() AND is_user_process = 1 AND session_id <> @@SPID) END"
         .Postgres => "SELECT COUNT(*) FROM pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND COALESCE(to_jsonb(a)->>'backend_type', 'client backend') = 'client backend'"
         .MySql => "SELECT COUNT(*) FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID()"
+        .Oracle => "SELECT COUNT(*) FROM gv$$session WHERE type = 'USER' AND schemaname = ${bmsql.schema.ORACLE_SCHEMA} AND audsid <> SYS_CONTEXT('USERENV', 'SESSIONID')"
     }
 }
 
@@ -141,6 +167,7 @@ priv fn columns_sql(m: bmsql.sql.Engine, schema: str, name: str) -> str {
         .SqlServer => "SELECT c.name, ${bmsql.schema.SQL_SERVER_TYPE}, c.is_nullable, CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 THEN 1 ELSE 0 END FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = ${object_id(schema, name)} ORDER BY c.column_id"
         .Postgres => "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN 0 ELSE 1 END, CASE WHEN COALESCE(to_jsonb(a)->>'attidentity', '') <> '' OR COALESCE(to_jsonb(a)->>'attgenerated', '') <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%' THEN 1 ELSE 0 END FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE ${relation(schema, name)} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         .MySql => "SELECT column_name, column_type, CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END, CASE WHEN extra LIKE '%auto_increment%' OR extra LIKE '%VIRTUAL GENERATED%' OR extra LIKE '%STORED GENERATED%' THEN 1 ELSE 0 END FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ${literal(m, name)} ORDER BY ordinal_position"
+        .Oracle => "SELECT c.column_name, ${bmsql.schema.ORACLE_TYPE}, CASE c.nullable WHEN 'N' THEN 0 ELSE 1 END, CASE WHEN c.identity_column = 'YES' OR c.virtual_column = 'YES' THEN 1 ELSE 0 END FROM all_tab_cols c WHERE ${in_oracle("c", "table_name", name)} AND c.hidden_column = 'NO' ORDER BY c.column_id"
     }
 }
 
@@ -154,6 +181,8 @@ WHERE i.object_id = ${object_id(schema, name)} AND i.type > 0 AND i.is_hypotheti
 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace CROSS JOIN LATERAL generate_series(1, COALESCE((to_jsonb(i)->>'indnkeyatts')::int, i.indnatts::int)) k(n) LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k.n - 1] AND a.attnum > 0
 WHERE ${relation(schema, name)} ORDER BY i.indisprimary DESC, ic.relname, k.n"
         .MySql => "SELECT index_name, CASE WHEN non_unique = 0 THEN 1 ELSE 0 END, CASE WHEN index_name = 'PRIMARY' THEN 1 ELSE 0 END, NULL, COALESCE(column_name, '?') FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ${literal(m, name)} ORDER BY index_name <> 'PRIMARY', index_name, seq_in_index"
+        // `index_rows` asks for them in parts.
+        .Oracle => ORACLE_INDEXES
     }
 }
 
@@ -173,6 +202,11 @@ priv fn relations_sql(m: bmsql.sql.Engine, schema: str, name: str) -> str {
             }
             .MySql => if out { "SELECT constraint_name AS k, 1 AS o, '' AS s, referenced_table_name AS t, column_name AS a, referenced_column_name AS b, ordinal_position AS n FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND table_name = ${literal(m, name)} AND referenced_table_name IS NOT NULL" }
                 else { "SELECT constraint_name, 0, '', table_name, referenced_column_name, column_name, ordinal_position FROM information_schema.key_column_usage WHERE referenced_table_schema = DATABASE() AND referenced_table_name = ${literal(m, name)}" }
+            .Oracle => {
+                let (mine, theirs) = if out { ("f", "p") } else { ("p", "f") }
+                "SELECT f.constraint_name AS k, ${if out { "1" } else { "0" }} AS o, CASE WHEN $theirs.owner = $mine.owner THEN ' ' ELSE $theirs.owner END AS s, $theirs.table_name AS t, a.column_name AS a, b.column_name AS b, a.position AS n FROM all_constraints f JOIN all_constraints p ON p.owner = f.r_owner AND p.constraint_name = f.r_constraint_name
+ JOIN all_cons_columns a ON a.owner = $mine.owner AND a.constraint_name = $mine.constraint_name JOIN all_cons_columns b ON b.owner = $theirs.owner AND b.constraint_name = $theirs.constraint_name AND b.position = a.position WHERE f.constraint_type = 'R' AND ${in_oracle(mine, "table_name", name)}"
+            }
         })
     }
     "SELECT k, o, s, t, a, b FROM (${std.text.join(sides, " UNION ALL ")}) z ORDER BY o DESC, t, k, n"
@@ -184,6 +218,7 @@ priv fn keys_sql(m: bmsql.sql.Engine) -> str {
         .SqlServer => "SELECT sc.name, o.name, c.name FROM sys.indexes i JOIN sys.index_columns x ON x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas sc ON sc.schema_id = o.schema_id WHERE i.is_primary_key = 1"
         .Postgres => "SELECT ns.nspname::text, t.relname::text, a.attname::text FROM pg_constraint k JOIN pg_class t ON t.oid = k.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey) WHERE k.contype = 'p'"
         .MySql => "SELECT '', table_name, column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = 'PRIMARY'"
+        .Oracle => "SELECT ' ', x.table_name, x.column_name FROM all_constraints k JOIN all_cons_columns x ON x.owner = k.owner AND x.constraint_name = k.constraint_name WHERE k.owner = ${bmsql.schema.ORACLE_SCHEMA} AND k.constraint_type = 'P'"
     }
 }
 
@@ -195,6 +230,8 @@ priv fn links_sql(m: bmsql.sql.Engine) -> str {
         .Postgres => "SELECT k.conname::text, sa.nspname::text, ta.relname::text, a.attname::text, sb.nspname::text, tb.relname::text, b.attname::text FROM pg_constraint k JOIN pg_class ta ON ta.oid = k.conrelid JOIN pg_namespace sa ON sa.oid = ta.relnamespace JOIN pg_class tb ON tb.oid = k.confrelid JOIN pg_namespace sb ON sb.oid = tb.relnamespace
  CROSS JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY u(x, y, n) JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.x JOIN pg_attribute b ON b.attrelid = k.confrelid AND b.attnum = u.y WHERE k.contype = 'f' ORDER BY sa.nspname, ta.relname, k.conname, u.n"
         .MySql => "SELECT constraint_name, '', table_name, column_name, '', referenced_table_name, referenced_column_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND referenced_table_schema = DATABASE() ORDER BY table_name, constraint_name, ordinal_position"
+        .Oracle => "SELECT f.constraint_name, ' ', f.table_name, a.column_name, CASE WHEN b.owner = f.owner THEN ' ' ELSE b.owner END, b.table_name, b.column_name FROM all_constraints f JOIN all_cons_columns a ON a.owner = f.owner AND a.constraint_name = f.constraint_name JOIN all_cons_columns b ON b.owner = f.r_owner AND b.constraint_name = f.r_constraint_name AND b.position = a.position
+WHERE f.owner = ${bmsql.schema.ORACLE_SCHEMA} AND f.constraint_type = 'R' ORDER BY f.table_name, f.constraint_name, a.position"
     }
 }
 
@@ -204,7 +241,7 @@ priv fn links_sql(m: bmsql.sql.Engine) -> str {
 pub fn number(t: str) -> Option<u64> { try { .Some(std.num.parse_u64(t)?) } catch { _ => .None } }
 
 /// Schema that isn't written, because it is the usual one.
-pub fn default_schema(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "dbo", .Postgres => "public", .MySql => "" } }
+pub fn default_schema(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "dbo", .Postgres => "public", .MySql | .Oracle => "" } }
 
 /// Name for people: with its schema only if it isn't the usual one.
 pub fn short_name(m: bmsql.sql.Engine, schema: str, parent: str, name: str) -> str { bmsql.schema.full_name(if schema == default_schema(m) { "" } else { schema }, parent, name) }
@@ -242,6 +279,57 @@ pub fn indexes(rows: Vec<Vec<str>>) -> Vec<Index> {
     out
 }
 
+/// The rows of `left`, each one followed by the ones of `right` with the same first cells: as a LEFT JOIN, whose key are `keys` cells and isn't repeated.
+/// Between the views of its dictionary, Oracle takes seconds to decide how to do it.
+pub fn joined(left: Vec<Vec<str>>, right: Vec<Vec<str>>, keys: u64, width: u64) -> Vec<Vec<str>> {
+    let at: Map<str, Vec<u64>> = Map.new()
+    for i in 0..right.len() { at.push_entry(std.text.join(right[i][0..keys].to_vec(), "\u{1F}"), i) }
+    let out: Vec<Vec<str>> = []
+    for l in left {
+        let there = at.lookup(std.text.join(l[0..keys].to_vec(), "\u{1F}")) ?? []
+        for i in there { let x = l.clone(); for k in keys..right[i].len() { x.push(right[i][k].clone()) }; out.push(move x) }
+        if there.len() == 0 { let x = l.clone(); for _ in 0..width { x.push("NULL") }; out.push(move x) }
+    }
+    out
+}
+
+/// Indexes of a table of Oracle, one row per column: index, type, uniqueness, column, order, expression and type of the constraint that uses it.
+fn index_rows(c: bmsql.odbc.Conn, name: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let ask = [rows_of(c, .Oracle, of_oracle(q, name), active)? for q in [ORACLE_INDEXES, ORACLE_INDEX_COLUMNS, ORACLE_INDEX_EXPRESSIONS, ORACLE_INDEX_KEYS]]
+    index_columns(ask[0], ask[1], ask[2], ask[3])
+}
+
+pub fn index_columns(indexes: Vec<Vec<str>>, columns: Vec<Vec<str>>, expressions: Vec<Vec<str>>, keys: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let kinds: Map<str, str> = Map.new()
+    for k in keys { if (kinds.lookup_str(k[0]) ?? "") != "P" { kinds.insert(k[0].clone(), k[1].clone()) } }
+    let out: Vec<Vec<str>> = []
+    let whole: Vec<Vec<str>> = []
+    // The position only served to find the expression.
+    for r in joined(columns, expressions, 2, 1) { whole.push([r[0].clone(), r[2].clone(), r[3].clone(), r[4].clone()]) }
+    for r in joined(indexes, whole, 1, 3) { let x = r.clone(); x.push(kinds.lookup_str(r[0]) ?? "NULL"); out.push(move x) }
+    out
+}
+
+/// A query of the dictionary about an object of the schema.
+fn of_oracle(sql: str, name: str) -> str { sql.replace("@CUR", bmsql.schema.ORACLE_SCHEMA).replace("@NAME", literal(.Oracle, name)) }
+
+/// What the explorer shows of `index_rows`, the primary key first. Oracle keeps a column in reverse order, or a function, as an expression of a column of its own.
+pub fn oracle_indexes(rows: Vec<Vec<str>>, space: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let sizes: Map<str, str> = Map.new()
+    for r in space { sizes.insert(r[0].clone(), r[1].clone()) }
+    let out: Vec<Vec<str>> = []
+    for first in [true, false] {
+        for r in rows {
+            if (r[6] == "P") != first { continue }
+            out.push([r[0].clone(), if r[2] == "UNIQUE" { "1" } else { "0" }, if first { "1" } else { "0" }, sizes.lookup_str(r[0]) ?? "NULL", if r[5] == "NULL" { r[3].clone() } else { bare(r[5].trim()) }])
+        }
+    }
+    out
+}
+
+/// An expression that is only a name, without its quotes.
+pub fn bare(t: str) -> str { if t.len() > 2 && t.starts_with("\"") && t.ends_with("\"") && !t[1..t.len() - 1].contains("\"") { t[1..t.len() - 1].clone() } else { t.clone() } }
+
 pub fn relations(rows: Vec<Vec<str>>, m: bmsql.sql.Engine) -> Vec<Relation> {
     let out: Vec<Relation> = []
     let last = ""
@@ -260,11 +348,11 @@ pub fn relations(rows: Vec<Vec<str>>, m: bmsql.sql.Engine) -> Vec<Relation> {
 /// Names of the databases of a server.
 pub fn names(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<str> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let out: Vec<str> = []
-    for r in rows_of(c, names_sql(engine), active)? { out.push(r[0].clone()) }
+    for r in rows_of(c, engine, names_sql(engine), active)? { out.push(r[0].clone()) }
     out
 }
 
-/// Opens a connection that can't change anything: PostgreSQL and MySQL refuse it, and whatever is done in SQL Server is rolled back on closing.
+/// Opens a connection that can't change anything: PostgreSQL, MySQL and Oracle refuse it, and whatever is done in SQL Server is rolled back on closing.
 /// It doesn't wait long for what others have locked. `until` is the time limit for everything it does, and `job` the request it is for.
 pub fn open(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, until: u64, job: u64) -> bmsql.odbc.Conn needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let c = bmsql.odbc.Conn.open(conn_str)?
@@ -275,66 +363,152 @@ pub fn open(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<
             .SqlServer => { let _ = c.run("SET LOCK_TIMEOUT 10000", active)? }
             .Postgres => { let _ = c.run("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", active)?; let _ = c.run("SET lock_timeout = '10s'", active)? }
             .MySql => { let _ = c.run("SET SESSION TRANSACTION READ ONLY", active)?; let _ = c.run("SET SESSION lock_wait_timeout = 10", active)? }
+            // It has to study each query that isn't the same as another, and that takes it longer than answering. This way the ones of two tables are the same.
+            .Oracle => { let _ = c.run("ALTER SESSION SET CURSOR_SHARING = FORCE", active)? }
         }
         c.begin()?
+        // Here it is said when the transaction is already open.
+        if engine == .Oracle { let _ = c.run("SET TRANSACTION READ ONLY", active)? }
     } catch { e => { c.close(); fail e } }
     c
 }
 
-fn rows_of(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
-    let s = c.run_up_to(sql, active, MAX_ROWS)?
-    for t in move s.tables { return t.rows.clone() }
+fn rows_of(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } { rows_up_to(c, engine, sql, active, MAX_ROWS)? }
+
+/// Oracle has no empty texts, so its queries return a blank in their place.
+fn rows_up_to(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, limit: u64) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let s = c.run_up_to(sql, active, limit)?
+    for t in move s.tables {
+        let rows = t.rows.clone()
+        if engine == .Oracle { for i in 0..rows.len() { for k in 0..rows[i].len() { if rows[i][k] == " " { rows[i][k] = "" } } } }
+        return rows
+    }
     []
 }
 
 /// What may not be allowed: without it, the rest is shown all the same.
-fn optional(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<Vec<Vec<str>>> needs { bmsql.odbc.Api } {
-    try { .Some(rows_of(c, sql, active)?) } catch { bmsql.odbc.Error.Sql { .. } => {
-        // In PostgreSQL, after an error the transaction accepts nothing else.
-        let _ = try c.rollback()
+fn optional(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<Vec<Vec<str>>> needs { bmsql.odbc.Api } {
+    try { .Some(rows_of(c, engine, sql, active)?) } catch { bmsql.odbc.Error.Sql { .. } => {
+        // In PostgreSQL, after an error the transaction accepts nothing else. In Oracle it goes on, and going back would end that it only reads.
+        if engine != .Oracle { let _ = try c.rollback() }
         .None
     } }
 }
 
+/// Space of each thing of the schema, by its name. Who can't read `dba_segments` only knows what is theirs, and None is that it isn't known.
+priv fn segments(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<Vec<Vec<str>>> needs { bmsql.odbc.Api } {
+    let cur = bmsql.schema.ORACLE_SCHEMA
+    let all = optional(c, .Oracle, ORACLE_SEGMENTS.replace("@SEGMENTS", "dba_segments").replace("@MINE", "s.owner = $cur"), active)
+    if !(all is .None) { return all }
+    if optional_number(c, .Oracle, "SELECT CASE WHEN $cur = SYS_CONTEXT('USERENV', 'SESSION_USER') THEN 1 END FROM dual", active) is .None { return .None }
+    optional(c, .Oracle, ORACLE_SEGMENTS.replace("@SEGMENTS", "user_segments").replace("@MINE", "1 = 1"), active)
+}
+
+/// Schema, table, rows, KB of data and KB of indexes, as the other engines give them. The large texts count as data of their table.
+/// A table without space takes nothing, but if it can't be known it isn't said.
+pub fn oracle_space(tables: Vec<Vec<str>>, parts: Vec<Vec<str>>, segments: Option<Vec<Vec<str>>>) -> Vec<Vec<str>> {
+    let data: Map<str, u64> = Map.new()
+    let indexes: Map<str, u64> = Map.new()
+    if segments is .Some(v) {
+        let owner: Map<str, u64> = Map.new()
+        for i in 0..parts.len() { owner.insert(parts[i][0].clone(), i) }
+        for r in v {
+            let kb = std.num.parse_u64(r[1]) ?? 0
+            if owner.lookup(r[0]) is .Some(i) {
+                let t = parts[i][1].clone()
+                if parts[i][2] == "1" { indexes.insert(t.clone(), (indexes.lookup(t) ?? 0) + kb) } else { data.insert(t.clone(), (data.lookup(t) ?? 0) + kb) }
+            } else { data.insert(r[0].clone(), (data.lookup(r[0]) ?? 0) + kb) }
+        }
+    }
+    let known = !(segments is .None)
+    let out: Vec<Vec<str>> = []
+    for t in tables { out.push([t[0].clone(), t[1].clone(), t[2].clone(), if known { "${data.lookup(t[1]) ?? 0}" } else { "NULL" }, if known { "${indexes.lookup(t[1]) ?? 0}" } else { "NULL" }]) }
+    out
+}
+
 /// First cell of what may not be allowed.
-priv fn optional_number(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<u64> needs { bmsql.odbc.Api } {
-    let r = optional(c, sql, active) ?? []
+priv fn optional_number(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<u64> needs { bmsql.odbc.Api } {
+    let r = optional(c, engine, sql, active) ?? []
     if r.len() > 0 { number(r[0][0]) } else { .None }
 }
 
 pub fn server(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Server needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
-    let version = c.scalar(match engine { .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion'))", .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1)", .MySql => "SELECT VERSION()" }, active)?
+    let version = c.scalar(match engine { .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion'))", .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1)", .MySql => "SELECT VERSION()", .Oracle => bmsql.runner.ORACLE_VERSION }, active)?
     let all = names(c, engine, active)?
-    let sizes = optional(c, sizes_sql(engine), active) ?? []
-    let backups: Option<Vec<Vec<str>>> = if engine == .SqlServer { optional(c, BACKUPS, active) } else { .None }
-    Server { version: bmsql.runner.version_name(engine, version), dbs: databases(all, sizes, backups), closed: if engine == .MySql { [] } else { closed(optional(c, closed_sql(engine), active) ?? []) } }
+    let sizes = optional(c, engine, sizes_sql(engine), active) ?? (if engine == .Oracle { optional(c, engine, "SELECT USER, ROUND(SUM(bytes) / 1024), NULL FROM user_segments", active) ?? [] } else { [] })
+    let backups: Option<Vec<Vec<str>>> = if engine == .SqlServer { optional(c, engine, BACKUPS, active) } else { .None }
+    let out = Server { version: bmsql.runner.version_name(engine, version), dbs: databases(all, sizes, backups), closed: if engine == .MySql || engine == .Oracle { [] } else { closed(optional(c, engine, closed_sql(engine), active) ?? []) } }
+    if engine == .Oracle { if optional_number(c, engine, ORACLE_BACKUP, active) is .Some(hours) { for i in 0..out.dbs.len() { out.dbs[i].backup = .Ago { hours } } } }
+    out
+}
+
+/// Rows and space of the tables that can be known.
+priv fn space(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Vec<str>> needs { bmsql.odbc.Api } {
+    let rows = optional(c, engine, space_sql(engine), active) ?? []
+    if engine != .Oracle { return rows }
+    oracle_space(rows, optional(c, engine, ORACLE_PARTS.replace("@CUR", bmsql.schema.ORACLE_SCHEMA), active) ?? [], segments(c, active))
 }
 
 pub fn contents(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Contents needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let items = bmsql.schema.read_on(c, engine, active, false)?
-    let out = Contents { entries: with_space(items, optional(c, space_sql(engine), active) ?? []) }
-    let facts = optional(c, bmsql.runner.facts_sql(engine), active) ?? []
+    let out = Contents { entries: with_space(items, space(c, engine, active)) }
+    let facts = optional(c, engine, bmsql.runner.facts_sql(engine), active) ?? []
     if facts.len() > 0 {
         if number(facts[0][1]) is .Some(mb) { out.kb = .Some(mb * 1024) }
         out.permissions = bmsql.runner.permissions_code(engine, facts[0])
     }
-    if engine == .SqlServer { out.log_kb = optional_number(c, LOG, active) }
-    out.connections = optional_number(c, connections_sql(engine), active)
+    if engine == .Oracle { out.kb = optional_number(c, engine, bmsql.runner.ORACLE_SIZE, active); if out.kb is .None { out.kb = optional_number(c, engine, bmsql.runner.ORACLE_OWN_SIZE, active) } }
+    if engine == .SqlServer { out.log_kb = optional_number(c, engine, LOG, active) }
+    out.connections = optional_number(c, engine, connections_sql(engine), active)
+    out
+}
+
+/// What the schema of Oracle uses without having it: the tables of the other schemas, what its synonyms point to and the members of its packages.
+/// Of a server with too many tables only their names are kept: reading all their columns would take longer than what they are worth.
+const MOST_OTHERS: u64 = 20000
+const MOST_WITH_COLUMNS: u64 = 2000
+const ORACLE_OTHERS: str = "SELECT CASE o.object_type WHEN 'TABLE' THEN 'T' ELSE 'V' END, o.owner, ' ', o.object_name, ' ' FROM all_objects o JOIN all_users u ON u.username = o.owner WHERE u.oracle_maintained = 'N' AND o.owner <> @CUR AND o.object_type IN ('TABLE', 'VIEW') AND o.generated = 'N' AND o.secondary = 'N' AND o.object_name NOT LIKE 'BIN$$%' ORDER BY o.owner, o.object_name"
+const ORACLE_OTHER_COLUMNS: str = "SELECT 'C', c.owner, c.table_name, c.column_name, @TYPE || CASE c.nullable WHEN 'N' THEN ' not null' ELSE ' null' END FROM all_tab_cols c JOIN all_users u ON u.username = c.owner WHERE u.oracle_maintained = 'N' AND c.owner <> @CUR AND c.hidden_column = 'NO' ORDER BY c.owner, c.table_name, c.column_id"
+/// A member is a function if it returns something.
+const ORACLE_MEMBERS: str = "SELECT CASE WHEN a.object_id IS NULL THEN 'P' ELSE 'F' END, p.object_name, ' ', p.procedure_name, ' ' FROM (SELECT DISTINCT object_id, object_name, procedure_name FROM all_procedures WHERE owner = @CUR AND object_type = 'PACKAGE' AND procedure_name IS NOT NULL) p
+LEFT JOIN (SELECT DISTINCT object_id, object_name FROM all_arguments WHERE owner = @CUR AND package_name IS NOT NULL AND position = 0 AND data_level = 0) a ON a.object_id = p.object_id AND a.object_name = p.procedure_name ORDER BY p.object_name, p.procedure_name"
+const ORACLE_SYNONYMS: str = "SELECT 'N', CASE WHEN s.table_owner = s.owner THEN ' ' ELSE s.table_owner END, s.table_name, s.synonym_name, ' ' FROM all_synonyms s WHERE s.owner = @CUR AND s.db_link IS NULL ORDER BY s.synonym_name"
+
+priv fn oracle_others(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<bmsql.schema.Item> needs { bmsql.odbc.Api } {
+    let rows: Vec<Vec<str>> = []
+    let tables = try { rows_up_to(c, .Oracle, ORACLE_OTHERS.replace("@CUR", bmsql.schema.ORACLE_SCHEMA), active, MOST_OTHERS)? } catch { bmsql.odbc.Error.Sql { .. } => [] }
+    let few = tables.len() > 0 && tables.len() <= MOST_WITH_COLUMNS
+    rows.append_move(move tables)
+    for q in [ORACLE_SYNONYMS, ORACLE_MEMBERS, ORACLE_OTHER_COLUMNS] {
+        if q == ORACLE_OTHER_COLUMNS && !few { continue }
+        rows.append_move(optional(c, .Oracle, q.replace("@CUR", bmsql.schema.ORACLE_SCHEMA).replace("@TYPE", bmsql.schema.ORACLE_TYPE), active) ?? [])
+    }
+    let out: Vec<bmsql.schema.Item> = []
+    for r in rows { out.push(bmsql.schema.Item { kind: match r[0].trim() { "T" => .Table, "V" => .View, "C" => .Column, "P" => .Procedure, "N" => .Synonym, _ => .Function }, schema: r[1].clone(), parent: r[2].clone(), name: r[3].clone(), detail: r[4].clone() }) }
     out
 }
 
 /// Everything that is suggested while typing. Without permission to see the keys or the rows, the names are enough.
 pub fn structure(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> bmsql.names.Names needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let items = bmsql.schema.read_on(c, engine, active, true)?
-    bmsql.names.build(items, optional(c, keys_sql(engine), active) ?? [], optional(c, links_sql(engine), active) ?? [], optional(c, space_sql(engine), active) ?? [])
+    let own = ""
+    if engine == .Oracle {
+        own = c.scalar("SELECT ${bmsql.schema.ORACLE_SCHEMA} FROM dual", active)?
+        for x in oracle_others(c, active) { items.push(x.clone()) }
+    }
+    let out = bmsql.names.build(items, optional(c, engine, keys_sql(engine), active) ?? [], optional(c, engine, links_sql(engine), active) ?? [], space(c, engine, active))
+    out.own = own
+    out
 }
 
 pub fn detail(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, kind: bmsql.schema.Kind, schema: str, parent: str, name: str) -> Detail needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let out = Detail {}
-    if kind == .Table || kind == .View { for r in rows_of(c, columns_sql(engine, schema, name), active)? { out.columns.push(Column { name: r[0].clone(), kind: r[1].clone(), nullable: r[2] == "1", automatic: r[3] == "1" }) } }
+    if kind == .Table || kind == .View { for r in rows_of(c, engine, columns_sql(engine, schema, name), active)? { out.columns.push(Column { name: r[0].clone(), kind: r[1].clone(), nullable: r[2] == "1", automatic: r[3] == "1" }) } }
     if kind == .Table {
-        if optional(c, indexes_sql(engine, schema, name), active) is .Some(r) { out.indexes = .Some(indexes(r)) }
-        if optional(c, relations_sql(engine, schema, name), active) is .Some(r) { out.relations = .Some(relations(r, engine)) }
+        if engine == .Oracle {
+            try { let r = index_rows(c, name, active)?; out.indexes = .Some(indexes(oracle_indexes(r, segments(c, active) ?? []))) } catch { bmsql.odbc.Error.Sql { .. } => {} }
+        } else if optional(c, engine, indexes_sql(engine, schema, name), active) is .Some(r) { out.indexes = .Some(indexes(r)) }
+        if optional(c, engine, relations_sql(engine, schema, name), active) is .Some(r) { out.relations = .Some(relations(r, engine)) }
     }
     let x = bmsql.definition.read_one(c, engine, active, kind, schema, parent, name)?
     if x is .None { return out }
@@ -347,7 +521,9 @@ pub fn detail(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mut
 }
 
 pub fn first_rows(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, schema: str, name: str, limit: u64) -> bmsql.odbc.Table needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
-    let s = c.run_up_to(rows_sql(engine, schema, name, limit), active, limit)?
-    for t in move s.tables { return t.clone() }
+    let sql = rows_sql(engine, schema, name, limit)
+    let columns = if engine == .Oracle { bmsql.readable.describe(c, sql, active) } else { [] }
+    let s = c.run_up_to(bmsql.readable.rewritten(sql, columns) ?? sql, active, limit)?
+    for t in move s.tables { let x = t.clone(); bmsql.readable.name(mut x, columns); return x }
     bmsql.odbc.Table { columns: [], rows: [], truncated: false }
 }

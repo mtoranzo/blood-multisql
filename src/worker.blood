@@ -23,10 +23,10 @@ pub struct Query { pub server: u64, pub engine: bmsql.sql.Engine, pub conn_str: 
 pub struct Listing { pub server: u64, pub dbs: Vec<str>, pub error: str, pub denied: bool }
 
 /// `key` identifies the database in the ledger.
-pub struct SchemaQuery { pub key: str, pub engine: bmsql.sql.Engine, pub conn_str: str }
+pub struct SchemaQuery { pub server: u64, pub db: str, pub engine: bmsql.sql.Engine, pub conn_str: str }
 
-/// Structure of a database, to compare it. `batch` tells which request it answers.
-pub struct Reading { pub batch: u64, pub key: str, pub objects: Vec<bmsql.definition.Object> = [], pub error: str = "" }
+/// Structure of a database, to compare it. `batch` tells which request it answers. Two servers may be the same one with different users, and each user sees something different: the address isn't enough to know whose it is.
+pub struct Reading { pub batch: u64, pub server: u64, pub db: str, pub structure: bmsql.definition.Structure = bmsql.definition.Structure {}, pub error: str = "" }
 
 /// `orders` are the runs, `reader` is what the explorer asks for and `queries` those of its tabs. `lookups` go on another thread, so a slow server never delays a run.
 pub struct Desk {
@@ -41,6 +41,7 @@ pub struct Desk {
     pub saved: std.sync.Mutex<Vec<Saved>>
     pub looks: std.sync.Mutex<Vec<Glance>>
     pub seen: std.sync.Mutex<Vec<Seen>>
+    pub installer: bmsql.driver.Installer
     pub quit_flag: std.sync.Atomic<bool>
 }
 
@@ -59,12 +60,14 @@ pub fn Desk.new(lang: bmsql.lang.Lang) -> Desk needs { std.tasks.Tasks } {
         saved: std.sync.Mutex.new<Vec<Saved>>([])
         looks: std.sync.Mutex.new<Vec<Glance>>([])
         seen: std.sync.Mutex.new<Vec<Seen>>([])
+        installer: bmsql.driver.Installer.new()
         quit_flag: std.sync.Atomic.new(false)
     }
 }
 
 pub fn Desk.close(move m: Desk) {
-    let Desk { channel, reader, queries, orders, lookups, active, listings, readings, saved, looks, seen, .. } = move m
+    let Desk { channel, reader, queries, orders, lookups, active, listings, readings, saved, looks, seen, installer, .. } = move m
+    bmsql.driver.Installer.close(move installer)
     bmsql.runner.Channel.close(move channel)
     bmsql.reader.Reader.close(move reader)
     bmsql.reader.Reader.close(move queries)
@@ -88,6 +91,7 @@ pub fn Desk.quit(m: Desk) needs { bmsql.odbc.Api } {
     m.channel.stop()
     m.reader.quit()
     m.queries.quit()
+    m.installer.quit()
     m.active.with { mut v => for a in v { let _ = bmsql.odbc.Api.cancel(a.stmt) } }
 }
 
@@ -104,8 +108,8 @@ priv fn list_dbs(m: Desk, server: u64, engine: bmsql.sql.Engine, conn_str: str) 
 priv fn read_schema(m: Desk, batch: u64, q: SchemaQuery) needs { bmsql.odbc.Api } {
     if m.quit_flag.load(.SeqCst) { return }
     let r: Reading = try {
-        Reading { batch, key: q.key.clone(), objects: bmsql.definition.read(q.conn_str, q.engine, m.active)? }
-    } catch { bmsql.odbc.Error.Sql { msg, .. } => Reading { batch, key: q.key.clone(), error: bmsql.config.with_hint(m.channel.lang.odbc(msg), q.conn_str, m.channel.lang) } }
+        Reading { batch, server: q.server, db: q.db.clone(), structure: bmsql.definition.read(q.conn_str, q.engine, m.active)? }
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => Reading { batch, server: q.server, db: q.db.clone(), error: bmsql.config.with_hint(m.channel.lang.odbc(msg), q.conn_str, m.channel.lang) } }
     m.readings.with { mut v => v.push(move r) }
 }
 

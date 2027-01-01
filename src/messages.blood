@@ -46,6 +46,7 @@ pub enum Msg {
     Measure { pub what: u64, pub d: f32 }
 
     Files(Files)
+    Driver(Drive)
 
     ProjectNew
     ProjectOpen

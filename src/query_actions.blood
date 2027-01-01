@@ -428,7 +428,7 @@ fn State.send_pieces(mut s: State, m: bmsql.worker.Desk, q: u64, move ps: Vec<bm
         }
     }
     if deal == .Broken { s.x.queries[q].problem = s.lang.tr("Not run. After the error, the server only accepts rolling back.", "No se ejecutó. Después del error, el servidor solo acepta volver atrás."); return }
-    if writes { for p in ps { if bmsql.sql.barred(p, engine) is .Some(b) { s.x.queries[q].problem = s.barred_text(b); s.x.queries[q].line = b.line; return } } }
+    if writes { for p in ps { if bmsql.sql.barred(p, engine) is .Some(b) { s.x.queries[q].problem = s.barred_text(b, engine); s.x.queries[q].line = b.line; return } } }
     else { for p in ps { if bmsql.sql.refusal(p, engine) is .Some(r) { s.x.queries[q].refused = r.word.clone(); s.x.queries[q].line = r.line; return } } }
     let not_run = s.lang.tr("The query wasn't run.", "La consulta no se ejecutó.")
     let spot = s.x.queries[q].spot()

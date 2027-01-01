@@ -1,7 +1,7 @@
 /// Compares the structure of two databases: which objects differ, and in which lines.
 namespace bmsql.compare
 
-/// `Unknown` is an object that is in both, but whose definition can't be seen in one of them.
+/// `Unknown` is an object whose definition can't be seen in one of the two, or that isn't seen in one where the user doesn't see everything.
 @derive(Copy, Eq) pub enum What { Different, Missing, Extra, Unknown }
 
 pub const GROUPS: [What; 4] = [.Different, .Missing, .Extra, .Unknown]
@@ -10,7 +10,8 @@ pub const GROUPS: [What; 4] = [.Different, .Missing, .Extra, .Unknown]
 @derive(Copy) pub struct Pair { pub what: What, pub a: Option<u64>, pub b: Option<u64> }
 
 /// What isn't the same, in the order of `GROUPS`, and how many objects are.
-pub struct Outcome { pub pairs: Vec<Pair> = [], pub equal: u64 = 0 }
+/// `whole`: the user sees everything in both. If not, there may be more differences.
+pub struct Outcome { pub pairs: Vec<Pair> = [], pub equal: u64 = 0, pub whole: bool = true }
 
 pub fn Outcome.count(o: Outcome, what: What) -> u64 { let n: u64 = 0; for p in o.pairs { if p.what == what { n += 1 } }; n }
 
@@ -29,13 +30,16 @@ priv fn has(v: Vec<bmsql.definition.Object>, k: str) -> bool {
 
 /// The table of a trigger is there. Otherwise the table is already reported, and listing its triggers adds nothing.
 priv fn parent_in(v: Vec<bmsql.definition.Object>, x: bmsql.definition.Object, engine: bmsql.sql.Engine) -> bool {
-    x.kind != .Trigger || has(v, bmsql.definition.key(.Table, x.schema, "", x.parent, engine)) || has(v, bmsql.definition.key(.View, x.schema, "", x.parent, engine))
+    // In Oracle, the ones of the whole schema have no table.
+    x.kind != .Trigger || x.parent.len() == 0 || has(v, bmsql.definition.key(.Table, x.schema, "", x.parent, engine)) || has(v, bmsql.definition.key(.View, x.schema, "", x.parent, engine))
 }
 
-/// Both lists come sorted by key.
-pub fn compare(reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Outcome {
+pub fn compare(reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Outcome { compare_seen(reference, other, (true, true), engine, ignore) }
+
+/// Both lists come sorted by key. `whole` says of each one if the user sees everything there: what isn't in a list that isn't whole may exist.
+pub fn compare_seen(reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, whole: (bool, bool), engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Outcome {
     let found: Vec<Pair> = []
-    let out = Outcome {}
+    let out = Outcome { whole: whole.0 && whole.1 }
     let n = bmsql.definition.combination(ignore)
     let (i, j): (u64, u64) = (0, 0)
     while i < reference.len() || j < other.len() {
@@ -47,10 +51,10 @@ pub fn compare(reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definit
             i += 1
             j += 1
         } else if c == .Less {
-            if parent_in(other, reference[i], engine) { found.push(Pair { what: .Missing, a: .Some(i), b: .None }) }
+            if parent_in(other, reference[i], engine) { found.push(Pair { what: if whole.1 { .Missing } else { .Unknown }, a: .Some(i), b: .None }) }
             i += 1
         } else {
-            if parent_in(reference, other[j], engine) { found.push(Pair { what: .Extra, a: .None, b: .Some(j) }) }
+            if parent_in(reference, other[j], engine) { found.push(Pair { what: if whole.0 { .Extra } else { .Unknown }, a: .None, b: .Some(j) }) }
             j += 1
         }
     }
@@ -237,24 +241,27 @@ priv fn colored(lines: Vec<str>, engine: bmsql.sql.Engine) -> Vec<Vec<bmsql.sql.
 /// Text of an object, by lines. Of a table, only how it starts.
 priv fn lines_of(x: Option<bmsql.definition.Object>) -> Vec<str> { if x is .Some(o) { if o.known || o.text.len() > 0 { return o.text.split("\n") } }; [] }
 
-priv fn forms_of(x: Option<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Vec<str> { if x is .Some(o) { if o.known || o.text.len() > 0 { return bmsql.sql.normal(o.text, engine, ignore, o.tag, false) } }; [] }
+priv fn forms_of(x: Option<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Vec<str> { if x is .Some(o) { if o.known || o.text.len() > 0 { return bmsql.sql.normal(o.core(), engine, ignore, o.tag, false) } }; [] }
 
 /// The two definitions side by side. Nothing is marked if one of them is `.None`, because the object isn't in that database, or can't be seen.
 pub fn sides(a: Option<bmsql.definition.Object>, b: Option<bmsql.definition.Object>, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> Sides {
     let out = Sides {}
     let left = lines_of(a)
     let right = lines_of(b)
+    let heads = (forms_of(a, engine, ignore), forms_of(b, engine, ignore))
     let pa: Vec<bmsql.definition.Part> = if a is .Some(o) { o.parts.clone() } else { [] }
     let pb: Vec<bmsql.definition.Part> = if b is .Some(o) { o.parts.clone() } else { [] }
     let table = false
     if a is .Some(o) { table = o.kind == .Table } else if b is .Some(o) { table = o.kind == .Table }
     if table {
         // The name was already matched, even if one of them writes it in upper case.
-        out.lines.push(Line { left: if left.len() > 0 { .Some(0) } else { .None }, right: if right.len() > 0 { .Some(0) } else { .None } })
-        for i in 0..left.len() { left[i].push(" (") }
-        for i in 0..right.len() { right[i].push(" (") }
+        // In Oracle, it also says if the table is temporary.
+        let same = engine != .Oracle || heads.0.len() == 0 || heads.1.len() == 0 || heads.0[0] == heads.1[0]
+        out.lines.push(Line { left: if left.len() > 0 { .Some(0) } else { .None }, right: if right.len() > 0 { .Some(0) } else { .None }, mark: if same { .Same } else { .Changed } })
+        if left.len() > 0 { left[0].push(" (") }
+        if right.len() > 0 { right[0].push(" (") }
     } else {
-        let (lines, complete) = align(forms_of(a, engine, ignore), forms_of(b, engine, ignore), ignore.spaces)
+        let (lines, complete) = align(heads.0, heads.1, ignore.spaces)
         out.lines = move lines
         out.crude = !complete
     }
@@ -266,14 +273,19 @@ pub fn sides(a: Option<bmsql.definition.Object>, b: Option<bmsql.definition.Obje
         if m.b is .Some(j) { if pb[j].kind != .Index { last_b = m.b } }
     }
     let closed = !table
+    // Its other statements follow, and Oracle needs to know where each one ends. A temporary table of Oracle can bring its own end.
+    let end = if engine == .Oracle { ");" } else { ")" }
+    let (end_a, end_b) = (end.clone(), end.clone())
+    if table && left.len() > 1 { end_a = left.pop() ?? "" }
+    if table && right.len() > 1 { end_b = right.pop() ?? "" }
     for q in 0..=ms.len() {
         let index = q == ms.len()
         if q < ms.len() { if ms[q].a is .Some(i) { index = pa[i].kind == .Index } else if ms[q].b is .Some(j) { index = pb[j].kind == .Index } }
         if index && !closed {
             closed = true
-            let l = Line { left: .None, right: .None }
-            if !(a is .None) { l.left = .Some(left.len()); left.push(")") }
-            if !(b is .None) { l.right = .Some(right.len()); right.push(")") }
+            let l = Line { left: .None, right: .None, mark: if end_a == end_b { .Same } else { .Changed } }
+            if !(a is .None) { l.left = .Some(left.len()); left.push(end_a.clone()) }
+            if !(b is .None) { l.right = .Some(right.len()); right.push(end_b.clone()) }
             out.lines.push(l)
         }
         if q == ms.len() { break }
@@ -312,6 +324,7 @@ pub fn summary(o: Outcome, lang: bmsql.lang.Lang) -> str {
     let n = o.differences()
     let u = o.count(.Unknown)
     let hidden = if u > 0 { lang.tr(", $u not compared", ", $u sin comparar") } else { "" }
+    if n == 0 && !o.whole { return lang.tr("no visible differences$hidden", "sin diferencias visibles$hidden") }
     if n == 0 { return if u == 0 { lang.tr("same structure", "misma estructura") } else { lang.tr("no differences$hidden", "sin diferencias$hidden") } }
     lang.tr("${bmsql.window.count_of(n, "difference", "differences")}$hidden", "${bmsql.window.count_of(n, "diferencia", "diferencias")}$hidden")
 }
@@ -326,16 +339,30 @@ pub fn What.title(w: What, name: str, lang: bmsql.lang.Lang) -> str {
     }
 }
 
+/// Why the comparison isn't complete, and what is needed for it to be.
+pub fn unseen(lang: bmsql.lang.Lang) -> str { lang.tr("The user doesn't see everything in these schemas, so there may be more differences. The owner of a schema, or a user with the SELECT_CATALOG_ROLE role, sees it whole.", "El usuario no ve todo lo que hay en estos esquemas, así que puede haber más diferencias. El dueño de un esquema, o un usuario con el rol SELECT_CATALOG_ROLE, lo ve completo.") }
+
+/// Why an object couldn't be compared. `names` are those of the reference and of the other database.
+pub fn Pair.reason(p: Pair, reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, names: (str, str), lang: bmsql.lang.Lang) -> str {
+    if p.a is .None { return lang.tr("not seen in ${names.0}: it doesn't exist or the user has no permission", "no se ve en ${names.0}: no existe o el usuario no tiene permiso") }
+    if p.b is .None { return lang.tr("not seen in ${names.1}: it doesn't exist or the user has no permission", "no se ve en ${names.1}: no existe o el usuario no tiene permiso") }
+    if reference[p.a ?? 0].partial || other[p.b ?? 0].partial { return lang.tr("it has partitions or something else that the application doesn't read", "tiene particiones u otra cosa que la aplicación no lee") }
+    lang.tr("definition not available", "definición no disponible")
+}
+
 /// All the differences of a database, as text. Of a table it also says what changes: `-` is how it is in the reference and `+` in this one.
 pub fn report(o: Outcome, reference: Vec<bmsql.definition.Object>, other: Vec<bmsql.definition.Object>, name: str, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore, lang: bmsql.lang.Lang) -> Vec<str> {
     let out: Vec<str> = []
+    if !o.whole { out.push("  ${unseen(lang)}") }
     for r in rows(o, reference, other, .None, "") {
         match r {
             .Title { what, count } => out.push("  ${what.title(name, lang)} ($count)")
             .Object(i) => {
                 let p = o.pairs[i]
                 let x = p.object(reference, other)
-                out.push("    ${x.kind.name(lang)} ${x.full_name()}")
+                // The other engines have a single reason, which is in the title.
+                let why = if p.what == .Unknown && engine == .Oracle { ": ${p.reason(reference, other, (lang.tr("the reference", "la referencia"), name.clone()), lang)}" } else { "" }
+                out.push("    ${x.kind.name(lang)} ${x.full_name()}$why")
                 if p.what != .Different { continue }
                 let (a, b) = (reference[p.a ?? 0].parts.clone(), other[p.b ?? 0].parts.clone())
                 for m in matches(a, b, engine, ignore) {

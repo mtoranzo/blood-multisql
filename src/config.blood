@@ -15,6 +15,8 @@ namespace bmsql.config
     pub environment: Environment = .Production
     /// What the user calls it, next to its name.
     pub alias: str = ""
+    /// Service of an Oracle server. It has its own field because the address and the port aren't enough: a machine can have several services, and each one is another server.
+    pub service: str = ""
 }
 
 @derive(Copy, std.Eq, std.Json) pub enum Environment { Production, Test, Development }
@@ -33,7 +35,7 @@ pub fn Environment.name(a: Environment, lang: bmsql.lang.Lang) -> str { match a 
 
 @derive(std.Eq, std.Json) pub struct List { pub name: str, pub dbs: Vec<Db> }
 
-/// `only`: 0 on all, 1 SQL Server, 2 PostgreSQL, 3 MySQL.
+/// `only`: 0 on all, 1 SQL Server, 2 PostgreSQL, 3 MySQL, 4 Oracle.
 /// `copied`: the SQL is in `copy` because it was edited (`edited`) or because it came in a project and the file is missing or changed.
 /// `repeat`: run it also where it was already run.
 @derive(std.Eq, std.Json) pub struct File {
@@ -46,7 +48,7 @@ pub fn Environment.name(a: Environment, lang: bmsql.lang.Lang) -> str { match a 
     pub repeat_run: bool = false
 }
 
-pub fn File.engine(a: File) -> Option<bmsql.sql.Engine> { match a.only { 1 => .Some(.SqlServer), 2 => .Some(.Postgres), 3 => .Some(.MySql), _ => .None } }
+pub fn File.engine(a: File) -> Option<bmsql.sql.Engine> { match a.only { 1 => .Some(.SqlServer), 2 => .Some(.Postgres), 3 => .Some(.MySql), 4 => .Some(.Oracle), _ => .None } }
 
 /// Tab of a query. The text is only here if the file doesn't have it, and then `on_disk` is the fingerprint of what the file had.
 /// `manual` is its kind of transactions. That it can change data isn't saved: it has to be allowed each time.
@@ -197,7 +199,7 @@ priv fn value(s: str) -> str { "{${s.replace("}", "}}")}}" }
 pub const POSTGRES_NAME: str = "ConnSettings=SET application_name TO 'Blood MultiSQL'"
 
 /// The Postgres driver only understands braces in the password: `problem` and `valid_db` reject anything that would cut the string.
-/// `driver` is only needed for MySQL, because its name changes with each version.
+/// `driver` is only needed for MySQL and Oracle, because its name changes with each version.
 pub fn Server.conn_str(s: Server, db: str, password: str, driver: str) -> str {
     match s.engine {
         .SqlServer => {
@@ -216,32 +218,55 @@ pub fn Server.conn_str(s: Server, db: str, password: str, driver: str) -> str {
             let ssl = if s.trust { "PREFERRED" } else { "REQUIRED" }
             "Driver=${value(driver)};Server=${s.host};Port=$port;Database=$db;Uid=${s.user};Pwd=${value(password)};SSLMODE=$ssl;CHARSET=utf8mb4;MULTI_STATEMENTS=1"
         }
+        .Oracle => {
+            let port = if s.port.len() > 0 { s.port.clone() } else { "1521" }
+            // Without `BNF`, numbers lose the digits after the fifteenth.
+            let safety = if s.trust { "" } else { ORACLE_ENCRYPTED }
+            // The driver has no option for the schema: `Conn.open` takes it out of here, where it always goes last.
+            "Driver=${value(driver)};DBQ=(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=15)(ADDRESS=(PROTOCOL=TCP)(HOST=${s.host})(PORT=$port))(CONNECT_DATA=(SERVICE_NAME=${s.service}))$safety);BNF=T;UID=${s.user};PWD=\"$password\"${bmsql.odbc.SCHEMA_MARK}$db}"
+        }
     }
 }
 
-pub fn Server.initial_db(s: Server) -> str { match s.engine { .SqlServer => "master", .Postgres => "postgres", .MySql => "" } }
+/// Without this, the client accepts a connection that isn't encrypted.
+const ORACLE_ENCRYPTED: str = "(SECURITY=(ENCRYPTION_CLIENT=REQUIRED))"
+
+/// The driver of Oracle takes the password between double quotes, which Oracle doesn't allow inside, and has no way to receive these two characters.
+pub fn Server.accepts(s: Server, password: str) -> bool { s.engine != .Oracle || !(password.contains(";") || password.contains("'") || password.contains("\"")) }
+
+pub fn Server.initial_db(s: Server) -> str { match s.engine { .SqlServer => "master", .Postgres => "postgres", .MySql | .Oracle => "" } }
 
 /// Who a password belongs to.
-pub fn Server.login(s: Server) -> str { "${s.engine.name()}|${s.host}|${s.port}|${s.windows}|${s.user}" }
+pub fn Server.login(s: Server) -> str { "${s.engine.name()}|${s.host}|${s.place()}|${s.windows}|${s.user}" }
+
+/// The port, with the service if it is of Oracle.
+priv fn Server.place(s: Server) -> str { if s.engine == .Oracle { "${s.port}/${std.text.lower(s.service)}" } else { s.port.clone() } }
 
 /// Adds what to do when the connection fails because of the certificate.
 pub fn with_hint(msg: str, conn_str: str, lang: bmsql.lang.Lang) -> str {
-    let strict = conn_str.contains("TrustServerCertificate=no") || conn_str.contains("SSLmode=require") || conn_str.contains("SSLMODE=REQUIRED")
-    if !strict || !(msg.contains("2226722") || msg.contains("SSL")) { return msg.clone() }
+    let strict = conn_str.contains("TrustServerCertificate=no") || conn_str.contains("SSLmode=require") || conn_str.contains("SSLMODE=REQUIRED") || conn_str.contains(ORACLE_ENCRYPTED)
+    if !strict || !(msg.contains("2226722") || msg.contains("SSL") || msg.contains("ORA-12660")) { return msg.clone() }
     let what = if conn_str.contains("TrustServerCertificate=no") { lang.tr("Windows can't verify the server's certificate. If you trust this server, edit it and check \"Trust the certificate even if it can't be verified\".", "Windows no puede verificar el certificado del servidor. Si confiás en este servidor, editalo y marcá \"Confiar en el certificado aunque no se pueda verificar\".") } else { lang.tr("The server doesn't offer a valid encrypted connection. If you trust this network, edit the server and check \"Allow unencrypted connection\".", "El servidor no ofrece una conexión cifrada válida. Si confiás en esta red, editá el servidor y marcá \"Permitir conexión sin cifrar\".") }
     "$what · $msg"
 }
 
-/// Name that stays the same even if the server is deleted and registered again.
-pub fn Server.db_key(s: Server, db: str) -> str { std.text.lower("${s.engine.name()}|${s.host}|${s.port}|$db") }
+/// Name that stays the same even if the server is deleted and registered again. In Oracle `SALES` and `sales` are two schemas.
+pub fn Server.db_key(s: Server, db: str) -> str {
+    let server = std.text.lower("${s.engine.name()}|${s.host}|${s.place()}")
+    "$server|${if s.engine == .Oracle { db.clone() } else { std.text.lower(db) }}"
+}
 
-pub fn valid_db(m: bmsql.sql.Engine, n: str) -> bool { m == .SqlServer || !(n.contains(";") || n.contains("{") || n.contains("}")) }
+pub fn valid_db(m: bmsql.sql.Engine, n: str) -> bool { m == .SqlServer || !(n.contains(";") || n.contains("{") || n.contains("}") || (m == .Oracle && n.contains("\""))) }
 
 /// Checks the details before saving. Empty if they are fine.
 pub fn Server.problem(s: Server, lang: bmsql.lang.Lang) -> str {
     if s.name.trim().len() == 0 { return lang.tr("The name is missing.", "Falta el nombre.") }
     if s.host.trim().len() == 0 { return lang.tr("The address is missing.", "Falta la dirección.") }
     if s.host.contains(";") || s.host.contains("{") || s.host.contains("}") { return lang.tr("The address has characters that aren't allowed.", "La dirección tiene caracteres no permitidos.") }
+    if s.engine == .Oracle {
+        if s.service.trim().len() == 0 { return lang.tr("The service name is missing.", "Falta el nombre del servicio.") }
+        for t in [s.host.clone(), s.service.clone()] { for b in ["(", ")", "=", "\"", ";", "{", "}"] { if t.contains(b) { return lang.tr("The address or the service has characters that aren't allowed.", "La dirección o el servicio tienen caracteres no permitidos.") } } }
+    }
     if s.port.len() > 0 {
         let p = std.num.parse_u64(s.port) ?? 0
         if p == 0 || p > 65535 { return lang.tr("The port must be a number between 1 and 65535.", "El puerto tiene que ser un número entre 1 y 65535.") }

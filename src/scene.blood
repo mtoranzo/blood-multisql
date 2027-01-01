@@ -28,8 +28,8 @@ struct Scene { ps: Vec<Token>, paren_of: Vec<u64>, block_of: Vec<u64>, parens: V
 /// Words that come after a table and aren't its alias.
 const NOT_ALIAS: [str; 18] = ["USING", "LIMIT", "OFFSET", "OUTPUT", "OPTION", "PIVOT", "UNPIVOT", "APPLY", "RETURNING", "FOR", "NATURAL", "EXCEPT", "INTERSECT", "FETCH", "TABLESAMPLE", "WINDOW", "STRAIGHT_JOIN", "PARTITION"]
 
-/// `opaque` only has something to say about these.
-priv fn may_open(b: u8) -> bool { b == '\'' || b == '"' || b == '[' || b == '`' || b == '-' || b == '/' || b == '#' || b == '$' }
+/// `opaque` only has something to say about these. In Oracle a text can start with `q` or `nq`.
+priv fn may_open(b: u8, engine: Engine) -> bool { (engine == .Oracle && (b == 'q' || b == 'Q' || b == 'n' || b == 'N')) || b == '\'' || b == '"' || b == '[' || b == '`' || b == '-' || b == '/' || b == '#' || b == '$' }
 
 /// Pieces of `s[from..to]`, with their place in `s`.
 priv fn tokens(s: str, from: u64, to: u64, engine: Engine) -> Vec<Token> {
@@ -38,20 +38,30 @@ priv fn tokens(s: str, from: u64, to: u64, engine: Engine) -> Vec<Token> {
     while i < to {
         let b = s.byte(i)
         if b <= ' ' { i += 1; continue }
-        let end = if may_open(b) { opaque(s, i, engine) } else { i }
+        let end = if may_open(b, engine) { opaque(s, i, engine) } else { i }
         if end > i {
             if b == '[' || b == '`' || (b == '"' && engine != .MySql) { out.push(Token { t: if end > i + 1 { s[i + 1..end - 1].clone() } else { "" }, up: "", start: i, quoted: true }) }
-            else if b == '\'' || b == '"' || b == '$' { out.push(Token { t: "'", up: "", start: i, quoted: false }) }
+            else if b != '-' && b != '/' && b != '#' { out.push(Token { t: "'", up: "", start: i, quoted: false }) }
             i = end
             continue
         }
         let j = i + 1
         if is_word_byte(b) { while j < to && is_word_byte(s.byte(j)) { j += 1 } }
         let word = is_word_byte(b) && j - i < 14
-        out.push(Token { t: s[i..j].clone(), up: if word { std.text.ascii_upper_str(s[i..j].clone()) } else { "" }, start: i, quoted: false })
+        let up = if word { std.text.ascii_upper_str(s[i..j].clone()) } else { "" }
+        if engine == .Oracle { up = like_others(up, mut out) }
+        // Without quotes, Oracle takes a name in upper case.
+        out.push(Token { t: if engine == .Oracle { std.text.ascii_upper_str(s[i..j].clone()) } else { s[i..j].clone() }, up, start: i, quoted: false })
         i = j
     }
     out
+}
+
+/// What only Oracle has, as the word of the others after which the same can go: `MINUS`, and the conditions of `START WITH` and `CONNECT BY PRIOR`.
+priv fn like_others(up: str, mut before: Vec<Token>) -> str {
+    let n = before.len()
+    if n > 0 { if (up == "WITH" && before[n - 1].up == "START") || (up == "BY" && before[n - 1].up == "CONNECT") { before[n - 1].up = "WHERE"; return "WHERE" } }
+    match up { "MINUS" => "EXCEPT", "PRIOR" => "AND", _ => up.clone() }
 }
 
 /// The part of the text between the `;` or GO that surround `at`. None if `at` is inside a comment, a text or a quoted name.
@@ -71,7 +81,7 @@ priv fn extent(s: str, at: u64, engine: Engine) -> Option<(u64, u64)> {
             }
         }
         if b > ' ' { line_start = false }
-        let end = if may_open(b) { opaque(s, i, engine) } else { i }
+        let end = if may_open(b, engine) { opaque(s, i, engine) } else { i }
         if end > i {
             if i < at && end > at { return .None }
             // A line comment ends at the line break, which is where the cursor is.
@@ -93,6 +103,7 @@ priv fn closed(s: str, i: u64, end: u64) -> bool {
     let z = s.byte(end - 1)
     if b == '/' { return end >= i + 4 && z == '/' && s.byte(end - 2) == '*' }
     if b == '[' { return z == ']' }
+    if is_word_byte(b) { return z == '\'' }
     z == b
 }
 

@@ -1,0 +1,88 @@
+/// Results of Oracle whose values its ODBC driver doesn't know how to give: some end in an error, and others arrive empty or changed without a word.
+/// The server says which columns a query returns, and those are asked for as text. The query is the same one, inside another that only converts.
+namespace bmsql.readable
+
+/// `code` is the one of `DBMS_SQL` for its type, and `kind` the name of the type if it is an object.
+pub struct Column { pub name: str, pub code: u64, pub kind: str }
+
+/// A longer query doesn't fit in a text of PL/SQL.
+const LONGEST: u64 = 30000
+
+/// Bytes of a BLOB that are shown. The rest of it is left out with a `…`.
+const BLOB_BYTES: u64 = 1900
+
+const DESCRIBE: str = "WITH FUNCTION described RETURN CLOB IS c INTEGER; n INTEGER; t DBMS_SQL.DESC_TAB3; r CLOB; BEGIN c := DBMS_SQL.OPEN_CURSOR;
+ BEGIN DBMS_SQL.PARSE(c, @SQL, DBMS_SQL.NATIVE); DBMS_SQL.DESCRIBE_COLUMNS3(c, n, t); EXCEPTION WHEN OTHERS THEN DBMS_SQL.CLOSE_CURSOR(c); RAISE; END;
+ DBMS_SQL.CLOSE_CURSOR(c); FOR i IN 1..n LOOP r := r || t(i).col_type || CHR(31) || t(i).col_type_name || CHR(31) || t(i).col_name || CHR(30); END LOOP; RETURN r; END; SELECT described() FROM dual"
+
+/// Columns of a query; none if the server can't say. It isn't run, so it must be known that it only reads: to parse a CREATE is to run it.
+pub fn describe(c: bmsql.odbc.Conn, sql: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Column> needs { bmsql.odbc.Api } {
+    if sql.len() > LONGEST { return [] }
+    let s = c.run_whole(DESCRIBE.replace("@SQL", bmsql.catalog.literal(.Oracle, sql)), active, 1) catch { bmsql.odbc.Error.Sql { .. } => return [] }
+    if s.tables.len() == 0 || s.tables[0].rows.len() == 0 { return [] }
+    columns(s.tables[0].rows[0][0])
+}
+
+pub fn columns(t: str) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for l in t.split("\u{1E}") {
+        let p = l.split("\u{1F}")
+        if p.len() == 3 { out.push(Column { name: p[2].clone(), code: std.num.parse_u64(p[0]) ?? 0, kind: p[1].clone() }) }
+    }
+    out
+}
+
+const POINT: str = "'NLS_NUMERIC_CHARACTERS=''.,'''"
+
+/// A binary number with the digits it was written with. Oracle writes 17 of them, where 0.1 is 0.10000000000000001: they are only needed if with fewer it would be another number.
+priv fn binary(c: str, short: bool) -> str {
+    let form = if short { "'FM0.999999EEEE'" } else { "'FM0.99999999999999EEEE'" }
+    let few = "TO_CHAR($c, $form)"
+    let plain = "ABS($c) BETWEEN 1e-30 AND 1e30"
+    "CASE WHEN $c IS NULL THEN NULL WHEN $c IS NAN THEN 'NaN' WHEN $c IS INFINITE THEN CASE WHEN $c > 0 THEN 'Infinity' ELSE '-Infinity' END WHEN $c = 0 THEN '0' WHEN ${if short { "TO_BINARY_FLOAT" } else { "TO_BINARY_DOUBLE" }}($few, $form, $POINT) = $c THEN CASE WHEN $plain THEN TO_CHAR(TO_NUMBER($few, $form, $POINT), 'TM9', $POINT) ELSE REPLACE($few, '.E', 'E') END WHEN $plain THEN TO_CHAR(TO_NUMBER($c), 'TM9', $POINT) ELSE TO_CHAR($c, 'TM', $POINT) END"
+}
+
+/// How a column is asked for; empty if the driver gives it well.
+priv fn converted(x: Column, c: str) -> str {
+    match x.code {
+        100 | 101 => binary(c, x.code == 100)
+        113 => "RAWTOHEX(DBMS_LOB.SUBSTR($c, $BLOB_BYTES, 1)) || CASE WHEN DBMS_LOB.GETLENGTH($c) > $BLOB_BYTES THEN '…' END"
+        // Without its zone, the time would be another one.
+        181 => "TO_CHAR($c, 'YYYY-MM-DD HH24:MI:SS') || RTRIM(TO_CHAR($c, '.FF'), '.0') || TO_CHAR($c, ' TZH:TZM')"
+        182 | 183 | 252 => "TO_CHAR($c)"
+        109 => if x.kind == "XMLTYPE" { "XMLSERIALIZE(CONTENT $c AS CLOB)" } else { unreadable(c, x.kind) }
+        111 => unreadable(c, "REF")
+        114 => unreadable(c, "BFILE")
+        _ => ""
+    }
+}
+
+/// Of an object only its type is told.
+priv fn unreadable(c: str, kind: str) -> str { "CASE WHEN $c IS NOT NULL THEN ${bmsql.catalog.literal(.Oracle, "($kind)")} END" }
+
+/// The query that returns the same as text. None if it isn't needed.
+pub fn rewritten(sql: str, columns: Vec<Column>) -> Option<str> {
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let needed = false
+    for i in 0..columns.len() {
+        let c = "c${i + 1}"
+        let v = converted(columns[i], c)
+        if v.len() > 0 { needed = true; values.push(v) } else { values.push(c.clone()) }
+        names.push(c)
+    }
+    if !needed { return .None }
+    // A comment may be the last thing in it.
+    .Some("WITH bmsql_read(${std.text.join(names, ", ")}) AS (\n$sql\n) SELECT ${std.text.join(values, ", ")} FROM bmsql_read")
+}
+
+/// Gives back to a result the names and the numbers of the original query.
+pub fn name(mut t: bmsql.odbc.Table, columns: Vec<Column>) {
+    if columns.len() != t.columns.len() { return }
+    for i in 0..columns.len() {
+        t.columns[i] = columns[i].name.clone()
+        if columns[i].code != 100 && columns[i].code != 101 { continue }
+        if i < t.numeric.len() { t.numeric[i] = true }
+        for r in 0..t.rows.len() { let x = std.mem.take(mut t.rows[r][i]); t.rows[r][i] = bmsql.odbc.with_zero(move x) }
+    }
+}

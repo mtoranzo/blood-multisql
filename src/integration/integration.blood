@@ -100,7 +100,7 @@ priv fn names(d: bmsql.runner.Target) -> bmsql.names.Names needs { bmsql.odbc.Ap
 /// Everything that is compared of a database.
 priv fn structure(d: bmsql.runner.Target) -> Vec<bmsql.definition.Object> needs { bmsql.odbc.Api, std.sys.Stdio } {
     let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
-    let r: Vec<bmsql.definition.Object> = try { bmsql.definition.read(d.conn_str, d.engine, active)? } catch { bmsql.odbc.Error.Sql { msg, .. } => { std.sys.Stdio.eprintln("        $msg"); [] } }
+    let r: Vec<bmsql.definition.Object> = try { bmsql.definition.read(d.conn_str, d.engine, active)?.objects } catch { bmsql.odbc.Error.Sql { msg, .. } => { std.sys.Stdio.eprintln("        $msg"); [] } }
     let _ = std.sync.Mutex.into_inner(move active)
     r
 }
@@ -742,7 +742,7 @@ priv fn test_all(mut c: Tally, sa: str, pg: str) needs { bmsql.odbc.Api, std.tas
     r = run(ds, .Check, [], 0)
     check(mut c, "5 connected", phases(r, .Connected) == 5)
     let facts: u64 = 0
-    for e in r.events { if e is .Facts { version, mb, permissions, backup, .. } { if mb > 0 && permissions == "schema" { facts += 1 }; std.sys.Stdio.eprintln("        $version, $mb MB, $permissions, backup $backup") } }
+    for e in r.events { if e is .Facts { version, kb, permissions, backup, .. } { if (kb ?? 0) > 0 && permissions == "schema" { facts += 1 }; std.sys.Stdio.eprintln("        $version, ${kb ?? 0} KB, $permissions, backup $backup") } }
     check(mut c, "facts of the 5", facts == 5)
 
     std.sys.Stdio.eprintln("Row counts differ from the validation")
@@ -808,6 +808,10 @@ priv fn run_tests() -> u8 needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio
     let pg = std.sys.Env.var("BMSQL_B") ?? ""
     let c = Tally { failed: 0 }
     test_all(mut c, sa, pg)
+    oracle(mut c, std.sys.Env.var("BMSQL_C") ?? "")
+    oracle_look(mut c, std.sys.Env.var("BMSQL_C") ?? "")
+    oracle_changes(mut c, std.sys.Env.var("BMSQL_C") ?? "")
+    oracle_compare(mut c, std.sys.Env.var("BMSQL_C") ?? "")
     std.sys.Stdio.eprintln(if c.failed == 0 { "ALL GOOD" } else { "FAILED ${c.failed}" })
     if c.failed == 0 { 0 } else { 1 }
 }

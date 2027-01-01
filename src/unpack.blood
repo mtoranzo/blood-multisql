@@ -1,4 +1,4 @@
-/// Reads a plan from what each engine answers: XML in SQL Server and JSON in the others. Nothing here is recursive: a plan can be as deep as the server wants.
+/// Reads a plan from what each engine answers: XML in SQL Server, rows in Oracle and JSON in the others. Nothing here is recursive: a plan can be as deep as the server wants.
 /// What isn't understood is never guessed: the plan says that it couldn't be read.
 namespace bmsql.plan
 
@@ -8,7 +8,7 @@ const DEEPEST: u64 = 20_000
 /// Every plan in an answer. `sql` and `line` are those of what was asked, for the engines that don't repeat it. There is always at least one.
 pub fn unpack(text: str, engine: bmsql.sql.Engine, real: bool, sql: str, line: u64, lang: bmsql.lang.Lang) -> Vec<Plan> {
     let unread = lang.tr("The plan that the server sent couldn't be read.", "No se pudo leer el plan que envió el servidor.")
-    let read: Option<Vec<Plan>> = match engine { .SqlServer => from_xml(text), _ => from_json(text, engine, sql) }
+    let read: Option<Vec<Plan>> = match engine { .SqlServer => from_xml(text), .Oracle => from_oracle(text, sql), _ => from_json(text, engine, sql) }
     let .Some(list) = read else { return [failed(sql, line, unread)] }
     let out: Vec<Plan> = []
     for x in move list {
@@ -355,4 +355,115 @@ priv fn mysql(mut p: Plan, l: Vec<Box>) -> bool {
     // Here each cost is only of its step: what is above adds those below.
     for i in 0..p.steps.len() { let k = p.steps.len() - 1 - i; let up = p.steps[k].up; if up != NONE && up > 0 { p.steps[up].total += p.steps[k].total } }
     true
+}
+
+// ---- Rows
+
+priv fn oracle_act(operation: str, options: str, object: str) -> Act {
+    // Where a query keeps what it uses several times.
+    let kept = object.starts_with("SYS_TEMP_")
+    if operation.starts_with("PX ") { return .Share }
+    if operation.ends_with("ACCESS") { return if kept { .Kept } else if options.starts_with("BY ") { .Fetch } else if options.contains("FULL") || options.starts_with("SAMPLE") { .ReadAll } else { .Seek } }
+    match operation {
+        // It only looks at one end of the index.
+        "INDEX" | "BITMAP INDEX" => if options.contains("MIN/MAX") { .Seek } else if options.contains("FULL") || options.starts_with("SAMPLE") { .ReadIndex } else { .Seek }
+        "NESTED LOOPS" => .Loops
+        "HASH JOIN" => .Hash
+        "MERGE JOIN" => if options.starts_with("CARTESIAN") { .Loops } else { .Merge }
+        "SORT" => if options.starts_with("ORDER BY") || options.starts_with("JOIN") || options.starts_with("PARTITION JOIN") { .Sort } else { .Group }
+        "HASH" | "WINDOW" | "INTERSECTION" | "MINUS" => .Group
+        "COUNT" => if options.contains("STOPKEY") { .First } else { .Compute }
+        "FILTER" => .Filter
+        "UNION-ALL" | "CONCATENATION" => .Together
+        "BUFFER" => .Keep
+        "FAST DUAL" => .Values
+        "COLLECTION ITERATOR" | "XMLTABLE EVALUATION" | "JSONTABLE EVALUATION" => .Function
+        "LOAD AS SELECT" => if kept { .Keep } else { .Change }
+        "LOAD TABLE CONVENTIONAL" | "DIRECT LOAD INTO" | "MULTI-TABLE INSERT" | "UPDATE" | "DELETE" | "MERGE" => .Change
+        _ => .Other
+    }
+}
+
+/// Which steps of an adaptive plan were left out, and who receives the rows of the others. The plan has the steps of all the ways of doing it, and this is how the server says which one it took.
+/// Each one is its number, the one of whoever is above, and whether it is left out. Empty if there was nothing to choose.
+priv fn taken(xml: str) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = []
+    let a = xml.find("<display_map>") ?? return out
+    let end = xml.find_from("</display_map>", a) ?? return out
+    let t = xml[a..end].clone()
+    let shown: Map<u64, u64> = Map.new()
+    let rows: Vec<(u64, u64, bool)> = []
+    let i: u64 = 0
+    while next_tag(t, mut i) is .Open { name, from, to, .. } {
+        if name != "row" { continue }
+        let op = decimal(attribute(t, from, to, "op")).to_u64()
+        let skips = attribute(t, from, to, "skp") == "1"
+        if !skips { shown.insert(decimal(attribute(t, from, to, "dis")).to_u64(), op) }
+        rows.push((op, decimal(attribute(t, from, to, "par")).to_u64(), skips))
+    }
+    // The numbers of whoever is above are the ones that would be shown.
+    for r in rows { out.push((r.0, shown.lookup(r.1) ?? 0, r.2)) }
+    out
+}
+
+/// The steps of Oracle, as `bmsql.planner` puts them together: number, the one above, operation, options, schema, object, table of the index, rows, cost, times it ran, rows it gave and the rest in XML.
+priv fn from_oracle(text: str, sql: str) -> Option<Vec<Plan>> {
+    let rows: Vec<Vec<str>> = []
+    for l in text.split("\u{1E}") {
+        let r: Vec<str> = []
+        for x in l.split("\u{1F}") { r.push(if x == "NULL" { "" } else { x.clone() }) }
+        if r.len() != 12 { return .None }
+        rows.push(move r)
+    }
+    let choice: Vec<(u64, u64, bool)> = []
+    for r in rows { if choice.len() == 0 && r[11].len() > 0 { choice = taken(r[11]) } }
+    let above: Map<u64, (u64, bool)> = Map.new()
+    for x in choice { above.insert(x.0, (x.1, x.2)) }
+    let p = Plan { sql: sql.trim().clone() }
+    let at: Map<u64, u64> = Map.new()
+    // Steps without a cost or without an estimate of their own.
+    let free: Vec<bool> = []
+    let blind: Vec<bool> = []
+    let below: Vec<u64> = []
+    for r in rows {
+        let id = decimal(r[0]).to_u64()
+        let up: u64 = NONE
+        if id > 0 {
+            let over = decimal(r[1]).to_u64()
+            if above.lookup(id) is .Some(x) { if x.1 { continue }; over = x.0 }
+            up = at.lookup(over) ?? return .None
+            // Past the limit, what is inside a step that wasn't kept isn't kept either.
+            if up == NONE { at.insert(id, NONE); continue }
+        } else if p.steps.len() > 0 { return .None }
+        let index = r[2].ends_with("INDEX")
+        let act = if id == 0 { Act.Return } else { oracle_act(r[2], r[3], r[5]) }
+        let x = Step { act, name: if id == 0 { "" } else { "${r[2]} ${r[3]}".trim().clone() }, up: if id == 0 { NONE } else { up }, rows: decimal(r[7]), total: if id == 0 { 0.0 } else { decimal(r[8]) } }
+        // The names that the server makes up for a part of the query say nothing.
+        if index { x.index = r[5].clone(); x.object = r[6].clone() } else if act != .Kept && act != .Keep && !(act == .Other && r[5].contains("$$")) { x.object = r[5].clone() }
+        let again = if id == 0 { false } else { p.steps[up].act == .Loops && below[up] > 0 }
+        if id > 0 { below[up] += 1 }
+        // What is expected is for each time, and what there was is for all of them.
+        if again { x.times = NONE }
+        let starts = decimal(r[9])
+        if starts > 0.0 {
+            x.rows = x.rows * starts
+            x.real = .Some(decimal(r[10]))
+            if again { x.times = std.f64.min(starts, 1.0e12).to_u64() }
+        }
+        let k = p.add(move x)
+        at.insert(id, k)
+        if k == NONE { continue }
+        free.push(r[8].len() == 0 && id > 0)
+        blind.push(r[7].len() == 0)
+        below.push(0)
+    }
+    // What has none takes that of the steps below it: with a 0, they would seem to cost nothing.
+    for i in 0..p.steps.len() {
+        let k = p.steps.len() - 1 - i
+        let up = p.steps[k].up
+        if up == NONE { continue }
+        if free[up] { p.steps[up].total += p.steps[k].total }
+        if blind[up] { p.steps[up].rows = p.steps[k].rows }
+    }
+    if p.steps.len() > 1 { .Some([p]) } else { .None }
 }

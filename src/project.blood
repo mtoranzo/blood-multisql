@@ -7,7 +7,7 @@ const FORMAT: str = "blood-multisql"
     pub name: str = ""
     pub path: str = ""
     pub included: bool = true
-    /// "all", "sqlserver", "postgres" or "mysql".
+    /// "all", "sqlserver", "postgres", "mysql" or "oracle".
     pub apply_to: str = "all"
     pub repeat_run: bool = false
     pub sql: str = ""
@@ -22,6 +22,8 @@ const FORMAT: str = "blood-multisql"
     pub user: str = ""
     /// Like that of the project; empty in the files that only had that one.
     pub environment: str = ""
+    /// Only in Oracle.
+    pub service: str = ""
 }
 
 /// `server` is the position in `servers`.
@@ -61,7 +63,7 @@ priv fn modern(text: str) -> str {
 
 pub enum Error { Invalid { reason: str } }
 
-priv fn engine(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "sqlserver", .Postgres => "postgres", .MySql => "mysql" } }
+priv fn engine(m: bmsql.sql.Engine) -> str { match m { .SqlServer => "sqlserver", .Postgres => "postgres", .MySql => "mysql", .Oracle => "oracle" } }
 
 priv fn environment(a: bmsql.config.Environment) -> str { match a { .Production => "production", .Test => "test", .Development => "development" } }
 
@@ -84,7 +86,7 @@ pub fn build(c: bmsql.config.Config, sqls: Vec<str>) -> Project {
         for i in 0..ids.len() { if ids[i] == s.id { pos = i } }
         if pos == ids.len() {
             ids.push(s.id)
-            p.servers.push(Server { name: s.name.clone(), engine: engine(s.engine), host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone(), environment: environment(s.environment) })
+            p.servers.push(Server { name: s.name.clone(), engine: engine(s.engine), host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone(), environment: environment(s.environment), service: s.service.clone() })
         }
         p.dbs.push(Db { server: pos, db: b.name.clone(), included: b.include })
     }
@@ -97,7 +99,7 @@ pub fn build(c: bmsql.config.Config, sqls: Vec<str>) -> Project {
 
 priv fn to_config(s: Server) -> bmsql.config.Server {
     // Trust in the certificate isn't taken from someone else's file: each person decides.
-    bmsql.config.Server { name: s.name.clone(), engine: if s.engine == "postgres" { .Postgres } else if s.engine == "mysql" { .MySql } else { .SqlServer }, host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone() }
+    bmsql.config.Server { name: s.name.clone(), engine: if s.engine == "postgres" { .Postgres } else if s.engine == "mysql" { .MySql } else if s.engine == "oracle" { .Oracle } else { .SqlServer }, host: s.host.clone(), port: s.port.clone(), windows: s.windows, user: s.user.clone(), service: s.service.clone() }
 }
 
 pub fn read(text: str, lang: bmsql.lang.Lang) -> Project fails { Error } {
@@ -109,18 +111,18 @@ pub fn read(text: str, lang: bmsql.lang.Lang) -> Project fails { Error } {
     for s in p.servers { if s.environment.len() > 0 && !known_environment(s.environment) { foreign = true } }
     if foreign { fail Error.Invalid { reason: lang.tr("The project has an unknown environment.", "El proyecto tiene un ambiente desconocido.") } }
     for s in p.servers {
-        if s.engine != "sqlserver" && s.engine != "postgres" && s.engine != "mysql" { fail Error.Invalid { reason: lang.tr("The project uses an unknown engine: ${s.engine}.", "El proyecto usa un motor desconocido: ${s.engine}.") } }
+        if s.engine != "sqlserver" && s.engine != "postgres" && s.engine != "mysql" && s.engine != "oracle" { fail Error.Invalid { reason: lang.tr("The project uses an unknown engine: ${s.engine}.", "El proyecto usa un motor desconocido: ${s.engine}.") } }
         let bad = to_config(s).problem(lang)
         if bad.len() > 0 { fail Error.Invalid { reason: lang.tr("Server ${s.name} in the project has invalid details. $bad", "El servidor ${s.name} del proyecto tiene datos inválidos. $bad") } }
     }
     for b in p.dbs { if b.server >= p.servers.len() { fail Error.Invalid { reason: lang.tr("The project is damaged: the server for ${b.db} is missing.", "El proyecto está dañado: falta el servidor de ${b.db}.") } } }
     for s in p.scripts {
-        if s.apply_to != "all" && s.apply_to != "sqlserver" && s.apply_to != "postgres" && s.apply_to != "mysql" { fail Error.Invalid { reason: lang.tr("Script ${s.name} has an unknown target.", "El script ${s.name} tiene un destino desconocido.") } }
+        if s.apply_to != "all" && s.apply_to != "sqlserver" && s.apply_to != "postgres" && s.apply_to != "mysql" && s.apply_to != "oracle" { fail Error.Invalid { reason: lang.tr("Script ${s.name} has an unknown target.", "El script ${s.name} tiene un destino desconocido.") } }
     }
     p
 }
 
-priv fn port(m: bmsql.sql.Engine, p: str) -> str { if p.len() > 0 { p.clone() } else { match m { .SqlServer => "1433", .Postgres => "5432", .MySql => "3306" } } }
+priv fn port(m: bmsql.sql.Engine, p: str) -> str { if p.len() > 0 { p.clone() } else { match m { .SqlServer => "1433", .Postgres => "5432", .MySql => "3306", .Oracle => "1521" } } }
 
 /// Looks up the server by address, not by name: two people may give the same name to different servers.
 priv fn find_server(c: bmsql.config.Config, s: bmsql.config.Server) -> Option<u64> {
@@ -129,6 +131,7 @@ priv fn find_server(c: bmsql.config.Config, s: bmsql.config.Server) -> Option<u6
         if x.engine != s.engine || !std.text.eq_ignore_ascii_case(x.host, s.host) { continue }
         // A named instance without a port isn't the one on the usual port.
         if x.port != s.port && (s.host.contains("\\") || port(x.engine, x.port) != port(s.engine, s.port)) { continue }
+        if !std.text.eq_ignore_ascii_case(x.service, s.service) { continue }
         if x.windows == s.windows && x.user == s.user { return .Some(x.id) }
         if similar is .None { similar = .Some(x.id) }
     }
@@ -195,7 +198,7 @@ pub fn apply(mut c: bmsql.config.Config, p: Project, lang: bmsql.lang.Lang) -> V
     }
     c.files = []
     for s in p.scripts {
-        c.files.push(bmsql.config.File { path: if s.path.len() > 0 { s.path.clone() } else { s.name.clone() }, include: s.included, only: if s.apply_to == "sqlserver" { 1 } else if s.apply_to == "postgres" { 2 } else if s.apply_to == "mysql" { 3 } else { 0 }, repeat_run: s.repeat_run, copied: true, copy: s.sql.clone() })
+        c.files.push(bmsql.config.File { path: if s.path.len() > 0 { s.path.clone() } else { s.name.clone() }, include: s.included, only: if s.apply_to == "sqlserver" { 1 } else if s.apply_to == "postgres" { 2 } else if s.apply_to == "mysql" { 3 } else if s.apply_to == "oracle" { 4 } else { 0 }, repeat_run: s.repeat_run, copied: true, copy: s.sql.clone() })
     }
     c.all = p.on_error == "all"
     c.parallel = bmsql.config.valid_parallel(p.parallel)

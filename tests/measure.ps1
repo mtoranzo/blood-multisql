@@ -2,7 +2,7 @@
 # First: the containers of the integration tests, and
 #   .\blood.cmd build bmsql.main -o ..\bin\BloodMultiSQL.exe
 #   .\blood.cmd build bmsql.measure.main -o ..\bin\measure.exe
-# It creates the databases measure_01 to measure_30 in the containers, and two passwords in Credential Manager (9001 and 9002), and removes them at the end.
+# It creates the databases measure_01 to measure_30, measure_large_1 and measure_large_2 in the containers, in Oracle the schemas BM_1 to BM_3, and three passwords in Credential Manager (9001 to 9003), and removes them at the end.
 # The results are written to bin\measure.
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
@@ -114,18 +114,22 @@ function Add-Memory($what, $wait = 2) {
     Add-Value $what 'MB private' ([Bench]::App.PrivateMemorySize64 / 1MB); Add-Value $what 'MB working set' ([Bench]::App.WorkingSet64 / 1MB)
 }
 
-function Write-Settings($folder, $full) {
+# `$large` is the engine whose two large databases are compared.
+function Write-Settings($folder, $full, $large) {
     [void](New-Item -ItemType Directory $folder -Force)
     $servers = @(
         @{ id = 9001; name = 'sql-server-1'; engine = 'SqlServer'; host = '127.0.0.1'; port = '14333'; user = 'sa'; trust = $true; environment = 'Development' }
+        @{ id = 9003; name = 'oracle-1'; engine = 'Oracle'; host = '127.0.0.1'; port = '15219'; user = 'SYSTEM'; service = 'FREEPDB1'; trust = $true; environment = 'Development' }
         @{ id = 9002; name = 'postgres-1'; engine = 'Postgres'; host = '127.0.0.1'; port = '54329'; user = 'postgres'; trust = $true; environment = 'Development' })
     $dbs = @(1..30 | ForEach-Object { @{ server = 9001; name = 'measure_{0:00}' -f $_; include = $true } })
+    $server = 9001; $first = 'measure_01'
+    if ($large) { $server = $large.id; $first = $large.first; $dbs = @($large.dbs | ForEach-Object { @{ server = $server; name = $_; include = $true } }) }
     $c = @{ version = 2; next_id = 9010; servers = $servers; lists = @(@{ name = 'Main list'; dbs = $dbs }); list = 0; files = @(); parallel = 6; row_limit = 0 }
     if ($full) {
         [IO.File]::WriteAllText("$folder\amounts.sql", "UPDATE orders SET amount = amount + 1 WHERE customer_id <= 50;`nINSERT INTO notes (order_id, note) SELECT id, 'checked' FROM orders WHERE customer_id = 1;`nDELETE FROM notes WHERE note = 'checked';`nSELECT status, COUNT(*) AS orders, SUM(amount) AS total FROM orders GROUP BY status;")
         $c.files = @(@{ path = "$folder\amounts.sql"; include = $true; only = 0 })
         $c.query = 0
-        $c.queries = @(1..$cycles | ForEach-Object { [IO.File]::WriteAllText("$folder\rows $_.sql", 'SELECT * FROM all_orders'); @{ name = "rows $_"; server = 9001; db = 'measure_01'; path = "$folder\rows $_.sql" } })
+        $c.queries = @(1..$cycles | ForEach-Object { [IO.File]::WriteAllText("$folder\rows $_.sql", 'SELECT * FROM all_orders'); @{ name = "rows $_"; server = $server; db = $first; path = "$folder\rows $_.sql" } })
     }
     [IO.File]::WriteAllText("$folder\config.json", (ConvertTo-Json $c -Depth 6 -Compress))
 }
@@ -178,17 +182,43 @@ function Measure-Memory($n) {
     if ($rows -ne $cycles -or $runs -ne 1) { throw "session $n`: $rows queries of 50,000 rows instead of $cycles, and $runs runs instead of 1" }
 }
 
+# The two large databases of an engine, and its 50,000 rows. Session 0 is the one that looks at the window, as in Measure-Memory.
+$larges = @(
+    @{ name = 'SQL Server'; id = 9001; server = 'sql-server-1'; first = 'measure_01'; dbs = @('measure_large_1', 'measure_large_2') }
+    @{ name = 'Oracle'; id = 9003; server = 'oracle-1'; first = 'BM_1'; dbs = @('BM_2', 'BM_3') })
+function Measure-Large($e, $n) {
+    $env:BMSQL_CONFIG = Join-Path $tmp "large-$($e.id)-$n"; Write-Settings $env:BMSQL_CONFIG $true $e
+    [void][Bench]::Open($app)
+    if ($n -gt 0) { $script:step = 0 } else { $script:step = -1; $trail.Clear(); Start-Sleep 2; $script:root = [Windows.Automation.AutomationElement]::FromHandle([Bench]::Handle) }
+    Add-Memory "$($e.name): just opened" 5
+    # The tree only has the databases that fit in the window: with the list of the project, the large ones do.
+    Press "Server $($e.server)*"; Wait-Text '^Databases shown'; Press 'Databases shown*'; Press 'Only those of Main list*'; Wait-Text "^Database $($e.dbs[0])"; Press "Database $($e.dbs[0]),*"; Wait-Text '^Tables,'
+    Add-Memory "$($e.name): with a large database open in Explore"
+    for ($i = 1; $i -le $cycles; $i++) {
+        Press 'SQL editor'; Send-Key 0x74; Wait-Text '50,000 rows'
+        if ($i -in 1, $cycles) { Add-Memory "$($e.name): with 50,000 rows, time $i" }
+        Press "Close rows $i*"
+    }
+    Add-Memory "$($e.name): after closing them"
+    Press 'Run on many databases'
+    [Bench]::Watch(); Press 'Compare structures' -1; Wait-Text '^Difference 1 of'; Add-Peak "$($e.name): peak comparing two large databases"
+    Add-Memory "$($e.name): with the comparison on screen"
+    if (-not [Bench]::Close()) { Write-Warning 'The application had to be ended.' }
+    $rows = [regex]::Matches((Get-Content "$env:BMSQL_CONFIG\queries.json" -Raw), '"rows":\s*50000\b').Count
+    if ($rows -ne $cycles) { throw "large $($e.name) $n`: $rows queries of 50,000 rows instead of $cycles" }
+}
+
 if (Get-Process blood, clang, lld-link -ErrorAction SilentlyContinue) { throw 'Something is compiling: wait until it ends.' }
 $password = (@(Get-Content (Join-Path $PSScriptRoot '.env')) -match '^BMSQL_PWD=')[0].Substring(10)
-$creds = @('BloodMultiSQL/9001', 'BloodMultiSQL/9002')
+$creds = @('BloodMultiSQL/9001', 'BloodMultiSQL/9002', 'BloodMultiSQL/9003')
 foreach ($c in $creds) { if ([Bench]::Has($c)) { throw "There is already a password named $c in Credential Manager. Delete it to measure." } }
-"The window of the application is going to open and close about $($starts + $copies + $sessions + 2) times, for about 12 minutes. It doesn't use your mouse or your keyboard, but it may come to the front. For good numbers, don't use the PC meanwhile."
+"The window of the application is going to open and close about $($starts + $copies + $sessions * 3 + 4) times, for about half an hour. It doesn't use your mouse or your keyboard, but it may come to the front. For good numbers, don't use the PC meanwhile."
 $before = @{}; foreach ($k in 'BMSQL_CONFIG', 'BMSQL_LANG', 'BMSQL_THEME', 'BMSQL_PWD') { $before[$k] = [Environment]::GetEnvironmentVariable($k) }
 [void](New-Item -ItemType Directory $tmp); [void](New-Item -ItemType Directory $out -Force)
 try {
     $env:BMSQL_LANG = 'en'; $env:BMSQL_THEME = 'light'
     $env:BMSQL_PWD = $password
-    [Bench]::Save($creds[0], 'sa', $password); [Bench]::Save($creds[1], 'postgres', $password)
+    [Bench]::Save($creds[0], 'sa', $password); [Bench]::Save($creds[1], 'postgres', $password); [Bench]::Save($creds[2], 'SYSTEM', $password)
     'Creating the databases'; [void](Invoke-Measure 'prepare')
     Measure-Openings
     Wait-Calm 'running and querying'
@@ -200,6 +230,7 @@ try {
     }
     Wait-Calm 'memory'
     for ($i = 0; $i -le $sessions; $i++) { if ($i) { "Memory, session $i of $sessions" } else { 'Memory, looking for where each thing is' }; Measure-Memory $i }
+    foreach ($e in $larges) { for ($i = 0; $i -le $sessions; $i++) { "Large databases, $($e.name), $i of $sessions"; Measure-Large $e $i } }
 } finally {
     [Bench]::Unwatch(); if ([Bench]::App -and -not [Bench]::App.HasExited) { [Bench]::App.Kill(); [void][Bench]::App.WaitForExit(5000) }
     foreach ($c in $creds) { [void][Bench]::CredDeleteW($c, 1, 0) }
@@ -211,6 +242,8 @@ try {
 # Only what matters for the numbers: nothing that identifies the PC or its user.
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1; $os = Get-CimInstance Win32_OperatingSystem
 $drivers = foreach ($d in 'ODBC Driver 18 for SQL Server', 'PostgreSQL Unicode(x64)') { $f = (Get-ItemProperty "HKLM:\SOFTWARE\ODBC\ODBCINST.INI\$d").Driver; "$d $((Get-Item $f).VersionInfo.FileVersion)" }
+$oracle = Get-ItemProperty 'HKLM:\SOFTWARE\ODBC\ODBCINST.INI\Oracle in *' | Select-Object -First 1
+$drivers = @($drivers) + "$($oracle.PSChildName) $((Get-Item ($oracle.Driver -split "`0")[0]).VersionInfo.FileVersion)"
 $disk = Get-PhysicalDisk | ForEach-Object { "$($_.MediaType) $($_.BusType)" } | Select-Object -Unique
 $summary = @(
     "- Date: $(Get-Date -Format 'yyyy-MM-dd')"

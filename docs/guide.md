@@ -8,9 +8,46 @@ The application has three spaces, in the tabs at the top: **Explore**, **Run on 
 
 Start by adding your servers, with **Add…** in Explore. Windows asks for the password and stores it in Credential Manager. **Test connection** checks the details before saving. Choose the **environment** of each server: Production, Test or Development. The **alias** is optional, and appears in gray next to the name.
 
+### Connecting to Oracle
+
+An Oracle server needs its address, its port (1521 if you leave it empty), its **service name**, such as `ORCLPDB1`, and a user and password. In Oracle, **each schema counts as a database**: the application connects with your user and then moves to the schema, so a name without a schema is looked for there.
+
+The connection has to be encrypted. If the server doesn't allow it, the connection fails, unless you check **Allow unencrypted connection**.
+
+Your user needs `CREATE SESSION`, and permission for what your scripts and queries do. The rest is optional, and the application says when it is missing. The role `SELECT_CATALOG_ROLE` includes all of these. It doesn't give access to the tables, but it does show the SQL that other users run, which may hold data:
+
+| For | It needs to read | Without it |
+| --- | --- | --- |
+| Seeing the size of other schemas | `DBA_SEGMENTS` | Only the size of your own |
+| Seeing the last backup | `V$BACKUP_DATAFILE` | "Not available" |
+| Seeing the sessions, and canceling a change that waits more than 30 seconds for another session | `GV$SESSION` | There are no sessions, and the change goes on waiting until you stop it |
+| Knowing that a procedure committed something apart | `V$MYSTAT` | It says that it can't know |
+| Execution plan with real rows | `V$SESSION` and `V$SQL_PLAN_STATISTICS_ALL` | The query isn't run. The estimated plan works |
+| Comparing a schema that isn't yours | The `DBA_` views of the dictionary | Only what you can see is compared, and nothing is said to be missing |
+
+Not available for Oracle: connecting with a wallet, with `tnsnames.ora` or with the Windows user. It was only tested with version 26ai: earlier versions and clusters weren't.
+
+## Drivers
+
+Windows connects to each engine through a driver. When you choose an engine whose driver is missing on the PC, or use a server that needs it, the application says so and offers to install it. This works for SQL Server, PostgreSQL and Oracle.
+
+1. **Install the driver** downloads it from the maker's site: microsoft.com (10 MB), github.com (5 MB) or oracle.com (145 MB). Microsoft and Oracle ask you to accept their license first.
+2. The application checks that the file is exactly the one that was published. If it isn't, it is deleted and never used.
+3. Windows asks for administrator permission, and the driver is installed. What you had written in the form is still there.
+
+**I'd rather do it myself** shows the steps, which you can copy and send to whoever administers the PC. They also appear if the download or the installation fails, or if the permission is refused. **Check again** looks for the driver once it is installed.
+
+What to know:
+
+- Nothing is downloaded until you press the button, and the application doesn't look for new versions.
+- Windows shows the program that asks for permission as from an unknown publisher, because it isn't digitally signed.
+- Oracle's driver goes to `Oracle\instantclient_23_26`, in Program Files. If that folder already exists it isn't touched, and it has to be installed by hand. The other two are removed from Windows Settings, like any program.
+- MySQL's driver isn't installed from here: there is only the link to its page.
+- The installation hasn't been tested yet on a PC without the drivers, nor with the real permission prompt of Windows. The download and the checks have.
+
 ## Exploring
 
-Choose a server to see its databases. Nothing is read until then. Each database opens into its tables, views, procedures, functions and triggers. The bar behind a size compares it with the largest one.
+Choose a server to see its databases. Nothing is read until then. Each database opens into its tables, views, procedures, functions and triggers; in Oracle, also packages, types, sequences and synonyms. The bar behind a size compares it with the largest one.
 
 - **All the databases of…** or **Only those of…** a list. With a list, the databases are grouped by server.
 - **Search** finds databases, and objects of the databases that are open.
@@ -31,6 +68,7 @@ What to know:
 - PostgreSQL and MySQL estimate the rows of a table, so it says "about". They also don't record backups, and it says "not available".
 - SQL Server only shows the active connections and the backups to users with permission to see them.
 - To see every session, SQL Server needs `VIEW SERVER STATE`, and PostgreSQL the role `pg_read_all_stats`. Without it, the tab says that it is incomplete, and doesn't count them. In PostgreSQL, another copy of the application with the same user and from the same address is also marked as this one.
+- In Oracle, seeing the sessions needs permission to read `GV$SESSION`, which the role `SELECT_CATALOG_ROLE` includes. Without it, the tab says so. In a cluster, the session is shown with its instance, such as `57@2`; that wasn't tested.
 - In MySQL it was never tested against a real server.
 
 ## Querying
@@ -70,9 +108,11 @@ The steps are a tree: each one takes what the ones below it give. You see the ro
 
 - Estimating an `UPDATE` or a `DELETE` doesn't need **Allow changes**, because nothing runs. It goes on another connection, and doesn't touch what the tab has pending. It gives up after 30 seconds.
 - With `USE` at the beginning, the tab moves to that database, as when running.
-- What changes the structure has no plan. In PostgreSQL, neither does a procedure.
-- SQL Server needs the `SHOWPLAN` permission. PostgreSQL, the permission to run the query.
+- What changes the structure has no plan. In PostgreSQL and Oracle, neither does a procedure or a block.
+- SQL Server needs the `SHOWPLAN` permission. PostgreSQL and Oracle, the permission to run the query.
 - With real rows, the query is read to the end, although only the rows of the limit are shown. In PostgreSQL you get the plan instead of the rows, and the number of changed rows isn't reported.
+- In Oracle, the real rows need permission to read `V$SESSION` and `V$SQL_PLAN_STATISTICS_ALL`. Without it, the query isn't run and it says which one is missing. If the query has columns that have to be converted to be shown, such as intervals, you get the plan without the rows.
+- Oracle doesn't suggest indexes in its plans.
 - The percentages are of the cost that the server estimated, not of the time.
 - PostgreSQL may calculate a function declared as `IMMUTABLE` while it plans. It does so in a read-only transaction.
 - In MySQL there is only the estimated plan, and it was never tested against a real server. Old versions may run the subqueries of the `FROM` to estimate.
@@ -97,7 +137,8 @@ What isn't sent, even with changes allowed:
 - What can't go in a transaction, such as `CREATE DATABASE`, `VACUUM` or `CREATE INDEX CONCURRENTLY`.
 - A `USE` that isn't [at the beginning](#changing-database-with-use).
 - In SQL Server, what acts outside the database, such as `xp_cmdshell` or `OPENQUERY`.
-- In MySQL, changes to the structure: MySQL commits them immediately.
+- In MySQL and Oracle, changes to the structure, `TRUNCATE` included: they are committed immediately, along with what came before.
+- In Oracle, the commands of SQL*Plus and its `&` variables. The blocks between `BEGIN` and `END` are sent.
 
 What isn't guaranteed:
 
@@ -105,6 +146,9 @@ What isn't guaranteed:
 - Only the text you run is looked at. A `WHERE` that is always true, or a `DELETE` without `WHERE` inside a procedure, doesn't wait for you.
 - When SQL Server can't tell them apart, the rows affected include those of triggers and procedures, and the notice says so. With `SET NOCOUNT ON` the server doesn't report how many.
 - In SQL Server, a procedure that rolls back on its own also ends in "check manually", because what came after it may have been committed.
+- In Oracle, a trigger or a procedure can commit changes apart, and rolling back doesn't undo them. It says so when it happens, if your user can read `V$MYSTAT`; if not, it says that it can't know.
+- Oracle doesn't say how many rows a block changed, and the notice says so.
+- In Oracle, waiting more than 30 seconds for data that another session has locked cancels the statement. It needs permission to read `GV$SESSION`; without it, it goes on waiting until you stop it.
 - PostgreSQL has to be version 10 or later. In MySQL none of this was tested against a real server.
 
 **Generate** `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `CREATE`, in the right click of a table, writes it in a new tab with its real columns. Fill in what is between `<` and `>`.
@@ -186,15 +230,23 @@ A table is a single object: its columns, keys, constraints and indexes are lines
 **Ignore** leaves aside, when comparing, what usually doesn't matter. The SQL is always shown whole.
 
 - **White space**: blanks and line breaks outside texts and quoted names.
-- **Comments**: those of views, procedures, functions and triggers.
+- **Comments**: those of views, procedures, functions and triggers; in Oracle, also packages and types.
 - **Automatic names**: those the engine gives to constraints and indexes when nobody chooses one. PostgreSQL doesn't say which ones they are: a name counts as automatic if it is exactly the one PostgreSQL would give.
+
+In Oracle, a schema is compared with another one, also of the same server. Besides, **packages** (specification and body), **types**, **sequences** and **synonyms** are compared; materialized views go with the views. What isn't counted as a difference:
+
+- The name of each schema, in its own code and definitions. A reference to a third schema does count.
+- The number that a sequence is at. How it counts, such as its increment or its maximum, does.
+- Quotes and case in a name that means the same without them: `"ID"` and `id`.
 
 **Copy all** and **Export…** give the differences of every database as text. The comparison stays there until you choose **Clear** or start another one.
 
 What it doesn't do:
 
-- It doesn't compare permissions, the order of the columns, whether a constraint or a trigger is disabled, or storage options such as compression, partitions or fill factor. Sequences, types and synonyms aren't compared either.
+- It doesn't compare permissions, the order of the columns, whether a constraint or a trigger is disabled, or storage options such as compression, partitions or fill factor. Sequences, types and synonyms are only compared in Oracle. There, a disabled constraint does count, and a disabled trigger doesn't.
 - An encrypted object, or one you don't have permission to see, appears as **not compared**. It's never counted as equal.
+- In Oracle, a table with partitions, a cluster, an external or index-organized table, or one with nested tables also appears as **not compared**, because the application doesn't read all of its definition.
+- In Oracle, if your user doesn't see everything in a schema, what isn't seen there also appears as **not compared**, and the comparison says that there may be more differences. The owner of the schema, or a user with the role `SELECT_CATALOG_ROLE`, sees it whole.
 - If two definitions are too different, it only matches how they start and end, and says so.
 - In MySQL it was never tested against a real server. Before version 8.0.16 the check constraints aren't compared.
 
@@ -252,6 +304,7 @@ The application is in Spanish when Windows is in Spanish, and in English otherwi
 - Validating really runs the scripts: it takes locks, uses up identity and sequence numbers, and can't undo what leaves the database (mail, `xp_cmdshell`, linked servers).
 - A script with COMMIT, ROLLBACK or anything that doesn't allow transactions can't be run.
 - If a script hides a COMMIT in dynamic SQL and the connection is also lost, the program can't detect it.
+- In MySQL and Oracle, a script that changes the structure can't be run: those engines commit it immediately, and it couldn't be rolled back.
 - Each result shows up to 500 rows. Exporting and comparing results use those same rows, and the program tells you when there were more.
 
 ## Where data is stored
@@ -268,53 +321,78 @@ The application is in Spanish when Windows is in Spanish, and in English otherwi
 
 ## Performance
 
-Median, with the minimum and the maximum in parentheses. Measured on 2026-12-30 with the development build of version 0.5.0:
+Median, with the minimum and the maximum in parentheses. Measured on 2027-01-01 with version 0.6.0:
 
-- **PC**: AMD Ryzen 7 7445HS (6 cores, 12 threads), 64 GB of memory, NVMe disk, Windows 11 Pro 10.0.26300. The processor was at 5 or 6 % before starting.
-- **Servers**: SQL Server 2022 (16.0.4335.5) and PostgreSQL 16.16, in containers on the same PC. There is no network delay: with real servers, everything that asks a database takes longer.
-- **Drivers**: ODBC Driver 18 for SQL Server (2018.187.1.1) and PostgreSQL Unicode (18.0.0.9).
+- **PC**: AMD Ryzen 7 7445HS (6 cores, 12 threads), 64 GB of memory, NVMe disk, Windows 11 Pro 10.0.26300. The processor was between 5 and 9 % before starting each part.
+- **Servers**: SQL Server 2022 (16.0.4335.5), PostgreSQL 16.16 and Oracle Database 26ai Free (23.26.4.0.0), in containers on the same PC. There is no network delay: with real servers, everything that asks a database takes longer.
+- **Drivers**: ODBC Driver 18 for SQL Server (2018.187.1.1), PostgreSQL Unicode (18.0.0.9) and the one of Oracle Instant Client 23.26.
 
 | Opening | Milliseconds |
 | --- | ---: |
-| First time of a new copy of the program, 10 times | 288 (286 to 318) |
-| Following times, 20 times | 220 (204 to 253) |
+| First time of a new copy of the program, 10 times | 396 (383 to 433) |
+| Following times, 20 times | 303 (301 to 322) |
 
 It counts from starting the process until the window can be seen and answers. The first time after turning on the PC wasn't measured, and probably takes longer. The window was on a Windows desktop that isn't shown on the screen, which may change this time a little.
 
-| Runs and queries, in milliseconds | SQL Server | PostgreSQL |
-| --- | ---: | ---: |
-| Validate, 1 database | 59 (51 to 63) | 61 (59 to 84) |
-| Validate, 30 databases, one by one | 1,238 (1,193 to 2,485) | 1,386 (1,332 to 1,438) |
-| Validate, 30 databases, 6 at once | 331 (318 to 339) | 433 (412 to 463) |
-| Run, 1 database | 59 (54 to 71) | 63 (57 to 100) |
-| Run, 30 databases, one by one | 1,120 (1,074 to 1,152) | 1,679 (1,612 to 1,761) |
-| Run, 30 databases, 6 at once | 465 (455 to 496) | 523 (501 to 543) |
-| First 100 rows, connecting | 25 (23 to 30) | 35 (32 to 57) |
-| First 100 rows, already connected | 7 (6 to 8) | 9 (8 to 10) |
-| 50,000 rows | 169 (151 to 185) | 418 (397 to 425) |
+| Runs and queries, in milliseconds | SQL Server | PostgreSQL | Oracle |
+| --- | ---: | ---: | ---: |
+| Validate, 1 database | 66 (60 to 71) | 67 (66 to 77) | 333 (323 to 344) |
+| Validate, 3 databases, one by one | 152 (147 to 239) | 158 (153 to 182) | 660 (643 to 684) |
+| Validate, 3 databases, 3 at once | 84 (76 to 89) | 81 (77 to 97) | 371 (349 to 392) |
+| Validate, 30 databases, one by one | 1,357 (1,332 to 2,510) | 1,512 (1,488 to 1,552) | – |
+| Validate, 30 databases, 6 at once | 338 (326 to 349) | 463 (435 to 484) | – |
+| Run, 1 database | 68 (63 to 72) | 71 (65 to 75) | 331 (328 to 352) |
+| Run, 3 databases, one by one | 137 (133 to 156) | 163 (153 to 193) | 590 (573 to 651) |
+| Run, 3 databases, 3 at once | 91 (86 to 94) | 87 (85 to 104) | 380 (361 to 395) |
+| Run, 30 databases, one by one | 1,168 (1,129 to 1,233) | 1,504 (1,451 to 1,599) | – |
+| Run, 30 databases, 6 at once | 466 (446 to 511) | 546 (537 to 575) | – |
+| First 100 rows, connecting | 31 (29 to 33) | 40 (39 to 44) | 122 (120 to 128) |
+| First 100 rows, already connected | 7 (6 to 9) | 10 (9 to 11) | 18 (17 to 22) |
+| 50,000 rows | 256 (245 to 289) | 594 (579 to 617) | 1,382 (1,358 to 1,416) |
 
-10 rounds, after one that isn't counted. Each round goes in the opposite order to the previous one, except that the validation always goes before its run. The script has 4 statements: `UPDATE`, `INSERT`, `DELETE` and `SELECT`, on tables of 10,000 rows. These times are of the same code that the application uses, without drawing the window. Validating one by one on SQL Server took twice as long once, in the same round of both measurements: it may be a task of the server that comes after a certain amount of work, but it wasn't confirmed.
+10 rounds, after one that isn't counted. Each round goes in the opposite order to the previous one, except that the validation always goes before its run. The script has 4 statements: `UPDATE`, `INSERT`, `DELETE` and `SELECT`, on tables of 10,000 rows. These times are of the same code that the application uses, without drawing the window. Oracle was only measured with up to 3 schemas. Validating one by one on 30 databases of SQL Server took twice as long in one round of every measurement: it may be a task of the server that comes after a certain amount of work, but it wasn't confirmed.
+
+| Large databases, in milliseconds | SQL Server | PostgreSQL | Oracle |
+| --- | ---: | ---: | ---: |
+| List its objects in Explore | 107 (103 to 109) | 736 (708 to 760) | 538 (515 to 1,033) |
+| Read the names for the editor | 270 (261 to 280) | 342 (324 to 367) | 1,177 (1,158 to 2,076) |
+| Read two databases to compare them | 1,298 (1,236 to 2,058) | 1,960 (1,779 to 2,061) | 4,646 (4,510 to 5,843) |
+| Compare them, once read | 7 (6 to 10) | 7 (6 to 12) | 6 (5 to 8) |
+
+10 rounds. Each database has 2,000 tables of 10 columns, 500 views and 500 procedures of about 100 lines, and the two differ in one column.
 
 | Memory, in MB | Private | In physical memory |
 | --- | ---: | ---: |
-| Just opened | 156 (156 to 157) | 124 (124 to 124) |
-| With a server and a database open in Explore | 163 (162 to 164) | 130 (130 to 130) |
-| Peak validating on 30 databases, 6 at once | 188 (185 to 189) | 138 (137 to 140) |
-| After 1 validation | 184 (183 to 184) | 134 (134 to 134) |
-| After 5 validations | 186 (185 to 187) | 136 (135 to 136) |
-| Peak running on 30 databases, 6 at once | 191 (190 to 192) | 142 (141 to 142) |
-| With 50,000 rows on screen, first time | 205 (204 to 206) | 155 (155 to 155) |
-| After closing them | 189 (186 to 192) | 140 (140 to 140) |
-| With 50,000 rows on screen, fifth time | 207 (202 to 208) | 166 (162 to 166) |
-| After closing them, and 30 seconds later | 193 (188 to 194) | 151 (147 to 152) |
+| Just opened | 163 (162 to 163) | 125 (125 to 126) |
+| With a server and a database open in Explore | 168 (166 to 168) | 130 (130 to 131) |
+| Peak validating on 30 databases, 6 at once | 192 (190 to 193) | 139 (137 to 140) |
+| After 1 validation | 188 (187 to 189) | 134 (134 to 135) |
+| After 5 validations | 191 (189 to 191) | 136 (136 to 136) |
+| Peak running on 30 databases, 6 at once | 195 (193 to 195) | 142 (142 to 143) |
+| With 50,000 rows on screen, first time | 209 (208 to 210) | 156 (156 to 156) |
+| After closing them | 192 (188 to 194) | 141 (141 to 141) |
+| With 50,000 rows on screen, fifth time | 209 (202 to 216) | 164 (160 to 170) |
+| After closing them, and 30 seconds later | 194 (188 to 203) | 149 (145 to 156) |
 
-5 sessions. "Private" is what only the application uses, and is the one in the README. "In physical memory" also counts what it shares with other programs, such as Windows' own libraries, and leaves out what Windows moved to disk.
+5 sessions, with SQL Server. "Private" is what only the application uses, and is the one in the README. "In physical memory" also counts what it shares with other programs, such as Windows' own libraries, and leaves out what Windows moved to disk.
+
+| Private memory with large databases, in MB | SQL Server | Oracle |
+| --- | ---: | ---: |
+| With a large database open in Explore | 169 (166 to 169) | 177 (173 to 178) |
+| With 50,000 rows on screen, first time | 194 (192 to 195) | 213 (211 to 214) |
+| With 50,000 rows on screen, fifth time | 207 (203 to 208) | 239 (236 to 241) |
+| After closing them | 193 (189 to 195) | 221 (218 to 223) |
+| Peak comparing two large databases | 233 (231 to 239) | 315 (313 to 317) |
+| With the comparison on screen | 217 (212 to 218) | 255 (254 to 260) |
+
+5 sessions for each engine, doing everything in that order. It wasn't measured with PostgreSQL.
 
 What to know:
 
-- Closing a large result doesn't return all of its memory. In another trial, running a query of 50,000 rows 120 times in the same tab went from 213 MB, after 10 times, to 255 MB. With 100 rows it doesn't grow. Closing the application frees everything.
-- Programs that read the window, such as a screen reader, make its memory grow: reading it whole 90 times added 25 MB.
-- The whole measurement was repeated from the beginning, and the medians of the times and of the memory differed by up to 7 %.
+- These times can't be compared with the ones published for version 0.5.0: the PC was slower this time. Measured in turns on the same day, both versions took about the same.
+- Closing a large result doesn't return all of its memory. In another trial, with version 0.5.0, running a query of 50,000 rows 120 times in the same tab went from 213 MB, after 10 times, to 255 MB. With 100 rows it doesn't grow. Closing the application frees everything.
+- Programs that read the window, such as a screen reader, make its memory grow: with version 0.5.0, reading it whole 90 times added 25 MB.
+- The measurement was made twice, and the medians differed by up to 7 %, or about 1 ms in the shortest times. The runs on Oracle were timed differently the first time, so they aren't part of that comparison.
 
 To repeat it, with the containers and the password of the [tests](#tests):
 
@@ -324,7 +402,7 @@ To repeat it, with the containers and the password of the [tests](#tests):
 powershell -ExecutionPolicy Bypass -File tests\measure.ps1
 ```
 
-It takes about 12 minutes, and opens and closes the window many times. It creates the databases `measure_01` to `measure_30` in the containers and two passwords in Credential Manager (`BloodMultiSQL/9001` and `9002`), and removes them at the end. **If those databases already exist, it drops them.** The results are left in `bin\measure`.
+It takes about half an hour, and opens and closes the window many times. It creates the databases `measure_01` to `measure_30`, `measure_large_1` and `measure_large_2` in the containers, in Oracle the schemas `BM_1` to `BM_3`, and three passwords in Credential Manager (`BloodMultiSQL/9001` to `9003`), and removes them at the end. **If those databases or schemas already exist, it drops them.** The results are left in `bin\measure`.
 
 ## Tests
 
@@ -332,10 +410,12 @@ It takes about 12 minutes, and opens and closes the window many times. It create
 .\blood.cmd test
 ```
 
-The integration tests check the runner, the comparison, the explorer, the queries, the plans, the sessions and the suggestions against SQL Server and PostgreSQL in Docker. **They drop and recreate the databases `bm_1` to `bm_3` in those containers, and the users `bm_reader` and `bm_poor`.** Using the SQL Server image means accepting Microsoft's license.
+The integration tests check the runner, the comparison, the explorer, the queries, the plans, the sessions and the suggestions against SQL Server, PostgreSQL and Oracle in Docker. **They drop and recreate the databases `bm_1` to `bm_3` in those containers, and the users `bm_reader` and `bm_poor`. In Oracle, the schemas `BM_1` to `BM_3`, `BM_READER` and `BM_POOR`.** Using the SQL Server image means accepting Microsoft's license, and using the Oracle one, Oracle's.
+
+You need Git, and the drivers of the three engines. If Oracle's isn't installed, that part counts as an error.
 
 1. Copy `tests/.env.example` as `tests/.env` and set a password.
-2. Start the containers:
+2. Start the containers. Oracle takes longer than the others until it can be used:
 
    ```powershell
    docker compose -f tests/docker-compose.yml up -d
@@ -347,6 +427,13 @@ The integration tests check the runner, the comparison, the explorer, the querie
    .\blood.cmd build bmsql.integration.main -o ..\bin\integration.exe
    ```
 
-4. Run `sh tests/integration.sh` from Git Bash.
+4. Run `sh tests/integration.sh` from Git Bash. It takes about 12 minutes.
 
-`BMSQL_CONFIG` changes the settings folder, `BMSQL_LANG` forces the language (`en` or `es`) and `BMSQL_THEME` the theme (`light` or `dark`).
+The drivers that the application installs have their own test, which downloads and checks them for real, about 160 MB, without installing any. It is worth running before publishing a version, because the addresses can stop working:
+
+```powershell
+.\blood.cmd build bmsql.integration.drivers.main -o ..\bin\drivers.exe
+.\bin\drivers.exe | Out-Host
+```
+
+`BMSQL_CONFIG` changes the settings folder, `BMSQL_LANG` forces the language (`en` or `es`) and `BMSQL_THEME` the theme (`light` or `dark`). `BMSQL_DRIVERS=missing` hides the installed drivers, and while it is set none is installed.

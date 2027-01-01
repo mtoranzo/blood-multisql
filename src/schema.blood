@@ -1,7 +1,7 @@
 /// Names in a database: tables, views, columns and routines. Used to complete them in the editor and in the tree of the explorer; comparing is in `bmsql.definition` and `bmsql.compare`.
 namespace bmsql.schema
 
-@derive(Copy, Eq) pub enum Kind { Table, View, Column, Procedure, Function, Trigger }
+@derive(Copy, Eq) pub enum Kind { Table, View, Column, Procedure, Function, Trigger, Package, Type, Sequence, Synonym }
 
 /// `parent` is the table of a column or trigger. `detail` is the type of a column.
 pub struct Item { pub kind: Kind, pub schema: str, pub parent: str, pub name: str, pub detail: str }
@@ -16,6 +16,10 @@ pub fn Kind.name(k: Kind, lang: bmsql.lang.Lang) -> str {
         .Procedure => lang.tr("procedure", "procedimiento")
         .Function => lang.tr("function", "función")
         .Trigger => "trigger"
+        .Package => lang.tr("package", "paquete")
+        .Type => lang.tr("type", "tipo")
+        .Sequence => lang.tr("sequence", "secuencia")
+        .Synonym => lang.tr("synonym", "sinónimo")
     }
 }
 
@@ -68,15 +72,43 @@ UNION ALL SELECT CASE WHEN routine_type = 'PROCEDURE' THEN 'P' ELSE 'F' END, '',
 UNION ALL SELECT 'R', '', event_object_table, trigger_name, '', 0 FROM information_schema.triggers WHERE trigger_schema = DATABASE()
 ) x ORDER BY k, s, p, pos, n"
 
+/// Type of the column `c`, as Oracle writes it. `c` is its row in `all_tab_cols`.
+pub const ORACLE_TYPE: str = "CASE WHEN c.data_type_owner IS NOT NULL THEN CASE WHEN c.data_type_owner IN ('PUBLIC', 'SYS', c.owner) THEN '' ELSE c.data_type_owner || '.' END || c.data_type
+ WHEN c.data_type IN ('VARCHAR2', 'CHAR') THEN c.data_type || '(' || c.char_length || CASE c.char_used WHEN 'C' THEN ' CHAR)' ELSE ' BYTE)' END
+ WHEN c.data_type IN ('NVARCHAR2', 'NCHAR') THEN c.data_type || '(' || c.char_length || ')' WHEN c.data_type IN ('RAW', 'UROWID') THEN c.data_type || '(' || c.data_length || ')'
+ WHEN c.data_type = 'FLOAT' AND c.data_precision < 126 THEN 'FLOAT(' || c.data_precision || ')'
+ WHEN c.data_type = 'NUMBER' AND (c.data_precision IS NOT NULL OR c.data_scale IS NOT NULL) THEN 'NUMBER(' || COALESCE(TO_CHAR(c.data_precision), '*') || CASE WHEN c.data_precision IS NULL OR c.data_scale <> 0 THEN ',' || c.data_scale END || ')' ELSE c.data_type END"
+
+/// The database is a schema, so its name isn't repeated. Oracle takes an empty text for NULL: a blank stands for it, and `bmsql.catalog.rows_of` removes it.
+/// What Oracle creates to hold something else isn't listed: recycle bin, logs and tables of the materialized views, nested tables, and types of the packages.
+const ORACLE: str = "SELECT k, s, p, n, d FROM (
+SELECT CASE o.object_type WHEN 'TABLE' THEN 'T' WHEN 'VIEW' THEN 'V' WHEN 'MATERIALIZED VIEW' THEN 'V' WHEN 'PROCEDURE' THEN 'P' WHEN 'FUNCTION' THEN 'F' WHEN 'PACKAGE' THEN 'G' WHEN 'TYPE' THEN 'E' WHEN 'SEQUENCE' THEN 'S' ELSE 'N' END AS k, ' ' AS s, ' ' AS p, o.object_name AS n, ' ' AS d, 0 AS pos
+FROM all_objects o WHERE o.owner = @CUR AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION', 'PACKAGE', 'TYPE', 'SEQUENCE', 'SYNONYM') AND o.generated = 'N' AND o.secondary = 'N'
+ AND NOT REGEXP_LIKE(o.object_name, '^(BIN[$$]|MLOG[$$]_|RUPD[$$]_|SYS_PLSQL_|SYSTP|SYS_IOT_OVER_|ISEQ[$$]{2}_)')
+ AND NOT (o.object_type = 'TABLE' AND (o.object_name IN (SELECT m.container_name FROM all_mviews m WHERE m.owner = @CUR) OR o.object_name IN (SELECT x.table_name FROM all_nested_tables x WHERE x.owner = @CUR)))
+UNION ALL
+SELECT 'C', ' ', c.table_name, c.column_name, @TYPE || CASE c.nullable WHEN 'N' THEN ' not null' ELSE ' null' END, c.column_id FROM all_tab_cols c WHERE c.owner = @CUR AND c.hidden_column = 'NO'
+UNION ALL
+SELECT 'R', ' ', CASE WHEN t.table_owner = t.owner THEN COALESCE(t.table_name, ' ') ELSE ' ' END, t.trigger_name, ' ', 0 FROM all_triggers t WHERE t.owner = @CUR AND t.trigger_name NOT LIKE 'BIN$$%'
+) x ORDER BY k, s, p, pos, n"
+
+/// The schema of the connection. It isn't the user: whoever connects can look at any other.
+pub const ORACLE_SCHEMA: str = "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
+
+/// The query of the names in a schema of Oracle.
+pub fn oracle_names(columns: bool) -> str {
+    let t = ORACLE.replace("@CUR", ORACLE_SCHEMA).replace("@TYPE", ORACLE_TYPE)
+    if columns { t } else { t.replace(") x ORDER BY", ") x WHERE k <> 'C' ORDER BY") }
+}
+
 /// Names of a database. Without the columns, which are most of what is read, it takes much less.
 pub fn read_on(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, columns: bool) -> Vec<Item> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
-    let sql = match engine { .SqlServer => SQL_SERVER.replace("@TYPE", SQL_SERVER_TYPE), .Postgres => POSTGRES.clone(), .MySql => MYSQL.clone() }
+    let sql = match engine { .SqlServer => SQL_SERVER.replace("@TYPE", SQL_SERVER_TYPE), .Postgres => POSTGRES.clone(), .MySql => MYSQL.clone(), .Oracle => oracle_names(columns) }
     if !columns { sql = sql.replace(") x ORDER BY", ") x WHERE k <> 'C' ORDER BY") }
-    let s = c.run_up_to(sql, active, MAX_ITEMS)?
     let out: Vec<Item> = []
-    for t in s.tables { for f in t.rows {
-        let kind: Kind = match f[0].trim() { "T" => .Table, "V" => .View, "C" => .Column, "P" => .Procedure, "R" => .Trigger, _ => .Function }
+    for f in bmsql.catalog.rows_up_to(c, engine, sql, active, MAX_ITEMS)? {
+        let kind: Kind = match f[0].trim() { "T" => .Table, "V" => .View, "C" => .Column, "P" => .Procedure, "R" => .Trigger, "G" => .Package, "E" => .Type, "S" => .Sequence, "N" => .Synonym, _ => .Function }
         out.push(Item { kind, schema: f[1].clone(), parent: f[2].clone(), name: f[3].clone(), detail: f[4].clone() })
-    } }
+    }
     out
 }

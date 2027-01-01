@@ -162,3 +162,51 @@ test "what is marked agrees with what is compared" {
         }
     }
 }
+
+/// Objects of an Oracle schema: `what|parent|name|sql|whether it is known`. The code brings the name of the schema.
+priv fn of_schema(own: str, rows: Vec<str>) -> Vec<bmsql.definition.Object> {
+    let v: Vec<Vec<str>> = []
+    for r in rows { let p = r.split("|"); v.push([p[0].clone(), "", p[1].clone(), p[2].clone(), p[3].replace("~", "\u{1}"), if p.len() > 4 { p[4].clone() } else { "" }, own.clone()]) }
+    bmsql.definition.assemble(move v, .Oracle)
+}
+
+priv fn schemas(a: Vec<str>, b: Vec<str>, whole: (bool, bool)) -> Vec<str> {
+    let (x, y) = (of_schema("BM_1", a), of_schema("BM_2", b))
+    let o = compare_seen(x, y, whole, .Oracle, USUAL)
+    let t: Vec<str> = []
+    for l in report(o, x, y, "b", .Oracle, USUAL, .En) { t.push(l.trim().clone()) }
+    t.push("=${o.equal}")
+    t
+}
+
+test "Oracle: the name of each schema and the number of a sequence don't count" {
+    let a: Vec<str> = ["R|T|TR|CREATE OR REPLACE TRIGGER BM_1.tr BEFORE INSERT ON BM_1.t", "V||V|CREATE OR REPLACE VIEW V AS\nSELECT \"ID\" FROM BM_1.t;", "S||S|CREATE SEQUENCE S\n    START WITH 11\n    INCREMENT BY 1;", "T||T|CREATE TABLE T", "K|T|SYS_C1|~CONSTRAINT SYS_C1 ~CHECK (\"A\"  > 0)"]
+    let b: Vec<str> = ["R|T|TR|CREATE OR REPLACE TRIGGER \"TR\" BEFORE INSERT ON t", "V||V|CREATE OR REPLACE VIEW V AS\nSELECT ID FROM bm_2.t;", "S||S|CREATE SEQUENCE S\n    START WITH 900\n    INCREMENT BY 1;", "T||T|CREATE TABLE T", "K|T|SYS_C9|~CONSTRAINT SYS_C9 ~CHECK (A > 0)"]
+    assert schemas(a, b, (true, true)) == ["=4"]
+    b[2] = "S||S|CREATE SEQUENCE S\n    START WITH 11\n    INCREMENT BY 2;"
+    assert schemas(a, b, (true, true)) == ["Different (1)", "sequence S", "=3"]
+    let s = sides(.Some(of_schema("BM_1", [a[2].clone()])[0].clone()), .Some(of_schema("BM_2", ["S||S|CREATE SEQUENCE S\n    START WITH 900\n    INCREMENT BY 2;"])[0].clone()), .Oracle, USUAL)
+    assert s.lines[1].mark == .Same && s.lines[2].mark == .Changed && text(s.right, .Some(1)).contains("900")
+}
+
+test "Oracle: what isn't seen or isn't read isn't said to be missing" {
+    let a: Vec<str> = ["T||A|CREATE TABLE A", "T||B|CREATE TABLE B", "T||C|CREATE TABLE C|P", "R||LOGON|CREATE OR REPLACE TRIGGER logon AFTER LOGON ON SCHEMA"]
+    let b: Vec<str> = ["T||A|CREATE TABLE A", "T||C|CREATE TABLE C"]
+    assert schemas(a, b, (true, true)) == ["Missing in b (2)", "table B", "trigger LOGON", "Couldn't be compared: definition not available (1)", "table C: it has partitions or something else that the application doesn't read", "=1"]
+    let seen = schemas(a, b, (true, false))
+    assert seen[0] == unseen(.En) && seen[1] == "Couldn't be compared: definition not available (3)" && seen[2] == "table B: not seen in b: it doesn't exist or the user has no permission"
+    // What the reference has can be said, even if its user doesn't see it all.
+    assert schemas(b, a, (true, false)).contains("Only in b (2)") && schemas(b, a, (false, true)).contains("table B: not seen in the reference: it doesn't exist or the user has no permission")
+    let alone = compare_seen(of_schema("BM_1", [a[0].clone()]), of_schema("BM_2", [a[0].clone()]), (true, false), .Oracle, USUAL)
+    assert alone.pairs.len() == 0 && summary(alone, .En) == "no visible differences"
+}
+
+priv fn a_table(t: str) -> Option<bmsql.definition.Object> { .Some(of_schema("", ["T||T|$t", "C|T|A|A NUMBER"])[0].clone()) }
+
+test "Oracle: a temporary table isn't the same as another one" {
+    let s = shown(sides(a_table("CREATE TABLE T"), a_table("CREATE GLOBAL TEMPORARY TABLE T\n) ON COMMIT PRESERVE ROWS;"), .Oracle, USUAL))
+    assert s == ["CREATE TABLE T ( ~ CREATE GLOBAL TEMPORARY TABLE T (", "    A NUMBER =     A NUMBER", "); ~ ) ON COMMIT PRESERVE ROWS;"]
+    assert schemas(["T||T|CREATE GLOBAL TEMPORARY TABLE T"], ["T||T|CREATE GLOBAL TEMPORARY TABLE T\n) ON COMMIT PRESERVE ROWS;"], (true, true)) == ["Different (1)", "table T", "=0"]
+    // In quotes, upper and lower case are two names.
+    assert schemas(["T||T|CREATE TABLE T", "C|T|A|A NUMBER", "C|T|a|\"a\" NUMBER"], ["T||T|CREATE TABLE T", "C|T|A|A NUMBER"], (true, true)) == ["Different (1)", "table T", "- \"a\" NUMBER", "=0"]
+}

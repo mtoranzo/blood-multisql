@@ -172,6 +172,15 @@ fn risk_text(word: str, lang: bmsql.lang.Lang) -> str {
     }
 }
 
+/// What is said when everything pending was undone. `whole` is only true if nothing could be committed apart.
+fn undone_words(whole: str, apart: bmsql.querier.Apart, lang: bmsql.lang.Lang) -> str {
+    match apart {
+        .Nothing => whole.clone()
+        .Something => lang.tr("What was pending was rolled back, but something committed changes apart, in a transaction of its own: check them manually.", "Lo pendiente volvió atrás, pero algo confirmó cambios aparte, en una transacción propia: revisalos a mano.")
+        .Unseen => lang.tr("What was pending was rolled back. Your user's permission doesn't let it see whether a trigger or a function committed something apart.", "Lo pendiente volvió atrás. El permiso de tu usuario no deja ver si un trigger o una función confirmó algo aparte.")
+    }
+}
+
 /// Yellow notice between the editor and the results: what it is about, in bold, and the rest.
 fn State.strip_text(s: State, q: Query, now: u64) -> Option<(str, str)> {
     if q.refused.len() > 0 { return .Some((s.lang.tr("Not run.", "No se ejecutó."), s.lang.tr("It has ${q.refused} and this query is read-only.", "Tiene ${q.refused} y esta consulta es de solo lectura."))) }
@@ -188,14 +197,15 @@ fn State.strip_text(s: State, q: Query, now: u64) -> Option<(str, str)> {
             if q.deal.count is .Rough(_) { l.push(s.lang.tr("It includes those of triggers and procedures.", "Incluye las de triggers y procedimientos.")) }
             if q.deal.count == .Silent { l.push(s.count_words(.Silent)) }
             if q.deal.risk.len() > 0 { l.push(risk_text(q.deal.risk, s.lang)) }
+            if q.deal.apart == .Something { l.push(s.lang.tr("Something else was committed apart, and rolling back doesn't undo it.", "Algo más se confirmó aparte, y volver atrás no lo deshace.")) }
             l.push(s.lang.tr("It rolls back by itself in $left.", "Vuelve atrás sola en $left."))
             l.push(s.lang.tr("Meanwhile, others may have to wait for this data.", "Mientras tanto, otros pueden quedar esperando estos datos."))
             .Some((title, std.text.join(l, " ")))
         }
         .Committing => .Some((s.lang.tr("Committing…", "Confirmando…"), ""))
         .Undoing => .Some((s.lang.tr("Rolling back…", "Volviendo atrás…"), ""))
-        .Expired => { let m = bmsql.transaction.WAIT_S / 60; .Some((s.lang.tr("It rolled back by itself.", "Volvió atrás sola."), s.lang.tr("$m minutes passed without an answer. Nothing was changed.", "Pasaron $m minutos sin respuesta. No se cambió nada."))) }
-        .Lost => .Some((s.lang.tr("The connection was lost.", "Se perdió la conexión."), s.lang.tr("The server rolled everything back: nothing was changed.", "El servidor volvió todo atrás: no se cambió nada.")))
+        .Expired => { let m = bmsql.transaction.WAIT_S / 60; .Some((s.lang.tr("It rolled back by itself.", "Volvió atrás sola."), "${s.lang.tr("$m minutes passed without an answer.", "Pasaron $m minutos sin respuesta.")} ${undone_words(s.lang.tr("Nothing was changed.", "No se cambió nada."), q.deal.apart, s.lang)}")) }
+        .Lost => .Some((s.lang.tr("The connection was lost.", "Se perdió la conexión."), undone_words(s.lang.tr("The server rolled everything back: nothing was changed.", "El servidor volvió todo atrás: no se cambió nada."), q.deal.apart, s.lang)))
         _ => .None
     }
 }
@@ -210,7 +220,7 @@ fn State.good_news(s: State, q: Query) -> str {
             .Exact(n) | .Rough(n) => { let x = bmsql.explore.thousands(n, s.lang); if n == 1 { s.lang.tr("1 row affected and committed in $db", "1 fila afectada y confirmada en $db") } else { s.lang.tr("$x rows affected and committed in $db", "$x filas afectadas y confirmadas en $db") } }
             _ => s.lang.tr("Committed in $db", "Confirmado en $db")
         }
-        .RolledBack => s.lang.tr("Rolled back: $db is as it was", "Se volvió atrás: $db quedó como estaba")
+        .RolledBack => if q.deal.apart == .Nothing { s.lang.tr("Rolled back: $db is as it was", "Se volvió atrás: $db quedó como estaba") } else { s.lang.tr("Rolled back", "Se volvió atrás") }
         _ => ""
     }
 }
@@ -218,7 +228,10 @@ fn State.good_news(s: State, q: Query) -> str {
 /// How the transaction ended, in a sentence, for the messages.
 fn State.fate_text(s: State, q: Query) -> str {
     match q.deal.state {
-        .Committed | .RolledBack => "${s.good_news(q)}."
+        .Committed => "${s.good_news(q)}."
+        .RolledBack => undone_words("${s.good_news(q)}.", q.deal.apart, s.lang)
+        // It only read, but a function that it called did more than that.
+        .None => if q.deal.apart == .Something { undone_words("", .Something, s.lang) } else { "" }
         .Expired | .Lost => if s.strip_text(q, 0) is .Some(x) { "${x.0} ${x.1}" } else { "" }
         .Unknown => s.doubt_text()
         .Open => s.lang.tr("It isn't committed yet.", "Todavía no está confirmado.")
@@ -227,22 +240,26 @@ fn State.fate_text(s: State, q: Query) -> str {
 }
 
 /// What became of the changes when a run failed or was stopped.
-fn State.undone_text(s: State, state: bmsql.transaction.State) -> str {
-    match state {
-        .RolledBack => s.lang.tr("Everything was rolled back: nothing was changed.", "Se volvió todo atrás: no se cambió nada.")
+fn State.undone_text(s: State, c: bmsql.querier.Change) -> str {
+    match c.state {
+        .RolledBack => undone_words(s.lang.tr("Everything was rolled back: nothing was changed.", "Se volvió todo atrás: no se cambió nada."), c.apart, s.lang)
         .Open => s.lang.tr("Only this run was rolled back: what came before is still pending.", "Solo volvió atrás esta ejecución: lo anterior sigue pendiente.")
         _ => ""
     }
 }
 
 /// Why something isn't sent although the tab can change data.
-fn State.barred_text(s: State, b: bmsql.sql.Barred) -> str {
+fn State.barred_text(s: State, b: bmsql.sql.Barred, engine: bmsql.sql.Engine) -> str {
     let w = b.word.clone()
     let why = match b.why {
         .Transaction => s.lang.tr("$w handles the transaction, and here the application does it: use Commit and Roll back.", "$w maneja la transacción, y acá lo hace la aplicación: usá Confirmar y Volver atrás.")
         .Outside => s.lang.tr("$w can't run inside a transaction, so it couldn't be rolled back.", "$w no se puede ejecutar dentro de una transacción, así que no se podría volver atrás.")
         .Elsewhere => s.lang.tr("$w acts outside this database, and rolling back wouldn't undo it.", "$w actúa fuera de esta base, y volver atrás no lo desharía.")
-        .Instant => s.lang.tr("MySQL commits $w immediately, along with everything before it: it couldn't be rolled back.", "MySQL confirma $w al instante, junto con todo lo anterior: no se podría volver atrás.")
+        .Instant => s.lang.tr("${engine.name()} commits $w immediately, along with everything before it: it couldn't be rolled back.", "${engine.name()} confirma $w al instante, junto con todo lo anterior: no se podría volver atrás.")
+        .Alone => s.lang.tr("$w commits on its own, and that couldn't be rolled back.", "$w confirma por su cuenta, y eso no se podría volver atrás.")
+        .Plus => s.lang.tr("$w is a command of SQL*Plus, not of the server.", "$w es un comando de SQL*Plus, no del servidor.")
+        .Variable => s.lang.tr("$w is a variable of SQL*Plus, and here nothing replaces it. Write its value.", "$w es una variable de SQL*Plus, y acá nada la reemplaza. Escribí su valor.")
+        .Unsure => s.lang.tr("It isn't known whether $w can be rolled back.", "No se sabe si $w se puede volver atrás.")
         .Moves => s.use_text()
         .Blinds => s.lang.tr("With $w it can't be checked what happened to the changes.", "Con $w no se puede comprobar qué pasó con los cambios.")
     }
@@ -261,7 +278,7 @@ fn State.ended_change(mut s: State, m: bmsql.worker.Desk, q: u64, e: bmsql.queri
     s.x.queries[q].deal = c.clone()
     let failed = e.error.len() > 0 || e.stopped
     if !failed { s.x.queries[q].note = s.good_news(s.x.queries[q]) }
-    let t = if failed && s.undone_text(c.state).len() > 0 { s.undone_text(c.state) } else { "${if e.rows == .Nothing || c.state == .Committed { "" } else { "${s.count_words(e.rows)} " }}${s.fate_text(s.x.queries[q])}" }
+    let t = if failed && s.undone_text(c).len() > 0 { s.undone_text(c) } else { "${if e.rows == .Nothing || c.state == .Committed { "" } else { "${s.count_words(e.rows)} " }}${s.fate_text(s.x.queries[q])}" }
     if t.trim().len() > 0 { s.x.queries[q].messages.push("$h ${t.trim()}") }
     // With an error the transaction may have ended by itself: the runs that were waiting in it say so.
     if c.state.ended() { s.note_fate(m, s.x.queries[q].id, c.state) }

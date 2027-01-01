@@ -87,6 +87,11 @@ priv fn independent(s: str, list: Vec<Cut>) -> bool {
 
 pub fn pieces(s: str, engine: Engine) -> Vec<Piece> {
     let out: Vec<Piece> = []
+    // Its scripts already come one statement at a time, and a function inside a query has its own `;`.
+    if engine == .Oracle {
+        for l in oracle_batches(s) { out.push(Piece { sql: l.sql.clone(), start: l.start, end: with_comment(s, l.end, engine), line: l.line, single: true }) }
+        return out
+    }
     let at: u64 = 0
     let line: u64 = 1
     for l in batches(s, engine) {
@@ -152,7 +157,7 @@ pub fn refusal(p: Piece, engine: Engine) -> Option<Refused> {
     if engine == .MySql && p.sql.contains("/*!") { return .Some(Refused { word: "/*! */", line: p.line }) }
     let ps = words(p.sql, p.line, engine)
     for i in 0..ps.len() {
-        let w = if engine == .SqlServer { refused_sql_server(ps, i) } else { refused_statement(ps, i, engine) }
+        let w = if engine == .SqlServer { refused_sql_server(ps, i) } else if engine == .Oracle { refused_oracle(ps, i) } else { refused_statement(ps, i, engine) }
         if w.len() > 0 { return .Some(Refused { word: w, line: ps[i].line }) }
     }
     .None
@@ -207,12 +212,21 @@ priv fn complaint(msg: str) -> str {
 /// Line of the text where an error is. `reported` is the one the server gave, counted from the start of the piece; 0 if it didn't.
 pub fn error_line(p: Piece, msg: str, reported: u64) -> u64 {
     if reported > 0 { return p.line + reported - 1 }
+    if msg.contains("ORA-") {
+        let start = p.line + oracle_line(p.sql, msg) - 1
+        return if is_block(p.sql) { start } else { named_line(p, complaint_oracle(msg), start) }
+    }
     if position(msg, " at line ", 0) is .Some(k) {
         let n = std.num.parse_u64(msg[k + 9..msg.len()].trim()) ?? 0
         if n > 0 { return p.line + n - 1 }
     }
-    let x = std.text.lower(complaint(msg))
-    if x.len() == 0 { return p.line }
+    named_line(p, complaint(msg), p.line)
+}
+
+/// The line where the query names something, or `other` if it doesn't, or does it in several.
+priv fn named_line(p: Piece, name: str, other: u64) -> u64 {
+    let x = std.text.lower(name)
+    if x.len() == 0 { return other }
     let t = std.text.lower(p.sql)
     let found: u64 = 0
     let at = position(t, x, 0)
@@ -221,10 +235,10 @@ pub fn error_line(p: Piece, msg: str, reported: u64) -> u64 {
         if whole {
             let line = p.line + count_lines(t, 0, k)
             // In several lines, there is no way to know which one it is.
-            if found != 0 && found != line { return p.line }
+            if found != 0 && found != line { return other }
             found = line
         }
         at = position(t, x, k + x.len())
     }
-    if found > 0 { found } else { p.line }
+    if found > 0 { found } else { other }
 }

@@ -13,7 +13,8 @@ pub struct Link { pub from: u64, pub to: u64, pub columns: Vec<str>, pub others:
 
 pub struct Routine { pub schema: str, pub name: str, pub procedure: bool }
 
-pub struct Names { pub tables: Vec<Table> = [], pub columns: Vec<Column> = [], pub links: Vec<Link> = [], pub routines: Vec<Routine> = [], pub by_name: Map<str, Vec<u64>> = Map.new() }
+/// `own` is the schema that isn't written, in the engines where a database is one.
+pub struct Names { pub own: str = "", pub tables: Vec<Table> = [], pub columns: Vec<Column> = [], pub links: Vec<Link> = [], pub routines: Vec<Routine> = [], pub by_name: Map<str, Vec<u64>> = Map.new() }
 
 pub const NONE: u64 = 999999999
 
@@ -55,6 +56,14 @@ pub fn build(items: Vec<bmsql.schema.Item>, keys: Vec<Vec<str>>, links: Vec<Vec<
         let t = at.index_or_none(key(r[0], r[1]))
         if t != NONE { if n.column(t, r[2]) is .Some(c) { n.columns[c].key = true } }
     }
+    // A synonym is one more name for a table, with the same columns.
+    for x in items {
+        if x.kind != .Synonym { continue }
+        let t = at.index_or_none(key(x.schema, x.parent))
+        if t == NONE { continue }
+        n.by_name.push_entry(std.text.lower(x.name), n.tables.len())
+        n.tables.push(Table { schema: "", name: x.name.clone(), is_view: n.tables[t].is_view, first: n.tables[t].first, count: n.tables[t].count })
+    }
     let last = ""
     for r in links {
         let (from, to) = (at.index_or_none(key(r[1], r[2])), at.index_or_none(key(r[4], r[5])))
@@ -80,6 +89,9 @@ pub fn build(items: Vec<bmsql.schema.Item>, keys: Vec<Vec<str>>, links: Vec<Vec<
 
 priv fn std.Map.index_or_none(m: Map<str, u64>, k: str) -> u64 { if m.lookup_str(k) is .Some(i) { i } else { NONE } }
 
+/// The schema that a query names, in lower case. The one of the database has no name in the tables.
+pub fn Names.schema(n: Names, typed: str) -> str { let x = std.text.lower(typed); if n.own.len() > 0 && x == std.text.lower(n.own) { "" } else { x } }
+
 /// Position of a column of a table, with that exact name.
 priv fn Names.column(n: Names, table: u64, name: str) -> Option<u64> {
     let t = n.tables[table]
@@ -90,7 +102,7 @@ priv fn Names.column(n: Names, table: u64, name: str) -> Option<u64> {
 /// The table that a query names. Without its schema, the usual one goes first; if several others have it, there is no way to know.
 pub fn Names.find(n: Names, engine: bmsql.sql.Engine, schema: str, name: str) -> Option<u64> {
     let .Some(all) = n.by_name.get_view_str(std.text.lower(name)) else { return .None }
-    let wanted = std.text.lower(if schema.len() > 0 { schema } else { bmsql.catalog.default_schema(engine) })
+    let wanted = if schema.len() > 0 { n.schema(schema) } else { bmsql.catalog.default_schema(engine) }
     let found = NONE
     let others: u64 = 0
     for i in all {

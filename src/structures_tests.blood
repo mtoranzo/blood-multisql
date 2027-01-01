@@ -1,0 +1,41 @@
+namespace bmsql.window
+
+/// Two schemas of Oracle, where only the first one has a package.
+priv fn two_schemas(whole: bool) -> State {
+    let s = State { dir: "cfg", cfg: bmsql.config.blank(.En) }
+    for _ in 0..FIELDS { s.fields.push(ui.TextField {}) }
+    for k in ["a", "b"] { s.structures.push(Structure { server: 1, db: k.clone(), name: k.clone(), engine: .Oracle }) }
+    s.reference = 0
+    s.compared = 1
+    let rows: Vec<Vec<str>> = [["G", "", "", "P", "CREATE PACKAGE P", ""]]
+    s.take_reading(bmsql.worker.Reading { batch: s.batch, server: 1, db: "a", structure: bmsql.definition.Structure { objects: bmsql.definition.assemble(move rows, .Oracle) } })
+    s.take_reading(bmsql.worker.Reading { batch: s.batch, server: 1, db: "b", structure: bmsql.definition.Structure { whole } })
+    s
+}
+
+test "what isn't seen in a schema isn't said to be missing" {
+    let s = two_schemas(true)
+    assert s.structures[1].outcome.count(.Missing) == 1 && s.compared_name(1) == "b: 1 difference"
+    let t = two_schemas(false)
+    assert t.structures[1].outcome.count(.Unknown) == 1 && !t.structures[1].whole && t.compared_name(1) == "b: no visible differences, 1 not compared"
+}
+
+test "the types to choose from are those of the engine" {
+    let s = two_schemas(true)
+    assert s.object_kinds().len() == 9 && s.object_kinds().contains(.Package)
+    s.structures[0].engine = .Postgres
+    assert s.object_kinds().len() == 5 && !s.object_kinds().contains(.Sequence)
+}
+
+test "each server keeps its own reading of the same database" {
+    let s = State { dir: "cfg", cfg: bmsql.config.blank(.En) }
+    for _ in 0..FIELDS { s.fields.push(ui.TextField {}) }
+    for k in 1..=2u64 { s.structures.push(Structure { server: k, db: "a", name: "server-$k.a", engine: .Oracle }) }
+    s.reference = 0
+    s.compared = 1
+    // The second one answers first, and its user sees less.
+    s.take_reading(bmsql.worker.Reading { batch: s.batch, server: 2, db: "a", structure: bmsql.definition.Structure { whole: false } })
+    assert !s.structures[0].done && s.structures[1].done && !s.structures[1].whole
+    s.take_reading(bmsql.worker.Reading { batch: s.batch, server: 1, db: "a" })
+    assert s.structures[0].done && s.structures[0].whole
+}

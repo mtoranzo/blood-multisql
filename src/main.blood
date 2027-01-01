@@ -1,10 +1,11 @@
 /// Blood MultiSQL: explores databases, runs SQL scripts on many of them at once, validating first, and compares their structures.
 namespace bmsql
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, bmsql.odbc.Api, bmsql.credentials.Api, bmsql.system.Api, ui.WindowHost } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, bmsql.odbc.Api, bmsql.credentials.Api, bmsql.system.Api, bmsql.driver.Api, bmsql.driver.Windows, ui.WindowHost } {
     let lang = bmsql.system.language()
     let s = bmsql.window.open(bmsql.config.folder(), bmsql.config.history_folder(), lang)
     let desk = bmsql.worker.Desk.new(lang)
+    let temp = bmsql.driver.temporary()
     let output: u8 = 0
     scope {
         let t = fork { bmsql.worker.serve(desk, false) }
@@ -13,6 +14,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
         let t4 = fork { bmsql.reader.serve(desk.queries) }
         let t5 = fork { bmsql.worker.serve_looks(desk) }
         let t6 = fork { bmsql.worker.serve_looks(desk) }
+        let t7 = fork { bmsql.driver.serve(desk.installer, temp) }
         bmsql.system.watch_menu_key()
         let r = ui.app.Runner.open<ui.app.Main, bmsql.window.Msg>()
         let alive = true
@@ -45,6 +47,8 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
         std.tasks.Task.join_ok(move t4)
         std.tasks.Task.join_ok(move t5)
         std.tasks.Task.join_ok(move t6)
+        // What Windows is installing ends first, because its files are deleted afterwards.
+        std.tasks.Task.join_ok(move t7)
         bmsql.window.close_down(mut s, desk)
     }
     bmsql.worker.Desk.close(move desk)
@@ -52,5 +56,8 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Ta
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, bmsql.odbc.Api, bmsql.credentials.Api, ui.WindowHost, bmsql.system.Api, std.tasks.Tasks = std.tasks.PoolTasks } { run() }
+    provide { std.sys.Host, bmsql.odbc.Api, bmsql.credentials.Api, ui.WindowHost, bmsql.system.Api, bmsql.driver.Api, bmsql.driver.Windows.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Started by itself as administrator, it installs a driver and does nothing else.
+        bmsql.driver.job() ?? run()
+    }
 }

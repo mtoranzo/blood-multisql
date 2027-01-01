@@ -1,5 +1,6 @@
 /// Runs the queries of a tab inside a transaction that is always rolled back.
 /// `bmsql.sql.refusal` tells the user what isn't sent; this is what guarantees it. PostgreSQL and MySQL refuse to write in a read-only transaction.
+/// Oracle refuses it too, except for what a function commits apart, in a transaction of its own: that can only be told, if the user may see how many times its session committed.
 /// SQL Server has none, so a mark is made inside the transaction: if it is still there after the ROLLBACK, something committed it.
 namespace bmsql.querier
 
@@ -16,7 +17,10 @@ pub struct Ending { pub ms: u64 = 0, pub piece: u64 = NONE, pub error: str = "",
 
 /// What a run of a tab that can change data left. `until` is when it goes back by itself, on the clock of `std.perf.now_ns`.
 /// `risk` is the word that asks for a look before committing; empty if there is none.
-pub struct Change { pub state: bmsql.transaction.State, pub count: bmsql.sql.Count = .Nothing, pub risk: str = "", pub until: u64 = 0, pub structure: bool = false }
+pub struct Change { pub state: bmsql.transaction.State, pub count: bmsql.sql.Count = .Nothing, pub risk: str = "", pub until: u64 = 0, pub structure: bool = false, pub apart: Apart = .Nothing }
+
+/// What a function, a procedure or a trigger of Oracle committed in a transaction of its own, which rolling back doesn't undo. `Unseen`: the user can't know.
+@derive(Copy, Eq) pub enum Apart { Nothing, Something, Unseen }
 
 pub const NONE: u64 = 999999
 
@@ -31,7 +35,7 @@ pub const CHECK_S: u64 = 10
 @derive(Copy, Eq) enum Verdict { Clean, Committed, Lost }
 
 /// The query has more options: PostgreSQL doesn't hand over the rows that nobody will see, and MySQL runs one statement at a time.
-fn tuned(conn_str: str, engine: bmsql.sql.Engine) -> str { match engine { .SqlServer => conn_str.clone(), .Postgres => "$conn_str;UseDeclareFetch=1;Fetch=500", .MySql => conn_str.replace("MULTI_STATEMENTS=1", "MULTI_STATEMENTS=0") } }
+fn tuned(conn_str: str, engine: bmsql.sql.Engine) -> str { match engine { .SqlServer => conn_str.clone(), .Postgres => "$conn_str;UseDeclareFetch=1;Fetch=500", .MySql => conn_str.replace("MULTI_STATEMENTS=1", "MULTI_STATEMENTS=0"), .Oracle => conn_str.clone() } }
 
 priv fn open(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> bmsql.odbc.Conn needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let c = bmsql.odbc.Conn.open(tuned(q.conn_str, q.engine))?
@@ -40,24 +44,33 @@ priv fn open(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> bmsql.
             .SqlServer => {}
             .Postgres => { let _ = c.run("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", active)? }
             .MySql => { let _ = c.run("SET SESSION TRANSACTION READ ONLY", active)? }
+            // Here each transaction says it: `start`.
+            .Oracle => {}
         }
         c.begin()?
     } catch { e => { c.close(); fail e } }
     c
 }
 
-/// Opens the transaction and leaves the mark in it.
-priv fn start(c: bmsql.odbc.Conn, q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+/// Opens the transaction and leaves the mark in it. In Oracle the mark is the transaction itself, and this returns how it is recognized.
+priv fn start(c: bmsql.odbc.Conn, q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     match q.engine {
         .SqlServer => { let _ = c.run("CREATE TABLE #bmsql_mark (x int)", active)? }
         // The value of a setting goes back with a ROLLBACK, and stays with a COMMIT.
         .Postgres => { let _ = c.run("SET TRANSACTION READ ONLY", active)?; let _ = c.scalar("SELECT set_config('bmsql.mark', 'on', false)", active)? }
         .MySql => { let _ = c.run("SET SESSION sql_select_limit = ${q.limit + 1}", active)?; let _ = c.run("SAVEPOINT bmsql_mark", active)? }
+        .Oracle => { let _ = c.run("SET TRANSACTION READ ONLY", active)?; return oracle_mark(c, active)? }
     }
+    ""
+}
+
+/// The transaction and, if the user may see them, the commits of the session.
+fn oracle_mark(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    try { c.scalar(bmsql.runner.M_ORACLE, active)? } catch { bmsql.odbc.Error.Sql { .. } => c.scalar(bmsql.runner.M_ORACLE_ALONE, active)? }
 }
 
 /// Rolls back, and checks that nothing had been committed before.
-priv fn finish(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, failed: bool, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Verdict needs { bmsql.odbc.Api } {
+priv fn finish(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, mark: str, failed: bool, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Verdict needs { bmsql.odbc.Api } {
     let k = c
     // The user can no longer cancel it, but it doesn't wait forever.
     k.job = 0
@@ -66,8 +79,9 @@ priv fn finish(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, failed: bool, activ
     // An error may have rolled back the transaction by itself, and then the mark isn't there either.
     if engine == .MySql && !failed { survived = try { let _ = k.run("RELEASE SAVEPOINT bmsql_mark", active)?; false } catch { bmsql.odbc.Error.Sql { .. } => true } }
     try {
+        if engine == .Oracle { survived = oracle_mark(k, active)? != mark }
         k.rollback()?
-        let left = k.scalar(match engine { .SqlServer => "SELECT CASE WHEN OBJECT_ID('tempdb..#bmsql_mark') IS NULL THEN '' ELSE 'on' END", .Postgres => "SELECT current_setting('bmsql.mark')", .MySql => "SELECT ''" }, active)?
+        let left = k.scalar(match engine { .SqlServer => "SELECT CASE WHEN OBJECT_ID('tempdb..#bmsql_mark') IS NULL THEN '' ELSE 'on' END", .Postgres => "SELECT current_setting('bmsql.mark')", .MySql => "SELECT ''", .Oracle => "SELECT 'off' FROM dual" }, active)?
         k.rollback()?
         if survived || left == "on" { Verdict.Committed } else { Verdict.Clean }
     } catch { bmsql.odbc.Error.Sql { .. } => .Lost }
@@ -78,10 +92,32 @@ priv struct Sum { results: u64 = 0, bytes: u64 = 0, crowded: bool = false }
 
 /// Sends a query, and hands over what it returns.
 priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut sum: Sum, tell: (move Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let p = q.pieces[i]
+    let real = q.real && q.engine == .Oracle && bmsql.sql.has_plan(p, .Oracle)
+    // Describing something else could run it.
+    if q.engine == .Oracle && bmsql.sql.refusal(p, .Oracle) is .None {
+        let columns = bmsql.readable.describe(c, p.sql, active)
+        if bmsql.readable.rewritten(p.sql, columns) is .Some(sql) {
+            // The plan has to be the one of the query as it was written, not of the one that converts its values.
+            if real { tell(Part { piece: i, ms: 0, messages: [bmsql.planner.unshown(lang)], plans: bmsql.planner.measure_apart(c, p, active, lang)? }); return }
+            try { deliver(c, q, i, sql, columns, lang, active, mut sum, tell)?; return } catch { bmsql.odbc.Error.Sql { msg, line, denied, state, code } => {
+                // It was stopped. Any other error is told by the query as it was written.
+                if code == CANCELED { fail bmsql.odbc.Error.Sql { msg, line, denied, state, code } }
+            } }
+        }
+    }
+    deliver(c, q, i, if q.real { bmsql.sql.measure_sql(p, q.engine) } else { p.sql.clone() }, [], lang, active, mut sum, tell)?
+    if real { tell(Part { piece: i, ms: 0, plans: bmsql.planner.measured_last(c, p, active, lang)? }) }
+}
+
+/// ORA-01013.
+const CANCELED: i64 = 1013
+
+priv fn deliver(c: bmsql.odbc.Conn, q: Asked, i: u64, sql: str, columns: Vec<bmsql.readable.Column>, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut sum: Sum, tell: (move Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let t = std.perf.now_ns()
     let p = q.pieces[i]
-    let sql = if q.real { bmsql.sql.measure_sql(p, q.engine) } else { p.sql.clone() }
-    let reach = bmsql.odbc.Reach { rows: q.limit, cell: MOST_CELL, bytes: std.num.max(MOST_BYTES, sum.bytes) - sum.bytes }
+    // Oracle only counts the rows that are read.
+    let reach = bmsql.odbc.Reach { rows: q.limit, cell: MOST_CELL, bytes: std.num.max(MOST_BYTES, sum.bytes) - sum.bytes, drain: q.real && q.engine == .Oracle }
     c.send(sql, active, reach) { move got => {
         let ms = (std.perf.now_ns() - t) / 1_000_000
         match move got {
@@ -91,7 +127,9 @@ priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active
                 sum.results += 1
                 for r in x.rows { for v in r { sum.bytes += v.len() + bmsql.odbc.CELL_COST } }
                 let whole = !x.truncated
-                tell(Part { piece: i, ms, table: .Some(move x) })
+                let shown = move x
+                bmsql.readable.name(mut shown, columns)
+                tell(Part { piece: i, ms, table: .Some(move shown) })
                 // What nobody will see isn't read: with a single result there is nothing after it, except for its plan.
                 whole || !p.single || q.real
             }
@@ -107,12 +145,13 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
     let t0 = std.perf.now_ns()
     let e = Ending {}
     let ready = false
+    let mark = ""
     let c: bmsql.odbc.Conn = try {
         let k: Option<bmsql.odbc.Conn> = .None
         if before is .Some(kept) {
             let old = kept
             old.job = q.job
-            try { start(old, q, active)?; ready = true; k = .Some(old) } catch { bmsql.odbc.Error.Sql { .. } => old.close() }
+            try { mark = start(old, q, active)?; ready = true; k = .Some(old) } catch { bmsql.odbc.Error.Sql { .. } => old.close() }
         }
         k ?? open(q, active)?
     } catch { bmsql.odbc.Error.Sql { msg, .. } => {
@@ -126,9 +165,10 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
     let sum = Sum {}
     e.piece = 0
     try {
-        if !ready { start(c, q, active)? }
+        if !ready { mark = start(c, q, active)? }
         // It would go on for the following runs, so this connection isn't kept.
         if q.real && q.engine == .SqlServer { keep = false; let _ = c.run("SET STATISTICS XML ON", active)? }
+        if q.real && q.engine == .Oracle { keep = false; bmsql.planner.may_measure(c, active, lang)?; bmsql.planner.start_measuring(c, active)? }
         for i in 0..q.pieces.len() {
             if sum.crowded { break }
             let p = q.pieces[i]
@@ -150,7 +190,7 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
         }
     } }
     e.crowded = sum.crowded
-    let v = finish(c, q.engine, e.error.len() > 0 || e.stopped, active)
+    let v = finish(c, q.engine, mark, e.error.len() > 0 || e.stopped, active)
     e.ms = (std.perf.now_ns() - t0) / 1_000_000
     e.unsure = v == .Committed
     if v == .Lost && !e.stopped {

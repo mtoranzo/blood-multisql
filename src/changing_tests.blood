@@ -75,3 +75,30 @@ test "a COMMIT may come from code that isn't seen" {
     for x in ["SELECT 1", "UPDATE t SET a = 1", "CREATE PROCEDURE p AS EXEC q"] { assert !runs_code(one(x), .SqlServer) }
     for x in ["CALL p()", "DO $$$$ BEGIN END $$$$"] { assert runs_code(one(x), .Postgres) }
 }
+
+test "Oracle: what commits by itself, SQL*Plus and the transaction aren't sent" {
+    for x in ["CREATE TABLE t (a INT)", "-- x\nTRUNCATE TABLE t", "GRANT SELECT ON t TO u", "ALTER SYSTEM FLUSH SHARED_POOL", "ALTER SESSION ENABLE PARALLEL DML", "BEGIN EXECUTE IMMEDIATE 'DROP TABLE t'; END;", "BEGIN EXECUTE IMMEDIATE q'[CREATE TABLE ]' || n; END;", "BEGIN DBMS_UTILITY.EXEC_DDL_STATEMENT('DROP TABLE t'); END;", "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''DROP TABLE t''; END;'; END;"] { assert why(x, .Oracle) == .Some(Bar.Instant) }
+    for x in ["COMMIT", "ROLLBACK", "ROLLBACK TO a", "SAVEPOINT a", "SET TRANSACTION READ ONLY", "BEGIN UPDATE t SET a = 1; COMMIT; END;", "BEGIN EXECUTE IMMEDIATE 'COMMIT'; END;"] { assert why(x, .Oracle) == .Some(Bar.Transaction) }
+    assert why("DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN NULL; END;", .Oracle) == .Some(Bar.Alone)
+    for x in ["SET SERVEROUTPUT ON", "@other.sql", "EXEC p", "PROMPT hello"] { assert why(x, .Oracle) == .Some(Bar.Plus) }
+    assert why("UPDATE t SET a = &value", .Oracle) == .Some(Bar.Variable) && why("UPDATE t SET a = 'R&D'", .Oracle) is .None
+    for x in ["ALTER SESSION SET CURRENT_SCHEMA = other", "ALTER SESSION SET CONTAINER = other"] { assert why(x, .Oracle) == .Some(Bar.Moves) }
+    assert why("SET ROLE a", .Oracle) == .Some(Bar.Unsure)
+    if barred(Piece { sql: "BEGIN\n  p;\n  COMMIT;\nEND;", start: 0, end: 0, line: 4 }, .Oracle) is .Some(b) { assert b.line == 6 && b.word == "COMMIT" } else { assert false }
+}
+
+test "Oracle: data and blocks are sent" {
+    for x in ["UPDATE t SET a = 1", "INSERT INTO t (commit_date) VALUES (1)", "MERGE INTO t USING s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET b = 1", "CALL p(1)", "BEGIN SAVEPOINT a; p; ROLLBACK TO a; END;", "BEGIN EXECUTE IMMEDIATE 'UPDATE t SET a = 1 WHERE b = 2'; END;", "BEGIN EXECUTE IMMEDIATE x; END;", "BEGIN EXECUTE IMMEDIATE 'CR' || x; END;", "SELECT 1 FROM dual", "LOCK TABLE t IN EXCLUSIVE MODE", "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", "SET CONSTRAINTS ALL DEFERRED", "SELECT 'COMMIT' FROM dual -- COMMIT"] { assert why(x, .Oracle) is .None }
+}
+
+test "Oracle: a change to a whole table is seen inside a block, and never mistaken for the one of a MERGE" {
+    for x in [("UPDATE t SET a = 1", "UPDATE"), ("DELETE FROM t", "DELETE"), ("DELETE t", "DELETE"), ("BEGIN IF x = 1 THEN UPDATE t SET a = 1; END IF; END;", "UPDATE"), ("BEGIN EXECUTE IMMEDIATE 'DELETE FROM t'; END;", "DELETE")] { assert risk(one(x.0), .Oracle) == x.1 }
+    for x in ["UPDATE t SET a = 1 WHERE b = 2", "MERGE INTO t USING s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET b = 1", "SELECT a FROM t FOR UPDATE", "BEGIN DELETE FROM t WHERE a = 1; END;", "BEGIN EXECUTE IMMEDIATE 'DELETE FROM t ' || x; END;", "BEGIN l.DELETE; END;"] { assert risk(one(x), .Oracle) == "" }
+}
+
+test "Oracle: the rows of a block aren't known, whatever its driver says" {
+    assert count_of(one("BEGIN UPDATE t SET a = 1; END;"), .Oracle, [1], []) == .Silent && count_of(one("CALL p()"), .Oracle, [0], []) == .Silent
+    assert count_of(one("UPDATE t SET a = 1"), .Oracle, [7], []) == .Exact(7) && count_of(one("DELETE FROM t WHERE a = 1"), .Oracle, [0], []) == .Exact(0)
+    assert runs_code(one("DECLARE x INT; BEGIN NULL; END;"), .Oracle) && !runs_code(one("UPDATE t SET a = 1"), .Oracle)
+    assert changes_structure("BEGIN p; END;", .Oracle) && !changes_structure("INSERT INTO t SELECT 1 FROM dual", .Oracle)
+}

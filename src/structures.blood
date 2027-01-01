@@ -23,10 +23,20 @@ fn compare_heights(height: f32) -> (f32, f32) {
 fn objects_height(height: f32) -> f32 { compare_heights(height).0 - 29.0 }
 fn sides_height(height: f32) -> f32 { compare_heights(height).1 - 65.0 }
 
+/// Types that are compared. Those of `ORACLE_KINDS` only exist there.
 const OBJECT_KINDS: [bmsql.schema.Kind; 5] = [.Table, .View, .Procedure, .Function, .Trigger]
+const ORACLE_KINDS: [bmsql.schema.Kind; 4] = [.Package, .Type, .Sequence, .Synonym]
+
+/// Types to choose from, according to the engine of the reference.
+fn State.object_kinds(s: State) -> Vec<bmsql.schema.Kind> {
+    let v: Vec<bmsql.schema.Kind> = []
+    for k in OBJECT_KINDS { v.push(k) }
+    if s.reference < s.structures.len() { if s.structures[s.reference].engine == .Oracle { for k in ORACLE_KINDS { v.push(k) } } }
+    v
+}
 
 priv fn kind_name(k: Option<bmsql.schema.Kind>, lang: bmsql.lang.Lang) -> str {
-    if k is .Some(x) { match x { .Table => lang.tr("Tables", "Tablas"), .View => lang.tr("Views", "Vistas"), .Procedure => lang.tr("Procedures", "Procedimientos"), .Function => lang.tr("Functions", "Funciones"), _ => "Triggers" } } else { lang.tr("All types", "Todos los tipos") }
+    if k is .Some(x) { match x { .Table => lang.tr("Tables", "Tablas"), .View => lang.tr("Views", "Vistas"), .Procedure => lang.tr("Procedures", "Procedimientos"), .Function => lang.tr("Functions", "Funciones"), .Package => lang.tr("Packages", "Paquetes"), .Type => lang.tr("Types", "Tipos"), .Sequence => lang.tr("Sequences", "Secuencias"), .Synonym => lang.tr("Synonyms", "Sinónimos"), _ => "Triggers" } } else { lang.tr("All types", "Todos los tipos") }
 }
 
 /// Database and how it compares with the reference, for the drop-down.
@@ -88,13 +98,15 @@ priv fn compare_structures(s: State, t: Theme, mut v: ui.View<Msg>, u: f32, heig
     let export = t.lang.tr("Export…", "Exportar…")
     let clear = t.lang.tr("Clear", "Limpiar")
     let buttons = button_width(mut v, copy) + button_width(mut v, export) + button_width(mut v, clear) - 23.0 * 3.0 + 32.0
-    let each = (u - REFERENCE_LABEL_W * 2.0 - 16.0 - buttons) / 2.0
+    let both = u - REFERENCE_LABEL_W * 2.0 - 16.0 - buttons
+    // The second one also says how many differences there are.
+    let reference = both * 0.38
     v.row("dbs", ui.Box { h: fixed(COMPARE_BAR), align: .Center, style: sides }) { mut v =>
         cell(mut v, "a", t.lang.tr("Reference:", "Referencia:"), REFERENCE_LABEL_W, t.ink, ui.FACE_REGULAR, false)
-        database_picker(mut v, s, t, "ref", t.lang.tr("Reference", "Referencia"), .Reference, each)
+        database_picker(mut v, s, t, "ref", t.lang.tr("Reference", "Referencia"), .Reference, reference)
         v.spacer("s", fixed(16.0), fixed(1.0))
         cell(mut v, "b", t.lang.tr("Compare with:", "Comparar con:"), REFERENCE_LABEL_W, t.ink, ui.FACE_REGULAR, false)
-        database_picker(mut v, s, t, "other", t.lang.tr("Compare with", "Comparar con"), .Compared, each)
+        database_picker(mut v, s, t, "other", t.lang.tr("Compare with", "Comparar con"), .Compared, both - reference)
         v.space()
         v.row("buttons", ui.Box { w: .Hug, h: fixed(30.0), gap: 8.0 }) { mut v =>
             button(mut v, t, "copy_text", copy, "", .Plain, ready, .CompareCopy)
@@ -119,6 +131,8 @@ priv fn compare_structures(s: State, t: Theme, mut v: ui.View<Msg>, u: f32, heig
     v.col("result", ui.Box { h: fixed(list + below + GAP), gap: GAP, style: sides }) { mut v =>
         if reason.len() > 0 {
             panel(mut v, t, "none", u, list + below + GAP) { mut v => empty_state(mut v, t, reason, u) }
+        } else if s.structures[s.compared].outcome.pairs.len() == 0 && !s.structures[s.compared].outcome.whole {
+            panel(mut v, t, "seen", u, list + below + GAP) { mut v => empty_state(mut v, t, "${t.lang.tr("There are no differences in what could be read.", "No hay diferencias en lo que se pudo leer.")} ${bmsql.compare.unseen(t.lang)}", u) }
         } else if s.structures[s.compared].outcome.pairs.len() == 0 {
             panel(mut v, t, "same", u, list + below + GAP) { mut v =>
                 v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
@@ -185,7 +199,7 @@ priv fn objects(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, height: f32) {
                 let x = p.object(a.objects, b.objects)
                 let selected = k == s.object
                 let (symbol, c) = if p.what == .Unknown { ("?", t.dim) } else { sign(t, match p.what { .Missing => .Removed, .Extra => .Added, _ => .Changed }) }
-                let absent = t.lang.tr("doesn't exist", "no existe")
+                let absent = if p.what == .Unknown { t.lang.tr("not seen", "no se ve") } else { t.lang.tr("doesn't exist", "no existe") }
                 let st = v.style(ui.Style { bg: .Some(if selected { t.sel } else { t.pane }), hover_bg: .Some(if selected { t.sel } else { t.hov }) })
                 v.row_ix(i, ui.Box { h: fixed(OBJECT_ROW), align: .Center, style: st }) { mut v =>
                     v.on_click(.ObjectSelect(k))
@@ -209,7 +223,7 @@ priv fn side_by_side(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, height: f3
     let x = p.object(a.objects, b.objects)
     let n = s.sides.blocks.len()
     strip(mut v, t, "title", 36.0) { mut v =>
-        let note = if s.sides.crude { t.lang.tr("Too many changes to match every line.", "Hay demasiados cambios para emparejar todas las líneas.") } else if p.what == .Different { "" } else { p.what.title(b.name, t.lang) }
+        let note = if s.sides.crude { t.lang.tr("Too many changes to match every line.", "Hay demasiados cambios para emparejar todas las líneas.") } else if p.what == .Different { "" } else if p.what == .Unknown && b.engine == .Oracle { p.reason(a.objects, b.objects, (a.name.clone(), b.name.clone()), t.lang) } else { p.what.title(b.name, t.lang) }
         cell(mut v, "n", "${x.kind.name(t.lang)} ${x.full_name()}${if note.len() > 0 { " · $note" } else { "" }}", w - 290.0, t.ink, ui.FACE_SEMIBOLD, false)
         v.space()
         if n > 0 { text(mut v, "c", t.lang.tr("Difference ${s.block + 1} of $n", "Diferencia ${s.block + 1} de $n"), t.dim); v.describe_live_polite() }
@@ -234,17 +248,17 @@ priv fn side_by_side(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, height: f3
         v.row_ix(i, ui.Box { h: fixed(SIDE_ROW) }) { mut v =>
             let l = if i < s.sides.lines.len() { s.sides.lines[i] } else { bmsql.compare.Line { left: .None, right: .None } }
             let current = i >= now.0 && i < now.1
-            half_line(mut v, t, "a", s.sides.left, l.left, l.mark, current, if i > 0 || s.sides.left.len() > 0 { "" } else { absence(t, p.a, a.name) }, half, cw, skip, fit)
+            half_line(mut v, t, "a", s.sides.left, l.left, l.mark, current, if i > 0 || s.sides.left.len() > 0 { "" } else { absence(t, p.a, a.name, p.what) }, half, cw, skip, fit)
             edge(mut v, t, "e", SIDE_ROW)
-            half_line(mut v, t, "b", s.sides.right, l.right, l.mark, current, if i > 0 || s.sides.right.len() > 0 { "" } else { absence(t, p.b, b.name) }, half, cw, skip, fit)
+            half_line(mut v, t, "b", s.sides.right, l.right, l.mark, current, if i > 0 || s.sides.right.len() > 0 { "" } else { absence(t, p.b, b.name, p.what) }, half, cw, skip, fit)
         }
     }
     if overflows { hbar(mut v, t, s, R_SIDES, (s.sides.longest + 2).to_f32() * cw + w - place, w) }
 }
 
 /// Why one of the sides has no SQL.
-priv fn absence(t: Theme, x: Option<u64>, db: str) -> str {
-    if x is .None { t.lang.tr("It doesn't exist in $db.", "No existe en $db.") } else { t.lang.tr("Definition not available: it's encrypted or you don't have permission to see it.", "Definición no disponible: está cifrada o no tenés permiso para verla.") }
+priv fn absence(t: Theme, x: Option<u64>, db: str, what: bmsql.compare.What) -> str {
+    if x is .None && what == .Unknown { t.lang.tr("It isn't seen in $db.", "No se ve en $db.") } else if x is .None { t.lang.tr("It doesn't exist in $db.", "No existe en $db.") } else { t.lang.tr("Definition not available: it's encrypted or you don't have permission to see it.", "Definición no disponible: está cifrada o no tenés permiso para verla.") }
 }
 
 priv fn half_line(mut v: ui.View<Msg>, t: Theme, key: str, lines: Vec<Vec<bmsql.sql.Span>>, at: Option<u64>, m: bmsql.compare.Mark, current: bool, empty_text: str, w: f32, cw: f32, skip: u64, fit: u64) {

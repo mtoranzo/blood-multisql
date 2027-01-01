@@ -4,7 +4,10 @@ namespace bmsql.explore
 pub const NONE: u64 = bmsql.runner.NONE
 
 /// Folders of a database, in the order they are shown.
-pub const FOLDERS: [bmsql.schema.Kind; 5] = [.Table, .View, .Procedure, .Function, .Trigger]
+pub const FOLDERS: [bmsql.schema.Kind; 9] = [.Table, .View, .Procedure, .Function, .Trigger, .Package, .Type, .Sequence, .Synonym]
+
+/// Not every engine has them all: these only take a place if there are any.
+pub fn optional(k: bmsql.schema.Kind) -> bool { !(k == .Table || k == .View || k == .Procedure || k == .Function) }
 
 /// Without a backup for longer than this, it is pointed out.
 pub const BACKUP_HOURS: u64 = 48
@@ -24,7 +27,7 @@ pub struct Place {
     pub error: str = ""
     pub ticket: u64 = 0
     pub open: bool = false
-    pub folders: Vec<bool> = [true, false, false, false, false]
+    pub folders: Vec<bool> = [true, false, false, false, false, false, false, false, false]
     pub absent: bool = false
 }
 
@@ -135,7 +138,7 @@ pub fn rows(hosts: Vec<Host>, scopes: Vec<Scope>, grouped: bool, search: str, by
         if h.places.len() == 0 && (h.ticket != 0 || h.error.len() > 0) { out.push(.Note { host, db: NONE }) }
         for db in shown(h, sc.names, by_size) {
             let p = h.places[db]
-            let objects: Vec<Vec<u64>> = [[], [], [], [], []]
+            let objects: Vec<Vec<u64>> = [[], [], [], [], [], [], [], [], []]
             let found = false
             if p.open || f.len() > 0 { if p.contents is .Some(c) {
                 for i in if by_size { p.by_size } else { p.by_name } {
@@ -150,8 +153,7 @@ pub fn rows(hosts: Vec<Host>, scopes: Vec<Scope>, grouped: bool, search: str, by
             if p.contents is .None { out.push(.Note { host, db }); continue }
             for folder in 0..FOLDERS.len() {
                 let count = objects[folder].len()
-                // Not every engine has them all: triggers only take a place if there are any.
-                if count == 0 && (f.len() > 0 || FOLDERS[folder] == .Trigger) { continue }
+                if count == 0 && (f.len() > 0 || optional(FOLDERS[folder])) { continue }
                 out.push(.Folder { host, db, folder, count })
                 if p.folders[folder] || f.len() > 0 { for entry in objects[folder] { out.push(.Object { host, db, entry }) } }
             }
@@ -192,16 +194,16 @@ pub fn entry(p: Place, x: Item) -> Option<u64> {
 /// The backup is old, or there is none. What isn't known isn't a warning.
 pub fn stale(b: bmsql.catalog.Backup) -> bool { match b { .Never => true, .Ago { hours } => hours > BACKUP_HOURS, .Unknown => false } }
 
-/// Databases, KB they take and how many have no recent backup, which is only known on some engines.
-pub fn totals(h: Host) -> (u64, u64, Option<u64>) {
+/// Databases, KB they take, if it is known of any, and how many have no recent backup, which is only known on some engines.
+pub fn totals(h: Host) -> (u64, Option<u64>, Option<u64>) {
     let n: u64 = 0
-    let kb: u64 = 0
+    let kb: Option<u64> = .None
     let old: u64 = 0
     let known = false
     for p in h.places {
         if p.absent { continue }
         n += 1
-        kb += p.kb ?? 0
+        if p.kb is .Some(x) { kb = .Some((kb ?? 0) + x) }
         if stale(p.backup) { old += 1 }
         if p.backup != .Unknown { known = true }
     }

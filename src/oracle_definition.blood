@@ -1,0 +1,432 @@
+/// SQL of the objects of Oracle, put together from what its dictionary says. `DBMS_METADATA` isn't used: it writes the storage of the server along with it, takes seconds and isn't in every installation.
+/// The expressions are LONG, which can't be joined to anything inside a query: that is why it is written here and not there.
+namespace bmsql.definition
+
+/// The same queries give one object or all of them: `= @NAME` is its name, or nothing. The first cell is always the name of the object.
+const O_TABLE: str = "SELECT t.table_name, t.temporary, t.duration, CASE WHEN t.partitioned = 'YES' OR t.iot_type IS NOT NULL OR t.cluster_name IS NOT NULL OR t.nested = 'YES' OR EXISTS (SELECT 1 FROM all_external_tables e WHERE e.owner = t.owner AND e.table_name = t.table_name) THEN 'P' ELSE ' ' END FROM all_tables t WHERE t.owner = @CUR AND t.table_name = @NAME"
+const O_COLUMNS: str = "SELECT c.table_name, c.column_name, @TYPE, c.nullable, c.virtual_column, c.default_on_null, c.hidden_column FROM all_tab_cols c WHERE c.owner = @CUR AND c.table_name = @NAME AND c.user_generated = 'YES' ORDER BY c.table_name, c.internal_column_id"
+const O_IDENTITIES: str = "SELECT i.table_name, i.column_name, i.generation_type, COALESCE(i.identity_options, ' ') FROM all_tab_identity_cols i WHERE i.owner = @CUR AND i.table_name = @NAME"
+/// A LONG takes a trip to the server for each row, so only the ones that have something are asked for.
+const O_DEFAULTS: str = "SELECT c.table_name, c.column_name, c.data_default FROM all_tab_cols c WHERE c.owner = @CUR AND c.table_name = @NAME AND c.user_generated = 'YES' AND c.default_length > 0"
+/// The newest versions also have it as a text, which comes many rows in each trip. The long ones come cut.
+const O_DEFAULT_TEXTS: str = "SELECT c.table_name, c.column_name, c.data_default_vc FROM all_tab_cols c WHERE c.owner = @CUR AND c.table_name = @NAME AND c.user_generated = 'YES' AND c.default_length BETWEEN 1 AND 1000"
+/// A NOT NULL is another condition. The ones that don't fit in `search_condition_vc` come cut, and are asked for in `O_CONDITIONS`.
+const O_KEYS: str = "SELECT k.table_name, k.constraint_name, k.constraint_type, k.generated, CASE WHEN k.status = 'DISABLED' THEN 'DISABLED' WHEN k.validated = 'NOT VALIDATED' THEN 'NOVALIDATE' ELSE 'ENABLED' END, k.deferrable, k.deferred, COALESCE(k.delete_rule, ' '), k.owner, COALESCE(k.r_owner, ' '), COALESCE(k.r_constraint_name, ' '), k.search_condition_vc FROM all_constraints k WHERE k.owner = @CUR AND k.table_name = @NAME AND k.constraint_type IN ('P', 'U', 'R', 'C') ORDER BY k.table_name, k.constraint_name"
+const O_CONDITIONS: str = "SELECT k.table_name, k.constraint_name, k.search_condition FROM all_constraints k WHERE k.owner = @CUR AND k.table_name = @NAME AND k.constraint_type = 'C'"
+const O_KEY_COLUMNS: str = "SELECT x.table_name, x.constraint_name, x.column_name FROM all_cons_columns x WHERE x.owner = @CUR AND x.table_name = @NAME ORDER BY x.table_name, x.constraint_name, x.position"
+/// What the foreign keys refer to, whose names go in place of `@KEYS`.
+const O_OTHERS: str = "SELECT x.owner, x.constraint_name, x.table_name, x.column_name FROM all_cons_columns x WHERE (x.owner, x.constraint_name) IN (@KEYS) ORDER BY x.owner, x.constraint_name, x.position"
+/// Constraints that are asked for at once in `O_OTHERS`.
+const MOST_KEYS: u64 = 500
+const O_COMMENTS: str = "SELECT table_name, ' ', comments FROM all_tab_comments WHERE owner = @CUR AND table_name = @NAME AND comments IS NOT NULL AND comments NOT LIKE 'snapshot table for snapshot %' UNION ALL SELECT table_name, column_name, comments FROM all_col_comments WHERE owner = @CUR AND table_name = @NAME AND comments IS NOT NULL"
+/// Only the newest versions have these.
+const O_NEWEST: str = "SELECT c.table_name, c.column_name, c.vector_info, CASE WHEN c.domain_name IS NOT NULL THEN ' DOMAIN ' || CASE WHEN c.domain_owner <> c.owner THEN c.domain_owner || '.' END || c.domain_name END || CASE WHEN c.reservable_column = 'YES' THEN ' RESERVABLE' END FROM all_tab_cols c WHERE c.owner = @CUR AND c.table_name = @NAME AND (c.data_type = 'VECTOR' OR c.domain_name IS NOT NULL OR c.reservable_column = 'YES')"
+const O_SNAPSHOT: str = "SELECT m.mview_name, m.build_mode, m.refresh_method, m.refresh_mode, m.rewrite_enabled, m.query FROM all_mviews m WHERE m.owner = @CUR AND m.mview_name = @NAME"
+const O_VIEW: str = "SELECT v.view_name, v.text FROM all_views v WHERE v.owner = @CUR AND v.view_name = @NAME"
+const O_CODE: str = "SELECT s.name, s.type, s.text FROM all_source s WHERE s.owner = @CUR AND s.name = @NAME AND s.type IN (@KINDS) ORDER BY s.name, s.type, s.line"
+const O_EXISTS: str = "SELECT 1 FROM all_objects o WHERE o.owner = @CUR AND o.object_name = @NAME AND o.object_type IN (@KINDS)"
+const O_SEQUENCE: str = "SELECT s.sequence_name, TO_CHAR(s.last_number), TO_CHAR(s.increment_by), TO_CHAR(s.min_value), TO_CHAR(s.max_value), TO_CHAR(s.cache_size), s.cycle_flag, s.order_flag FROM all_sequences s WHERE s.sequence_owner = @CUR AND s.sequence_name = @NAME"
+/// Neither do the older versions have these.
+const O_SEQUENCE_MORE: str = "SELECT s.sequence_name, CASE WHEN s.scale_flag = 'Y' THEN CASE WHEN s.extend_flag = 'Y' THEN 'SCALE EXTEND' ELSE 'SCALE' END END, CASE WHEN s.session_flag = 'Y' THEN 'SESSION' END, CASE WHEN s.keep_value = 'Y' THEN 'KEEP' END FROM all_sequences s WHERE s.sequence_owner = @CUR AND s.sequence_name = @NAME AND 'Y' IN (s.scale_flag, s.session_flag, s.keep_value)"
+const O_SYNONYM: str = "SELECT s.synonym_name, CASE WHEN s.table_owner = s.owner THEN ' ' ELSE COALESCE(s.table_owner, ' ') END, s.table_name, COALESCE(s.db_link, ' ') FROM all_synonyms s WHERE s.owner = @CUR AND s.synonym_name = @NAME"
+const O_INDEX_TABLES: str = "SELECT i.index_name, i.table_name FROM all_indexes i WHERE i.table_owner = @CUR"
+/// The schema, and whether everything in it can be seen: one's own.
+const O_SELF: str = "SELECT @CUR, CASE WHEN @CUR = SYS_CONTEXT('USERENV', 'SESSION_USER') THEN 1 ELSE 0 END FROM dual"
+
+/// The views of the dictionary that are used here.
+const O_VIEWS: [str; 18] = ["objects", "tables", "external_tables", "nested_tables", "tab_cols", "tab_identity_cols", "constraints", "cons_columns", "indexes", "ind_columns", "ind_expressions", "mviews", "views", "triggers", "source", "sequences", "synonyms", "users"]
+
+/// Lines of code of each kind of object. Oracle keeps each one in a row, so they are many more than the objects.
+const MAX_LINES: u64 = 2000000
+
+/// What is asked of the dictionary: one object, or all of them if it has no name. The views `ALL_` only show what the user can use; the `DBA_` ones show everything, to whom may read them.
+/// `own` is the schema that is read, and `whole` says that nothing of it is out of sight.
+priv struct Ask { name: str = "", own: str = "", dba: bool = false, whole: bool = true }
+
+priv fn o(name: str) -> str { bmsql.sql.quote(name, .Oracle) }
+priv fn o_full(owner: str, name: str) -> str { if owner.len() > 0 { "${o(owner)}.${o(name)}" } else { o(name) } }
+
+/// The kinds of `all_source` and `all_objects` that make up an object, as a list of SQL.
+priv fn kinds_of(kind: bmsql.schema.Kind) -> str {
+    match kind { .Procedure => "'PROCEDURE'", .Function => "'FUNCTION'", .Trigger => "'TRIGGER'", .Package => "'PACKAGE', 'PACKAGE BODY'", .Type => "'TYPE', 'TYPE BODY'", _ => "' '" }
+}
+
+/// Rows for `assemble` of a single object: what it is, schema, table, name, SQL, `N` if it can't be seen whole or `P` if it has something that isn't read, and the schema that its SQL may name.
+priv fn gather_oracle(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, kind: bmsql.schema.Kind, parent: str, name: str) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let q = Ask { name: name.clone(), own: asked(c, O_SELF, Ask {}, active)?[0][0].clone() }
+    let out: Vec<Vec<str>> = []
+    let one: Vec<(str, str)> = [(parent.clone(), name.clone())]
+    match kind {
+        .Table => tables(c, active, q, one, asked_columns(c, q, active)?, asked_indexes(c, q, active)?, mut out)?
+        // Of the columns of a view only the names are written.
+        .View => views(c, active, q, one, by_name(asked(c, O_COLUMNS, q, active)?), asked_indexes(c, q, active)?, mut out)?
+        .Sequence => sequences(c, active, q, one, mut out)?
+        .Synonym => synonyms(c, active, q, one, mut out)?
+        .Column => {}
+        _ => {
+            code(c, active, q, kind, one, mut out)?
+            if out.len() == 0 { if asked(c, O_EXISTS.replace("@KINDS", kinds_of(kind)), q, active)?.len() > 0 { out.push([letter(kind), "", parent.clone(), name.clone(), "", "N"]) } }
+        }
+    }
+    out
+}
+
+/// Everything that is compared of the schema. What is listed and can't be put together isn't left out: it is said that it isn't known.
+priv fn gather_schema(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> (Vec<Vec<str>>, bool) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let me = asked(c, O_SELF, Ask {}, active)?
+    let probes: Vec<str> = []
+    for v in O_VIEWS { probes.push("SELECT 1 FROM dba_$v WHERE 1 = 0") }
+    let dba: bool = try { let _ = c.run(std.text.join(probes, " UNION ALL "), active)?; true } catch { bmsql.odbc.Error.Sql { denied, msg, line, state, code } => { if bmsql.odbc.is_lost(state) { fail bmsql.odbc.Error.Sql { denied, msg, line, state, code } }; false } }
+    let q = Ask { own: me[0][0].clone(), dba, whole: dba || me[0][1] == "1" }
+    let names = asked(c, bmsql.schema.oracle_names(false), q, active)?
+    let out: Vec<Vec<str>> = []
+    let columns = asked_columns(c, q, active)?
+    let indexes = asked_indexes(c, q, active)?
+    tables(c, active, q, named(names, "T"), columns.clone(), indexes.clone(), mut out)?
+    views(c, active, q, named(names, "V"), move columns, move indexes, mut out)?
+    for kind in [bmsql.schema.Kind.Procedure, .Function, .Package, .Type, .Trigger] { code(c, active, q, kind, named(names, letter(kind)), mut out)? }
+    sequences(c, active, q, named(names, "S"), mut out)?
+    synonyms(c, active, q, named(names, "N"), mut out)?
+    let there: Set<str> = Set.new()
+    for r in out { let _ = there.insert("${r[0]}\u{1F}${r[2]}\u{1F}${r[3]}") }
+    for n in names { if !there.contains("${n[0].trim()}\u{1F}${n[2]}\u{1F}${n[3]}") { out.push([n[0].trim().clone(), "", n[2].clone(), n[3].clone(), "", if q.whole { "P" } else { "N" }]) } }
+    (out, q.whole)
+}
+
+/// Table and name of the objects of a type, among the rows of the names.
+priv fn named(names: Vec<Vec<str>>, kind: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for n in names { if n[0].trim() == kind { out.push((n[2].clone(), n[3].clone())) } }
+    out
+}
+
+priv fn letter(kind: bmsql.schema.Kind) -> str { match kind { .Procedure => "P", .Trigger => "R", .Package => "G", .Type => "E", _ => "F" } }
+
+priv fn asked(c: bmsql.odbc.Conn, sql: str, q: Ask, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Vec<str>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let lines = sql.contains("all_source")
+    let t = sql.replace("@CUR", bmsql.schema.ORACLE_SCHEMA).replace("@TYPE", bmsql.schema.ORACLE_TYPE).replace("= @NAME", if q.name.len() > 0 { "= ${bmsql.catalog.literal(.Oracle, q.name)}" } else { "IS NOT NULL" })
+    let s = c.run_whole(if q.dba { t.replace(" all_", " dba_") } else { t }, active, if lines { MAX_LINES } else { MAX_ROWS })?
+    let rows: Vec<Vec<str>> = []
+    for t in move s.tables {
+        if t.truncated { fail bmsql.odbc.Error.Sql { msg: bmsql.odbc.TOO_MANY, line: 0, denied: false, state: "", code: 0 } }
+        rows.append_move(move t.rows)
+    }
+    // A blank stands for an empty text, as in `bmsql.catalog`. The code of an object keeps its own.
+    if !lines { for i in 0..rows.len() { for k in 0..rows[i].len() { if rows[i][k] == " " { rows[i][k] = "" } } } }
+    rows
+}
+
+/// The rows of each object, without its name.
+priv fn by_name(move rows: Vec<Vec<str>>) -> Map<str, Vec<Vec<str>>> {
+    let out: Map<str, Vec<Vec<str>>> = Map.new()
+    for r in mut rows { let x = std.mem.take(mut r); let k = x.remove(0) ?? ""; out.push_entry(move k, move x) }
+    out
+}
+
+/// Of each table and view: column, type, whether it takes nulls, is calculated, has its value also for NULL and is hidden, how it is generated, its options, and its value.
+/// It is joined here, because the views of the dictionary take the server long to join.
+priv fn asked_columns(c: bmsql.odbc.Conn, q: Ask, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Map<str, Vec<Vec<str>>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let defaults: Vec<Vec<str>> = try {
+        let short = asked(c, O_DEFAULT_TEXTS, q, active)?
+        short.append_move(asked(c, O_DEFAULTS.replace("> 0", "> 1000"), q, active)?)
+        move short
+    } catch { bmsql.odbc.Error.Sql { .. } => asked(c, O_DEFAULTS, q, active)? }
+    let rows = bmsql.catalog.joined(bmsql.catalog.joined(asked(c, O_COLUMNS, q, active)?, asked(c, O_IDENTITIES, q, active)?, 2, 2), defaults, 2, 1)
+    let newest: Map<str, u64> = Map.new()
+    let more = asked(c, O_NEWEST, q, active) catch { bmsql.odbc.Error.Sql { .. } => [] }
+    for i in 0..more.len() { newest.insert("${more[i][0]}\u{1F}${more[i][1]}", i) }
+    for r in mut rows {
+        if r[7] == "NULL" { r[7] = ""; r[8] = "" }
+        r[9] = bmsql.sql.without_schema(r[9], q.own, [])
+        if newest.len() == 0 { continue }
+        let .Some(i) = newest.lookup("${r[0]}\u{1F}${r[1]}") else { continue }
+        if more[i][2] != "NULL" { r[2] = more[i][2].clone() }
+        if more[i][3] != "NULL" { r[2].push(more[i][3]) }
+    }
+    by_name(move rows)
+}
+
+/// Of each table, what `bmsql.catalog.index_rows` gives of one.
+priv fn asked_indexes(c: bmsql.odbc.Conn, q: Ask, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Map<str, Vec<Vec<str>>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let ask = [asked(c, x, q, active)? for x in [bmsql.catalog.ORACLE_INDEXES, bmsql.catalog.ORACLE_INDEX_COLUMNS, bmsql.catalog.ORACLE_INDEX_EXPRESSIONS, bmsql.catalog.ORACLE_INDEX_KEYS]]
+    let table: Map<str, str> = Map.new()
+    if q.name.len() == 0 { for r in asked(c, O_INDEX_TABLES, q, active)? { table.insert(r[0].clone(), r[1].clone()) } }
+    let out: Map<str, Vec<Vec<str>>> = Map.new()
+    for r in bmsql.catalog.index_columns(ask[0], ask[1], ask[2], ask[3]) {
+        let x = r.clone()
+        x[5] = bmsql.sql.without_schema(x[5], q.own, [])
+        out.push_entry(if q.name.len() > 0 { q.name.clone() } else { table.lookup(r[0]) ?? "" }, move x)
+    }
+    out
+}
+
+/// The constraints of each table, as `key_rows` gives them. Each part is asked for apart: together they take Oracle seconds.
+priv fn asked_keys(c: bmsql.odbc.Conn, q: Ask, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Map<str, Vec<Vec<str>>> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let rows = asked(c, O_KEYS, q, active)?
+    let columns = asked(c, O_KEY_COLUMNS, q, active)?
+    let long: Map<str, str> = Map.new()
+    let cut = false
+    for r in rows { if r[2] == "C" && (r[11] == "NULL" || r[11].len() > 3900) { cut = true } }
+    if cut { for r in asked(c, O_CONDITIONS, q, active)? { long.insert(r[1].clone(), r[2].clone()) } }
+    // What the foreign keys refer to. Most of it is in the same schema, and was already read.
+    let others: Map<str, Vec<Vec<str>>> = Map.new()
+    for x in columns { others.push_entry("${q.own}\u{1F}${x[1]}", [q.own.clone(), x[1].clone(), x[0].clone(), x[2].clone()]) }
+    let wanted: Vec<str> = []
+    let asked_for: Set<str> = Set.new()
+    for r in rows {
+        let k = "${r[9]}\u{1F}${r[10]}"
+        if r[2] == "R" && !others.contains(k) && asked_for.insert(move k) { wanted.push("(${bmsql.catalog.literal(.Oracle, r[9])}, ${bmsql.catalog.literal(.Oracle, r[10])})") }
+    }
+    let i: u64 = 0
+    while i < wanted.len() {
+        let end = std.num.min(i + MOST_KEYS, wanted.len())
+        for x in asked(c, O_OTHERS.replace("@KEYS", std.text.join(wanted[i..end].to_vec(), ", ")), q, active)? { others.push_entry("${x[0]}\u{1F}${x[1]}", x.clone()) }
+        i = end
+    }
+    let mine = by_name(move columns)
+    let out: Map<str, Vec<Vec<str>>> = Map.new()
+    let each = by_name(move rows)
+    for table in each.keys() {
+        let keys = each.take_or(table, [])
+        let there: Vec<Vec<str>> = []
+        for r in mut keys {
+            if long.lookup(r[0]) is .Some(t) { r[10] = t }
+            r[10] = bmsql.sql.without_schema(r[10], q.own, [])
+            if r[1] == "R" { for y in others.lookup("${r[8]}\u{1F}${r[9]}") ?? [] { there.push(y.clone()) } }
+        }
+        let v = key_rows(keys, mine.lookup(table) ?? [], there)
+        out.insert(table.clone(), move v)
+    }
+    out
+}
+
+priv fn tables(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, q: Ask, names: Vec<(str, str)>, move columns: Map<str, Vec<Vec<str>>>, move indexes: Map<str, Vec<Vec<str>>>, mut out: Vec<Vec<str>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let heads = by_name(asked(c, O_TABLE, q, active)?)
+    let keys = asked_keys(c, q, active)?
+    // They aren't compared, as in the other engines.
+    let comments: Map<str, Vec<Vec<str>>> = if q.name.len() > 0 { by_name(asked(c, O_COMMENTS, q, active)?) } else { Map.new() }
+    for n in names {
+        let name = n.1.clone()
+        let t = heads.take_or(name, [])
+        if t.len() == 0 { continue }
+        let temporary = t[0][0] == "Y"
+        out.push(["T", "", "", name.clone(), "CREATE ${if temporary { "GLOBAL TEMPORARY " } else { "" }}TABLE ${o(name)}${if temporary && t[0][1] == "SYS$$SESSION" { "\n) ON COMMIT PRESERVE ROWS;" } else { "" }}", t[0][2].clone()])
+        let mine = columns.take_or(name, [])
+        let k = keys.take_or(name, [])
+        let firm: Vec<str> = []
+        for r in mine { if r[2] == "N" { firm.push(r[0].clone()) } }
+        out.append_move(oracle_columns(name, mine, k))
+        out.append_move(oracle_keys(name, k, firm))
+        out.append_move(oracle_index_lines(name, indexes.take_or(name, []), key_lists(k)))
+        out.append_move(oracle_comments(name, comments.take_or(name, []), false))
+    }
+}
+
+priv fn views(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, q: Ask, names: Vec<(str, str)>, move columns: Map<str, Vec<Vec<str>>>, move indexes: Map<str, Vec<Vec<str>>>, mut out: Vec<Vec<str>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let snapshots = by_name(asked(c, O_SNAPSHOT, q, active)?)
+    let texts = by_name(asked(c, O_VIEW, q, active)?)
+    let comments: Map<str, Vec<Vec<str>>> = if q.name.len() > 0 { by_name(asked(c, O_COMMENTS, q, active)?) } else { Map.new() }
+    for n in names {
+        let name = n.1.clone()
+        let m = snapshots.take_or(name, [])
+        let v = texts.take_or(name, [])
+        if m.len() == 0 && v.len() == 0 { continue }
+        let list: Vec<str> = []
+        for r in columns.take_or(name, []) { list.push(o(r[0])) }
+        // The text of a view doesn't have the names that were given to its columns.
+        let of = if list.len() > 0 { " (${std.text.join(list, ", ")})" } else { "" }
+        if m.len() > 0 {
+            let r = m[0].clone()
+            let build = match r[0] { "PREBUILT" => "ON PREBUILT TABLE", "DEFERRED" => "BUILD DEFERRED", _ => "BUILD IMMEDIATE" }
+            out.push(["V", "", "", name.clone(), "CREATE MATERIALIZED VIEW ${o(name)}$of\n$build\n${if r[1] == "NEVER" { "NEVER REFRESH" } else { "REFRESH ${r[1]} ON ${r[2]}" }}${if r[3] == "Y" { "\nENABLE QUERY REWRITE" } else { "" }}\nAS\n${ended(r[4])}", if r[4] == "NULL" { "N" } else { "" }, q.own.clone()])
+            out.append_move(oracle_index_lines(name, indexes.take_or(name, []), []))
+        } else {
+            let hidden = v[0][0] == "NULL"
+            out.push(["V", "", "", name.clone(), if hidden { "" } else { "CREATE OR REPLACE VIEW ${o(name)}$of AS\n${ended(v[0][0])}" }, if hidden { "N" } else { "" }, q.own.clone()])
+        }
+        out.append_move(oracle_comments(name, comments.take_or(name, []), m.len() > 0))
+    }
+}
+
+priv fn sequences(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, q: Ask, names: Vec<(str, str)>, mut out: Vec<Vec<str>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let rows = by_name(asked(c, O_SEQUENCE, q, active)?)
+    let more = by_name(asked(c, O_SEQUENCE_MORE, q, active) catch { bmsql.odbc.Error.Sql { .. } => [] })
+    for n in names { for r in rows.take_or(n.1, []) {
+        let options: Vec<str> = []
+        for m in more.take_or(n.1, []) { for x in m { if x != "NULL" { options.push(x.clone()) } } }
+        out.push(["S", "", "", n.1.clone(), oracle_sequence(n.1, r, options), "", q.own.clone()])
+    } }
+}
+
+priv fn synonyms(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, q: Ask, names: Vec<(str, str)>, mut out: Vec<Vec<str>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let rows = by_name(asked(c, O_SYNONYM, q, active)?)
+    for n in names { for r in rows.take_or(n.1, []) { out.push(["N", "", "", n.1.clone(), "CREATE OR REPLACE SYNONYM ${o(n.1)} FOR ${o_full(r[0], r[1])}${if r[2].len() > 0 { "@${r[2]}" } else { "" }};", ""]) } }
+}
+
+priv fn code(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, q: Ask, kind: bmsql.schema.Kind, names: Vec<(str, str)>, mut out: Vec<Vec<str>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    if names.len() == 0 { return }
+    let rows = by_name(asked(c, O_CODE.replace("@KINDS", kinds_of(kind)), q, active)?)
+    for n in names {
+        let r = rows.take_or(n.1, [])
+        if r.len() == 0 { continue }
+        // Whoever can only run a package doesn't see its body, nor that there is one.
+        let doubtful = !q.whole && (kind == .Package || kind == .Type) && !r[r.len() - 1][0].ends_with(" BODY")
+        let (text, seen) = oracle_code(r)
+        out.push([letter(kind), "", n.0.clone(), n.1.clone(), text, if seen && !doubtful { "" } else { "N" }, q.own.clone()])
+    }
+}
+
+/// The columns of each primary key and unique constraint, together. Rows of `key_rows`.
+priv fn key_lists(rows: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        if rows[i][1] != "P" && rows[i][1] != "U" { continue }
+        let same = i > 0 && rows[std.num.max(i, 1) - 1][0] == rows[i][0]
+        if same { let n = out.len() - 1; out[n].push(", ${o(rows[i][9])}") } else { out.push(o(rows[i][9])) }
+    }
+    out
+}
+
+/// One row per column of each constraint: name, type, whether its name is automatic, state, whether it can be deferred and is, what deleting does, the other schema and table, column, other column and condition.
+/// The other schema is empty if it is the same one, and the other table if it can't be seen.
+pub fn key_rows(rows: Vec<Vec<str>>, columns: Vec<Vec<str>>, others: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        let there: Vec<u64> = []
+        for i in 0..others.len() { if others[i][0] == r[8] && others[i][1] == r[9] { there.push(i) } }
+        let k: u64 = 0
+        for x in columns {
+            if x[0] != r[0] { continue }
+            let (table, column) = if k < there.len() { (others[there[k]][2].clone(), others[there[k]][3].clone()) } else { ("", "") }
+            out.push([r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone(), r[5].clone(), r[6].clone(), if r[8] == r[7] { "" } else { r[8].clone() }, table, x[1].clone(), column, r[10].clone()])
+            k += 1
+        }
+        // A condition may have no columns.
+        if k == 0 { out.push([r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone(), r[5].clone(), r[6].clone(), "", "", "", "", r[10].clone()]) }
+    }
+    out
+}
+
+/// With a single `;` at its end.
+priv fn ended(t: str) -> str { let x = std.text.trim_end(t); if x.ends_with(";") { x.clone() } else { "$x;" } }
+
+/// What Oracle writes in a constraint that only says that a column doesn't take nulls.
+priv fn only_not_null(condition: str, column: str) -> bool { condition.trim() == "\"$column\" IS NOT NULL" }
+
+/// Rows of `O_COLUMNS`. A NOT NULL with a name of its own keeps it.
+pub fn oracle_columns(table: str, rows: Vec<Vec<str>>, keys: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        let t = "${o(r[0])} ${r[1]}"
+        if r[5] == "YES" { t.push(" INVISIBLE") }
+        let value = if r[8] == "NULL" { "" } else { r[8].trim().clone() }
+        if r[6].len() > 0 { t.push(" GENERATED ${r[6]}${if r[4] == "YES" { " ON NULL" } else { "" }} AS IDENTITY${identity(r[7])}") }
+        else if r[3] == "YES" { t.push(" GENERATED ALWAYS AS (${if value.len() > 0 { value } else { "(?)" }}) VIRTUAL") }
+        else if value.len() > 0 { t.push(" DEFAULT ${if r[4] == "YES" { "ON NULL " } else { "" }}$value") }
+        let named = ""
+        for k in keys { if k[1] == "C" && k[2] == "USER NAME" && k[9] == r[0] && only_not_null(k[11], r[0]) { named = " CONSTRAINT ${o(k[0])}" } }
+        if r[2] == "N" { t.push("$named NOT NULL") }
+        out.push(["C", "", table.clone(), r[0].clone(), t, if r[3] == "YES" && value.len() == 0 { "N" } else { "" }])
+    }
+    out
+}
+
+/// How an identity counts, if it isn't the usual way: the option, its usual value and how it is written. `options` is how the dictionary says it: `START WITH: 1, INCREMENT BY: 1, ...`.
+const IDENTITY: [(str, str, str); 9] = [("START WITH", "1", "START WITH"), ("INCREMENT BY", "1", "INCREMENT BY"), ("MAX_VALUE", "9999999999999999999999999999", "MAXVALUE"), ("MIN_VALUE", "1", "MINVALUE"), ("CACHE_SIZE", "20", "CACHE"), ("CYCLE_FLAG", "N", "CYCLE"), ("ORDER_FLAG", "N", "ORDER"), ("SCALE_FLAG", "N", "SCALE"), ("EXTEND_FLAG", "N", "EXTEND")]
+
+priv fn identity(options: str) -> str {
+    let out: Vec<str> = []
+    for x in options.split(",") {
+        let p = x.split(":")
+        if p.len() != 2 { continue }
+        let n = p[1].trim().clone()
+        for k in IDENTITY { if p[0].trim() == k.0 && n != k.1 { out.push(if n == "Y" { k.2.clone() } else if k.2 == "CACHE" && n == "0" { "NOCACHE" } else { "${k.2} $n" }) } }
+    }
+    if out.len() > 0 { " (${std.text.join(out, " ")})" } else { "" }
+}
+
+/// Rows of `key_rows`. `firm` are the columns that already say that they don't take nulls: Oracle also has that as a condition.
+pub fn oracle_keys(table: str, rows: Vec<Vec<str>>, firm: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let r = rows[i].clone()
+        let mine: Vec<str> = []
+        let theirs: Vec<str> = []
+        while i < rows.len() {
+            if rows[i][0] != r[0] { break }
+            mine.push(o(rows[i][9]))
+            theirs.push(o(rows[i][10]))
+            i += 1
+        }
+        if r[1] == "C" && only_not_null(r[11], r[9]) && firm.contains(r[9]) { continue }
+        let known = if r[1] == "R" { r[8].len() > 0 } else { r[1] != "C" || r[11] != "NULL" }
+        let what = match r[1] {
+            "P" => "PRIMARY KEY (${std.text.join(mine, ", ")})"
+            "U" => "UNIQUE (${std.text.join(mine, ", ")})"
+            "R" => "FOREIGN KEY (${std.text.join(mine, ", ")}) REFERENCES ${if known { "${o_full(r[7], r[8])} (${std.text.join(theirs, ", ")})" } else { "(?)" }}${if r[6] == "CASCADE" || r[6] == "SET NULL" { " ON DELETE ${r[6]}" } else { "" }}"
+            _ => "CHECK (${if known { r[11].trim() } else { "?" }})"
+        }
+        let late = if r[4] == "DEFERRABLE" { " DEFERRABLE${if r[5] == "DEFERRED" { " INITIALLY DEFERRED" } else { "" }}" } else { "" }
+        let auto = if r[2] == "GENERATED NAME" { AUTO.clone() } else { "" }
+        out.push([if r[1] == "P" { "Y" } else { "K" }, "", table.clone(), r[0].clone(), "${auto}CONSTRAINT ${o(r[0])} $auto$what$late${if r[3] == "DISABLED" { " DISABLE" } else if r[3] == "NOVALIDATE" { " ENABLE NOVALIDATE" } else { "" }}", if known { "" } else { "N" }])
+    }
+    out
+}
+
+/// Rows of `bmsql.catalog.index_rows`. The indexes of the constraints are created with them, unless one uses an index with other columns: `keys` has the ones of each constraint. The one of a materialized view is created with it.
+pub fn oracle_index_lines(table: str, rows: Vec<Vec<str>>, keys: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let r = rows[i].clone()
+        let parts: Vec<str> = []
+        while i < rows.len() {
+            let x = rows[i].clone()
+            if x[0] != r[0] { break }
+            let plain = bmsql.catalog.bare(x[5].trim())
+            let what = if x[5] == "NULL" { o(x[3]) } else if plain != x[5].trim() { o(plain) } else { plain }
+            parts.push("$what${if x[4] == "DESC" { " DESC" } else { "" }}")
+            i += 1
+        }
+        if (r[6] != "NULL" && (keys.len() == 0 || keys.contains(std.text.join(parts, ", ")))) || r[0].starts_with("I_SNAP$$") { continue }
+        let known = r[1].contains("NORMAL") || r[1].contains("BITMAP")
+        out.push(["I", "", table.clone(), r[0].clone(), "CREATE ${if r[2] == "UNIQUE" { "UNIQUE " } else if r[1].contains("BITMAP") { "BITMAP " } else { "" }}INDEX ${o(r[0])} ON ${o(table)} (${std.text.join(parts, ", ")})${if r[1].ends_with("/REV") { " REVERSE" } else { "" }};", if known { "" } else { "P" }])
+    }
+    out
+}
+
+/// Comments go after the table, as the indexes do.
+pub fn oracle_comments(table: str, rows: Vec<Vec<str>>, snapshot: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for r in rows { out.push(["I", "", table.clone(), "\u{1F}${r[0]}", "COMMENT ON ${if r[0].len() > 0 { "COLUMN ${o(table)}.${o(r[0])}" } else { "${if snapshot { "MATERIALIZED VIEW" } else { "TABLE" }} ${o(table)}" }} IS ${bmsql.catalog.literal(.Oracle, r[1])};", ""]) }
+    out
+}
+
+/// The line of a sequence that says which number it is at.
+const STARTS: str = "    START WITH "
+
+/// Row of `O_SEQUENCE`. What it started with isn't kept: the next number is what matters when creating it again.
+pub fn oracle_sequence(name: str, r: Vec<str>, more: Vec<str>) -> str {
+    "CREATE SEQUENCE ${o(name)}\n$STARTS${r[0]}\n    INCREMENT BY ${r[1]}\n    MINVALUE ${r[2]}\n    MAXVALUE ${r[3]}\n    ${if r[4] == "0" { "NOCACHE" } else { "CACHE ${r[4]}" }}\n    ${if r[5] == "Y" { "CYCLE" } else { "NOCYCLE" }}${if r[6] == "Y" { "\n    ORDER" } else { "" }}${if more.len() > 0 { "\n    ${std.text.join(more, " ")}" } else { "" }};"
+}
+
+/// Rows of `O_CODE`: type and line. A package and a type have two parts, and SQL*Plus wants a `/` between them. False if it can't be read, because it was wrapped.
+pub fn oracle_code(rows: Vec<Vec<str>>) -> (str, bool) {
+    let out: Vec<str> = []
+    let whole = rows.len() > 0
+    let i: u64 = 0
+    while i < rows.len() {
+        let kind = rows[i][0].clone()
+        let b = std.text.Builder.new()
+        let first = std.text.ascii_upper_str(rows[i][1].clone())
+        if std.text.trim_end(first).ends_with(" WRAPPED") { whole = false }
+        while i < rows.len() { if rows[i][0] != kind { break }; if rows[i][1] != "NULL" { b.push_str(rows[i][1]) }; i += 1 }
+        let text = b.finish()
+        // Oracle puts blanks in place of the schema that was written before the name, as many as it had letters.
+        let at = kind.len()
+        if first.starts_with(kind) { while at < text.len() && text.byte(at) == ' ' { at += 1 }; if at > kind.len() { text = "$kind ${text[at..text.len()]}" } }
+        out.push("CREATE OR REPLACE ${std.text.trim_end(text)}")
+    }
+    (std.text.join(out, "\n/\n\n"), whole)
+}

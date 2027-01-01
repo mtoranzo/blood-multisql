@@ -333,6 +333,34 @@ priv fn kind_icon(mut v: ui.View<Msg>, t: Theme, k: bmsql.schema.Kind) {
             let ink = t.str_c
             v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c => path(mut c, [(9.5, 1.5), (3.5, 9.0), (7.5, 9.0), (6.5, 14.5), (12.5, 7.0), (8.5, 7.0), (9.5, 1.5)], ink) }
         }
+        .Package => {
+            let ink = t.warn
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                path(mut c, [(8.0, 1.5), (14.0, 4.5), (14.0, 11.5), (8.0, 14.5), (2.0, 11.5), (2.0, 4.5), (8.0, 1.5)], ink)
+                path(mut c, [(2.0, 4.5), (8.0, 7.5), (14.0, 4.5)], ink)
+                path(mut c, [(8.0, 7.5), (8.0, 14.5)], ink)
+            }
+        }
+        .Type => {
+            let ink = t.kw
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                path(mut c, [(6.0, 2.0), (3.5, 2.0), (3.5, 7.0), (2.0, 8.0), (3.5, 9.0), (3.5, 14.0), (6.0, 14.0)], ink)
+                path(mut c, [(10.0, 2.0), (12.5, 2.0), (12.5, 7.0), (14.0, 8.0), (12.5, 9.0), (12.5, 14.0), (10.0, 14.0)], ink)
+            }
+        }
+        .Sequence => {
+            let ink = t.num
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                for x in [2.0f32, 6.5, 11.0] { path(mut c, [(x, 13.0), (x, 13.0 - x), (x + 3.0, 13.0 - x), (x + 3.0, 13.0), (x, 13.0)], ink) }
+            }
+        }
+        .Synonym => {
+            let ink = t.ok
+            v.canvas_static("i", ui.Size.new(16.0, 16.0)) { mut c =>
+                path(mut c, [(2.0, 13.0), (2.0, 8.0), (13.0, 8.0)], ink)
+                path(mut c, [(9.5, 4.5), (13.0, 8.0), (9.5, 11.5)], ink)
+            }
+        }
         _ => v.row("i", ui.Box { w: fixed(16.0), h: fixed(16.0), align: .Center, justify: .Center }) { mut v => text_of(mut v, "t", "ƒ", t.num, 14.0, ui.FACE_SEMIBOLD) }
     }
 }
@@ -349,9 +377,10 @@ priv fn info(s: State, t: Theme, mut v: ui.View<Msg>) {
         let label: f32 = 92.0
         if c.item is .Some(x) {
             cell(mut v, "n", bmsql.catalog.short_name(s.engine_of(c.server), x.schema, x.parent, x.name), w, t.ink, ui.FACE_SEMIBOLD, false)
-            if x.kind == .Table {
-                let e = s.entry_of(c)
-                let total: Option<u64> = if e is .Some(k) { bmsql.explore.space(k) } else { .None }
+            let e = s.entry_of(c)
+            let total: Option<u64> = if e is .Some(k) { bmsql.explore.space(k) } else { .None }
+            // A materialized view takes space too.
+            if x.kind == .Table || !(total is .None) {
                 let index: u64 = if e is .Some(k) { k.index_kb ?? 0 } else { 0 }
                 fact(mut v, t, "a", t.lang.tr("Size", "Tamaño"), if total is .Some(kb) { t.lang.tr("${bmsql.explore.kb_text(kb, t.lang)} (indexes: ${bmsql.explore.kb_text(index, t.lang)})", "${bmsql.explore.kb_text(kb, t.lang)} (índices: ${bmsql.explore.kb_text(index, t.lang)})") } else { unavailable(t) }, label, w, t.ink)
                 fact(mut v, t, "b", t.lang.tr("Rows", "Filas"), s.rows_text(c), label, w, t.ink)
@@ -404,7 +433,8 @@ fn State.facts_of(s: State, t: Theme) -> Vec<Fact> {
     if c.item is .Some(o) {
         let e = s.entry_of(c)
         let d = s.detail_of(c)
-        if o.kind == .Table {
+        let stored = if e is .Some(k) { !(bmsql.explore.space(k) is .None) } else { false }
+        if o.kind == .Table || stored {
             let data: Option<u64> = if e is .Some(k) { k.data_kb } else { .None }
             let index: Option<u64> = if e is .Some(k) { k.index_kb } else { .None }
             let total: Option<u64> = if e is .Some(k) { bmsql.explore.space(k) } else { .None }
@@ -434,7 +464,7 @@ fn State.facts_of(s: State, t: Theme) -> Vec<Fact> {
                     out.push(.Head(t.lang.tr("Columns (${a.columns.len()})", "Columnas (${a.columns.len()})")))
                     for q in a.columns { out.push(pair(q.name, "${q.kind}${if q.nullable { t.lang.tr(", nullable", ", admite nulos") } else { "" }}")) }
                 }
-                if o.kind != .Table { out.push(.Head(t.lang.tr("Space", "Espacio"))); out.push(pair(t.lang.tr("Own space", "Espacio propio"), t.lang.tr("none", "no ocupa"))) }
+                if o.kind != .Table && !stored { out.push(.Head(t.lang.tr("Space", "Espacio"))); out.push(pair(t.lang.tr("Own space", "Espacio propio"), t.lang.tr("none", "no ocupa"))) }
             } else { out.push(.Note(t.lang.tr("Reading…", "Leyendo…"))) }
         }
     } else if s.place(c) is .Some(q) {
@@ -446,7 +476,7 @@ fn State.facts_of(s: State, t: Theme) -> Vec<Fact> {
             for i in q.by_size { if k.entries[i].kind == .Table { big = missing.clone(); if bmsql.explore.space(k.entries[i]) is .Some(kb) { big = "${bmsql.catalog.short_name(x.engine, k.entries[i].schema, "", k.entries[i].name)}, ${bmsql.explore.kb_text(kb, t.lang)}" }; break } }
             out.push(pair(t.lang.tr("Largest table", "Tabla más grande"), big))
             out.push(.Head(t.lang.tr("Contents", "Contenido")))
-            for f in bmsql.explore.FOLDERS { let n: u64 = 0; for e in k.entries { if e.kind == f { n += 1 } }; if n > 0 || f != .Trigger { out.push(pair(kind_name(.Some(f), t.lang), bmsql.explore.thousands(n, t.lang))) } }
+            for f in bmsql.explore.FOLDERS { let n: u64 = 0; for e in k.entries { if e.kind == f { n += 1 } }; if n > 0 || !bmsql.explore.optional(f) { out.push(pair(kind_name(.Some(f), t.lang), bmsql.explore.thousands(n, t.lang))) } }
         } else { out.push(.Note(if q.ticket != 0 { t.lang.tr("Reading…", "Leyendo…") } else { q.error.clone() })) }
         out.push(.Head(t.lang.tr("Activity", "Actividad")))
         out.push(.Pair { name: t.lang.tr("Last backup", "Último backup"), value: bmsql.explore.backup_text(q.backup, t.lang), tone: if bmsql.explore.stale(q.backup) { .Warn } else { .Ink } })
@@ -459,7 +489,7 @@ fn State.facts_of(s: State, t: Theme) -> Vec<Fact> {
             let (n, kb, old) = bmsql.explore.totals(s.x.hosts[h])
             out.push(.Head(t.lang.tr("Contents", "Contenido")))
             out.push(pair(t.lang.tr("Databases", "Bases"), "$n"))
-            out.push(pair(t.lang.tr("Space used", "Espacio usado"), bmsql.explore.kb_text(kb, t.lang)))
+            out.push(pair(t.lang.tr("Space used", "Espacio usado"), size_or(t, kb)))
             out.push(.Pair { name: t.lang.tr("No backup in 48 h", "Sin backup en 48 h"), value: if old is .Some(k) { "$k" } else { missing.clone() }, tone: if (old ?? 0) > 0 { .Warn } else { .Ink } })
         }
         if s.x.hosts[h].error.len() > 0 { out.push(.Note(s.x.hosts[h].error.clone())) }

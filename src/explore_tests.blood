@@ -65,10 +65,10 @@ test "reading a server again keeps what was open and what was chosen" {
 
 test "backups older than two days are pointed out, and the unknown ones aren't" {
     assert stale(.Never) && stale(.Ago { hours: 49 }) && !stale(.Ago { hours: 48 }) && !stale(.Unknown)
-    assert totals(sample()[0]) == (2, 600, .Some(1))
+    assert totals(sample()[0]) == (2, .Some(600), .Some(1))
     let h = Host { id: 1 }
     h.update(bmsql.catalog.Server { version: "", dbs: [bmsql.catalog.Db { name: "x" }] })
-    assert totals(h) == (1, 0, .None)
+    assert totals(h) == (1, .None, .None)
     assert backup_text(.Unknown, .Es) == "no disponible" && backup_text(.Never, .En) == "none recorded"
 }
 
@@ -89,4 +89,13 @@ test "500 databases and 5,000 objects are ordered without being noticed" {
     let hosts: Vec<Host> = [move h]
     let r = rows(hosts, all(), false, "", true)
     assert r.len() == 500 + 4 + 5000 && rows(hosts, all(), false, "table_4999", false).len() == 3
+}
+
+test "a folder that not every engine has only shows if there is something in it" {
+    let h = sample()
+    h[0].places[1].update(bmsql.catalog.Contents { entries: [table("", "T", 1), bmsql.catalog.Entry { kind: .Sequence, schema: "", parent: "", name: "S" }] })
+    h[0].places[1].open = true
+    let folders: Vec<bmsql.schema.Kind> = []
+    for r in rows(h, all(), false, "", false) { if r is .Folder { folder, .. } { folders.push(FOLDERS[folder]) } }
+    assert folders == [.Table, .View, .Procedure, .Function, .Sequence]
 }

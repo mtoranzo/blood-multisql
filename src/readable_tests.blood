@@ -1,0 +1,23 @@
+namespace bmsql.readable
+
+test "only the queries with types that the driver can't read are changed" {
+    let plain = columns("2\u{1F}\u{1F}ID\u{1E}1\u{1F}\u{1F}NAME\u{1E}")
+    assert plain.len() == 2 && plain[1].name == "NAME" && plain[1].code == 1
+    assert rewritten("SELECT id, name FROM t", plain) is .None && rewritten("SELECT 1", []) is .None && columns("").len() == 0
+}
+
+test "what is changed keeps its order, and a comment at the end doesn't hide the rest" {
+    let some = columns("2\u{1F}\u{1F}ID\u{1E}182\u{1F}\u{1F}Long name\u{1E}109\u{1F}O'HARA\u{1F}X\u{1E}")
+    let sql = rewritten("SELECT * FROM t -- end", some) ?? ""
+    assert sql.starts_with("WITH bmsql_read(c1, c2, c3) AS (\nSELECT * FROM t -- end\n) SELECT c1, TO_CHAR(c2), ")
+    assert sql.contains("'(O''HARA)'") && sql.ends_with(" FROM bmsql_read")
+}
+
+test "a result gets back its names, and its numbers their zero" {
+    let some = columns("2\u{1F}\u{1F}ID\u{1E}101\u{1F}\u{1F}Rate\u{1E}")
+    let t = bmsql.odbc.Table { columns: ["C1", "C2"], rows: [["1", ".5"], ["2", "-.25"], ["3", "NULL"]], truncated: false, numeric: [true, false] }
+    name(mut t, some)
+    assert t.columns == ["ID", "Rate"] && t.numeric[1] && t.rows[0][1] == "0.5" && t.rows[1][1] == "-0.25" && t.rows[2][1] == "NULL"
+    name(mut t, [])
+    assert t.columns[0] == "ID"
+}

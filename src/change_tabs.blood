@@ -24,7 +24,7 @@ priv fn notice_text_w(q: Query, w: f32) -> f32 { std.num.max(w - 24.0 - notice_b
 fn strip_height(s: State, q: Query, w: f32) -> f32 {
     let .Some(x) = s.strip_text(q, q.deal.until) else { return 0.0 }
     if x.1.len() == 0 { return 42.0 }
-    20.0 + wrap_text(x.1, (notice_text_w(q, w) / 6.4).to_u64()).len().to_f32() * 20.0 + 12.0
+    20.0 + wrap_text(x.1, std.num.max(notice_text_w(q, w) / 6.6, 12.0).to_u64()).len().to_f32() * 20.0 + 12.0
 }
 
 fn change_notice(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, title: str, rest: str, w: f32) {

@@ -107,8 +107,8 @@ pub fn finish(move p: Plan, engine: bmsql.sql.Engine, lang: bmsql.lang.Lang) -> 
     } }
     if p.steps.len() > 1 { if p.steps[0].act == .Return {
         for i in 1..p.steps.len() { if p.steps[i].up == 0 { p.steps[0].total += p.steps[i].total } }
-        p.steps[0].rows = p.steps[1].rows
-        p.steps[0].real = p.steps[1].real
+        // Oracle has a step of its own for this one: the first below it may be a query inside the SELECT.
+        if engine != .Oracle { p.steps[0].rows = p.steps[1].rows; p.steps[0].real = p.steps[1].real }
     } }
     share_out(mut p.steps)
     place(mut p.steps)

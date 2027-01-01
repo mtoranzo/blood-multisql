@@ -1,0 +1,157 @@
+/// The runner against Oracle, where each database is a schema. Drops and recreates the users BM_1 to BM_3, BM_READER and BM_POOR.
+namespace bmsql.integration
+
+/// The same connection string as the application, which depends on the installed driver.
+priv fn oracle_at(user: str, password: str, schema: str) -> str needs { bmsql.odbc.Api } {
+    let s = bmsql.config.Server { name: "oracle", engine: .Oracle, host: "127.0.0.1", port: "15219", user: user.clone(), service: "FREEPDB1" }
+    s.conn_str(schema, password, bmsql.odbc.driver_oracle())
+}
+
+priv fn drop_users(system: str) needs { bmsql.odbc.Api } { for u in ["BM_1", "BM_2", "BM_3", "BM_READER", "BM_POOR"] { let _ = one_value(system, "DROP USER $u CASCADE") } }
+
+priv fn oracle(mut c: Tally, password: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Oracle: connection")
+    let installed = bmsql.odbc.driver_oracle().len() > 0
+    check(mut c, "its ODBC driver is installed", installed)
+    if !installed { return }
+    let system = oracle_at("SYSTEM", password, "")
+    let hello = one_value(system, "SELECT SYS_CONTEXT('USERENV', 'NETWORK_PROTOCOL') FROM dual")
+    std.sys.Stdio.eprintln("        $hello")
+    check(mut c, "connects", !hello.starts_with("ERROR"))
+    if hello.starts_with("ERROR") { return }
+    check(mut c, "the connection is encrypted", one_value(system, "SELECT COUNT(*) FROM v$$session_connect_info WHERE sid = SYS_CONTEXT('USERENV', 'SID') AND network_service_banner LIKE '%AES%'") != "0")
+    drop_users(system)
+    let ds: Vec<bmsql.runner.Target> = []
+    for i in 1..=3u64 {
+        prepare(bmsql.runner.Target { db: 0, engine: .Oracle, conn_str: system.clone() }, ["CREATE USER BM_$i NO AUTHENTICATION", "GRANT CREATE TABLE, UNLIMITED TABLESPACE TO BM_$i"])
+        let d = bmsql.runner.Target { db: i - 1, engine: .Oracle, conn_str: oracle_at("SYSTEM", password, "BM_$i") }
+        prepare(d, ["CREATE TABLE customers (id INT PRIMARY KEY, name NVARCHAR2(50))", "INSERT INTO customers VALUES (1, 'Muñoz')", "INSERT INTO customers VALUES (2, '日本 Ω')"])
+        ds.push(move d)
+    }
+    let one: Vec<bmsql.runner.Target> = [ds[0].clone()]
+    prepare(ds[0], ["CREATE PROCEDURE p_commit IS BEGIN COMMIT; END;", "CREATE PROCEDURE p_more IS BEGIN COMMIT; UPDATE customers SET name = name WHERE id = 1; END;", "CREATE PROCEDURE p_roll IS BEGIN ROLLBACK; END;",
+        "CREATE PROCEDURE p_apart IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN UPDATE customers SET name = name WHERE id = 2; COMMIT; END;", "CREATE PROCEDURE p_table IS BEGIN EXECUTE IMMEDIATE 'CREATE TABLE made (a INT)'; END;", "CREATE PROCEDURE p_wait(s NUMBER) IS BEGIN DBMS_SESSION.SLEEP(s); END;"])
+    prepare(bmsql.runner.Target { db: 0, engine: .Oracle, conn_str: system.clone() }, ["CREATE USER BM_POOR IDENTIFIED BY \"$password\"", "GRANT CREATE SESSION TO BM_POOR", "GRANT SELECT, UPDATE ON BM_1.customers TO BM_POOR", "GRANT EXECUTE ON BM_1.p_commit TO BM_POOR", "CREATE USER BM_READER IDENTIFIED BY \"$password\"", "GRANT CREATE SESSION, SELECT ANY TABLE TO BM_READER"])
+    let poor = bmsql.runner.Target { db: 1, engine: .Oracle, conn_str: oracle_at("BM_POOR", password, "BM_1") }
+    let reader = bmsql.runner.Target { db: 2, engine: .Oracle, conn_str: oracle_at("BM_READER", password, "BM_1") }
+    let rows = "SELECT count(*) FROM customers"
+
+    let listed: Vec<str> = []
+    if look(ds[0], .Server, 30).0 is .Server(x) { for d in x.dbs { listed.push(d.name.clone()) }; std.sys.Stdio.eprintln("        ${x.version}: ${std.text.join(listed, ", ")}") }
+    check(mut c, "lists the schemas without the ones of Oracle", listed.contains("BM_1") && listed.contains("BM_READER") && !listed.contains("SYS") && !listed.contains("SYSTEM"))
+
+    std.sys.Stdio.eprintln("Oracle: validate")
+    let insert = script("insert.sql", "INSERT INTO customers VALUES (3, 'Peña');\nUPDATE customers SET name = 'x' WHERE id = 99;\nINSERT INTO customers VALUES (4, 'Núñez');")
+    let r = run(ds, .Validate, [insert.clone(), script("read.sql", "SELECT id, name FROM customers ORDER BY id;"), script("block.sql", "BEGIN\r\n  DBMS_OUTPUT.PUT_LINE('hello ñ 日本');\r\n  DELETE FROM customers WHERE id = 1;\r\nEND;\r\n/\r\n")], 0)
+    check(mut c, "3 valid", phases(r, .Valid) == 3)
+    check(mut c, "what a block says arrives", says(r, "hello ñ 日本"))
+    check(mut c, "says that the rows of a block aren't known", says(r, "doesn't say how many rows"))
+    let cell: u64 = 0
+    for e in r.events { if e is .Table { table, .. } { if table.rows.len() == 4 { if table.rows[1][1] == "日本 Ω" && table.rows[0][1] == "Muñoz" { cell += 1 } } } }
+    check(mut c, "data with accents and other alphabets", cell == 3)
+    let same = true
+    for d in ds { if one_value(d.conn_str, rows) != "2" { same = false } }
+    check(mut c, "nothing was left applied", same)
+
+    std.sys.Stdio.eprintln("Oracle: values")
+    r = run(one, .Validate, [script("v.sql", "SELECT 12345678901234567890.123456789 a, 0.5 b, DATE '2024-02-03' c, TIMESTAMP '2024-02-03 04:05:06.123456' d, TO_CLOB('ñ 日本') e, NULL f, '' g, N'Ω' h, '{ts x} ?' i, -1 / 4 j FROM dual")], 0)
+    let got: Vec<str> = []
+    for e in r.events { if e is .Table { table, .. } { if table.rows.len() == 1 { got = table.rows[0].clone() } } }
+    std.sys.Stdio.eprintln("        ${std.text.join(got, " | ")}")
+    check(mut c, "numbers don't lose digits", got.len() == 10 && got[0] == "12345678901234567890.123456789" && (got[1] == "0.5" || got[1] == ".5") && (got[9] == "-0.25" || got[9] == "-.25"))
+    check(mut c, "dates, long texts, NULL and the empty text, which is NULL", got.len() == 10 && got[2].starts_with("2024-02-03") && got[3].contains("04:05:06.123456") && got[4] == "ñ 日本" && got[5] == "NULL" && got[6] == "NULL" && got[7] == "Ω" && got[8] == "{ts x} ?")
+
+    // The driver took that apostrophe for the start of a text, and joined the spaces of the next one.
+    r = run(one, .Validate, [script("q.sql", "-- it's a comment\nSELECT 'a    b' x, '{ts z}' y, 'c    d' z FROM dual;\nBEGIN\n  -- don't\n  DBMS_OUTPUT.PUT_LINE('e    f');\nEND;")], 0)
+    got = []
+    for e in r.events { if e is .Table { table, .. } { if table.rows.len() == 1 { got = table.rows[0].clone() } } }
+    check(mut c, "an apostrophe in a comment doesn't change the texts that follow", got == ["a    b", "{ts z}", "c    d"] && says(r, "e    f"))
+
+    // What is written is as important as what is read, and a VARCHAR2 goes through the client's alphabet.
+    check(mut c, "texts are saved whole", one_value(ds[0].conn_str, "SELECT DUMP(CAST('ñ日' AS VARCHAR2(20)), 16) FROM dual").ends_with("c3,b1,e6,97,a5"))
+
+    std.sys.Stdio.eprintln("Oracle: apply")
+    let _ = one_value(ds[2].conn_str, "INSERT INTO customers VALUES (4, 'clash')")
+    r = run(ds, .All, [insert.clone()], 0)
+    check(mut c, "one fails and none is committed", phases(r, .Committed) == 0 && one_value(ds[0].conn_str, rows) == "2" && one_value(ds[1].conn_str, rows) == "2")
+    r = run(ds, .PerDb, [insert.clone()], 0)
+    check(mut c, "only the failing one is rolled back", phases(r, .Committed) == 2 && phases(r, .Error) == 1 && one_value(ds[0].conn_str, rows) == "4" && one_value(ds[2].conn_str, rows) == "3")
+    r = run(ds, .All, [script("delete.sql", "BEGIN DELETE FROM customers WHERE id = 1; END;")], 0)
+    check(mut c, "committed on all", phases(r, .Committed) == 3 && one_value(ds[2].conn_str, "SELECT count(*) FROM customers WHERE id = 1") == "0")
+    let _ = one_value(ds[0].conn_str, "INSERT INTO customers VALUES (1, 'Muñoz')")
+
+    std.sys.Stdio.eprintln("Oracle: errors and their lines")
+    r = run(one, .Validate, [script("a.sql", "UPDATE customers SET name = 'x' WHERE id = 99;\n\nSELECT *\nFROM missing_table;")], 0)
+    check(mut c, "of a statement, where it starts", phases(r, .Error) == 1 && says(r, "a.sql, line 3"))
+    r = run(one, .Validate, [script("b.sql", "SELECT 1 FROM dual;\n\nBEGIN\n  NULL;\n  nothing_here;\nEND;\n/")], 0)
+    check(mut c, "of a block that doesn't compile", says(r, "b.sql, line 5"))
+    r = run(one, .Validate, [script("c.sql", "SELECT 1 FROM dual;\nDECLARE\n  x INT;\nBEGIN\n  DBMS_OUTPUT.PUT_LINE('before');\n  x := 1 / 0;\nEND;")], 0)
+    check(mut c, "of a block that fails, with what it said before", says(r, "c.sql, line 6") && says(r, "before") && phases(r, .Unsure) == 0)
+
+    std.sys.Stdio.eprintln("Oracle: what closes the transaction out of sight")
+    for x in [("p_commit", "a COMMIT"), ("p_more", "a COMMIT with changes after it"), ("p_roll", "a ROLLBACK"), ("p_apart", "a COMMIT in a transaction of its own"), ("p_table", "a change of structure")] {
+        r = run(one, .Validate, [script("h.sql", "UPDATE customers SET name = name WHERE id = 4;\nBEGIN ${x.0}; END;")], 0)
+        check(mut c, "${x.1}: it has to be checked by hand", phases(r, .Unsure) == 1 && phases(r, .Valid) == 0)
+    }
+    r = run(one, .Validate, [script("h.sql", "BEGIN p_commit; END;\n/\nSELECT * FROM missing_table;")], 0)
+    check(mut c, "a COMMIT followed by an error", phases(r, .Unsure) == 1)
+    r = run([poor.clone()], .Validate, [script("h.sql", "CALL p_commit()")], 0)
+    check(mut c, "a COMMIT is seen without special permissions", phases(r, .Unsure) == 1)
+    r = run(one, .Validate, [script("s.sql", "SAVEPOINT a;\nUPDATE customers SET name = 'x' WHERE id = 4;\nROLLBACK TO a;\nALTER SESSION SET NLS_DATE_FORMAT = 'YYYY';\nLOCK TABLE customers IN EXCLUSIVE MODE;")], 0)
+    check(mut c, "what doesn't close it raises no alarm", phases(r, .Valid) == 1)
+
+    std.sys.Stdio.eprintln("Oracle: offline and facts")
+    let broken = ds.clone()
+    broken.push(bmsql.runner.Target { db: 3, engine: .Oracle, conn_str: oracle_at("SYSTEM", password, "BM_NONE") })
+    r = run(broken, .All, [script("delete.sql", "DELETE FROM customers")], 0)
+    check(mut c, "a schema that doesn't exist: nothing starts", phases(r, .Running) == 0 && phases(r, .Offline) == 1 && one_value(ds[1].conn_str, rows) != "0")
+    r = run([ds[0].clone(), poor.clone(), reader.clone()], .Check, [], 0)
+    let facts: Vec<str> = ["", "", ""]
+    for e in r.events { if e is .Facts { db, version, kb, permissions, .. } { facts[db] = "$permissions ${kb is .Some(_)}"; std.sys.Stdio.eprintln("        $version, ${if kb is .Some(n) { "$n KB" } else { "no size" }}, $permissions") } }
+    check(mut c, "the facts, and what can't be seen isn't made up", phases(r, .Connected) == 3 && facts[0] == "write true" && facts[1] == "unknown false" && facts[2] == "unknown false")
+
+    std.sys.Stdio.eprintln("Oracle: row counts and what was already run")
+    let two: Vec<bmsql.runner.Target> = [ds[0].clone(), ds[1].clone()]
+    two[0].previous = [0]
+    two[1].previous = [1]
+    let less = script("d.sql", "DELETE FROM customers WHERE id = 2")
+    let (asked, refused) = reply(two, less, false)
+    check(mut c, "asks and rolls back", asked && refused && one_value(ds[0].conn_str, rows) == "4")
+    two[0].previous = []
+    two[1].previous = []
+    two[0].done = [true]
+    two[1].done = [false]
+    r = run(two, .PerDb, [script("h.sql", "INSERT INTO customers VALUES (77, 'h')")], 0)
+    check(mut c, "one skipped and one committed", phases(r, .AlreadyDone) == 1 && phases(r, .Committed) == 1 && one_value(ds[0].conn_str, "SELECT count(*) FROM customers WHERE id = 77") == "0")
+
+    std.sys.Stdio.eprintln("Oracle: stop and time limit")
+    let slow: Vec<bmsql.runner.Script> = [script("b.sql", "DELETE FROM customers"), script("w.sql", "BEGIN BM_1.p_wait(25); END;")]
+    r = run(ds, .PerDb, slow, 1500)
+    // A session that sleeps looks for the cancel every 3 s, and sometimes needs two looks.
+    check(mut c, "cuts in ${r.ms} ms", r.ms < 10000)
+    check(mut c, "canceled and unchanged", phases(r, .RolledBack) == 3 && phases(r, .Committed) == 0 && one_value(ds[0].conn_str, rows) == "4")
+    r = run(one, .PerDb, [script("c.sql", "BEGIN p_commit; END;\n/\nBEGIN p_wait(25); END;")], 1500)
+    check(mut c, "stopping after a hidden COMMIT warns", phases(r, .Unsure) == 1 && phases(r, .RolledBack) == 0)
+    r = run_limited(ds, .PerDb, slow, 0, 2)
+    check(mut c, "the limit cuts in ${r.ms} ms, with the reason", r.ms >= 2000 && r.ms < 11000 && phases(r, .Error) == 3 && says(r, "w.sql: it exceeded the time limit of 2 s") && one_value(ds[0].conn_str, rows) == "4")
+
+    std.sys.Stdio.eprintln("Oracle: a row that another session has locked")
+    let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+    try {
+        let other = bmsql.odbc.Conn.open(ds[0].conn_str)?
+        defer other.close()
+        other.begin()?
+        let _ = other.run("UPDATE customers SET name = 'y' WHERE id = 4", active)?
+        r = run_limited([ds[0].clone(), poor.clone()], .PerDb, [script("l.sql", "UPDATE customers SET name = 'x' WHERE id = 4")], 0, 38)
+        check(mut c, "it doesn't wait forever: ${r.ms} ms", says(r, "It waited 30 s") && phases(r, .Error) == 2 && phases(r, .Committed) == 0 && r.ms < 45000)
+        check(mut c, "without permission to see it, it says so and the time limit cuts it", says(r, "It has been running for 30 s") && says(r, "exceeded the time limit"))
+        other.rollback()?
+        let session = other.scalar("SELECT sid || ',' || serial# FROM v$$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')", active)?
+        let _ = other.run("UPDATE customers SET name = 'y' WHERE id = 4", active)?
+        let _ = one_value(system, "ALTER SYSTEM KILL SESSION '$session' IMMEDIATE")
+        let committed: bool = try { other.commit()?; true } catch { bmsql.odbc.Error.Sql { .. } => false }
+        check(mut c, "a commit on a lost connection isn't taken as done", !committed && one_value(ds[0].conn_str, "SELECT count(*) FROM customers WHERE name = 'y'") == "0")
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => check(mut c, "the lock could be made: $msg", false) }
+    let _ = std.sync.Mutex.into_inner(move active)
+    drop_users(system)
+}

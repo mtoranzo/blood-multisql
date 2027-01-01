@@ -14,3 +14,9 @@ services:
     environment:
       POSTGRES_PASSWORD: ${BMSQL_PWD}
     ports: ["127.0.0.1:54329:5432"]
+  oracle:
+    image: container-registry.oracle.com/database/free:latest-lite
+    environment:
+      ORACLE_PWD: ${BMSQL_PWD}
+    ports: ["127.0.0.1:15219:1521"]
+    mem_limit: 4g

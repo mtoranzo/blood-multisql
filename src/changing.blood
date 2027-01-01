@@ -9,8 +9,16 @@ namespace bmsql.sql
     Outside
     /// It acts on other databases or outside the server: going back wouldn't undo it.
     Elsewhere
-    /// MySQL commits it on the spot, with everything before it.
+    /// MySQL and Oracle commit it on the spot, with everything before it.
     Instant
+    /// It would be committed in a transaction of its own.
+    Alone
+    /// A command of SQL*Plus, which the server doesn't know.
+    Plus
+    /// A variable that only SQL*Plus replaces.
+    Variable
+    /// It isn't known whether it can be rolled back.
+    Unsure
     /// It would leave the tab on another database.
     Moves
     /// It would stop the checks after a run from being done.
@@ -61,11 +69,12 @@ priv fn barred_mysql(ps: Vec<Word>, i: u64) -> Option<(str, Bar)> {
 /// The first thing in a piece that isn't sent even when the tab can change data. What it misses, like the COMMIT of a procedure, is seen after running.
 pub fn barred(p: Piece, engine: Engine) -> Option<Barred> {
     if engine == .MySql && p.sql.contains("/*!") { return .Some(Barred { word: "/*! */", line: p.line, why: .Blinds }) }
+    if engine == .Oracle { return barred_oracle(p.sql, p.line) }
     let ps = words(p.sql, p.line, engine)
     // Creating a procedure stores its body, it doesn't run it.
     if engine == .SqlServer && defines_routine(ps) { return .None }
     for i in 0..ps.len() {
-        let x = match engine { .SqlServer => barred_sql_server(ps, i), .Postgres => barred_postgres(ps, i), .MySql => barred_mysql(ps, i) }
+        let x = match engine { .SqlServer => barred_sql_server(ps, i), .Postgres => barred_postgres(ps, i), .MySql => barred_mysql(ps, i), .Oracle => Option<(str, Bar)>.None }
         if x is .Some(r) { return .Some(Barred { word: r.0.clone(), line: ps[i].line, why: r.1 }) }
     }
     .None
@@ -86,6 +95,7 @@ priv fn takes_all(ps: Vec<Word>, start: u64) -> bool {
 
 /// The first thing in a piece that is only committed after seeing how many rows it touched: UPDATE, DELETE, TRUNCATE or DROP. Empty if there is none.
 pub fn risk(p: Piece, engine: Engine) -> str {
+    if engine == .Oracle { return risk_oracle(p.sql) }
     let ps = words(p.sql, p.line, engine)
     if defines_routine(ps) || one_of(word(ps, 0), ["GRANT", "REVOKE", "DENY"]) { return "" }
     for i in 0..ps.len() {
@@ -104,6 +114,7 @@ pub fn runs_code(p: Piece, engine: Engine) -> bool {
     let ps = words(p.sql, p.line, engine)
     if defines_routine(ps) { return false }
     match engine {
+        .Oracle => is_block(p.sql)
         .SqlServer => { for x in ps { if x.t == "EXEC" || x.t == "EXECUTE" { return true } }; refused_sql_server(ps, 0) == "EXEC" || !one_of(word(ps, 0), KNOWN) }
         _ => one_of(word(ps, 0), ["CALL", "DO", "EXECUTE"])
     }
@@ -159,6 +170,8 @@ pub fn count_of(p: Piece, engine: Engine, counts: Vec<i64>, returned: Vec<u64>) 
         if t == "OUTPUT" || t == "RETURNING" { gives = true }
         if gives && t == "INTO" { into = true }
     }
+    // Its driver answers 1 for a block, whatever it did.
+    if engine == .Oracle && is_block(p.sql) { return .Silent }
     let sum: u64 = 0
     let quiet = counts.len() == 0
     for n in counts { if n > 0 { sum += n.to_u64() }; if n < 0 { quiet = true } }
@@ -186,7 +199,7 @@ pub fn Count.plus(a: Count, b: Count) -> Count {
 pub fn Count.rows(c: Count) -> u64 { match c { .Exact(n) | .Rough(n) => n, _ => 0 } }
 
 /// It changes the structure: what was read of it is no longer good.
-pub fn changes_structure(s: str, engine: Engine) -> bool { any_of(s, engine, ["CREATE", "ALTER", "DROP", "INTO", "EXEC", "EXECUTE", "CALL", "DO"]) }
+pub fn changes_structure(s: str, engine: Engine) -> bool { if engine == .Oracle { return is_block(s) }; any_of(s, engine, ["CREATE", "ALTER", "DROP", "INTO", "EXEC", "EXECUTE", "CALL", "DO"]) }
 
 /// A single query that returns rows, which can be asked for in part.
 pub fn one_query(p: Piece, engine: Engine) -> bool {

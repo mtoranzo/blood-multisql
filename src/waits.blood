@@ -1,0 +1,126 @@
+/// The lock limit of Oracle. A change that finds a row locked waits there forever, and no option of the session prevents it: another connection has to see it and cancel it.
+/// Seeing the sessions needs a permission that administrators usually have. Without it nothing is canceled, because a wait looks the same as a slow statement, and it says so.
+namespace bmsql.runner
+
+/// Seconds that someone else's lock is waited for, as in the other engines.
+const LOCK_S: u64 = 30
+/// A statement that ends before this is never looked at, so a normal run opens no other connection.
+const LOOK_AFTER_S: u64 = 5
+
+/// Statement in progress on a database of Oracle. `session` is how the server calls its connection, and `job` how it is canceled.
+/// `locked`: it was canceled because of the lock. `told`: it was said that the reason of the delay can't be seen.
+pub struct Wait { pub job: u64, pub db: u64, pub conn_str: str, pub session: str, pub since: u64, pub locked: bool = false, pub told: bool = false }
+
+/// The statements in progress that are looked at.
+pub struct Waits { priv list: std.sync.Mutex<Vec<Wait>> }
+
+pub fn Waits.new() -> Waits { Waits { list: std.sync.Mutex.new<Vec<Wait>>([]) } }
+
+pub fn Waits.close(move w: Waits) { let Waits { list } = move w; let _ = std.sync.Mutex.into_inner(move list) }
+
+/// Session of the connection. In a cluster the number alone isn't enough.
+pub const ORACLE_SESSION: str = "SELECT SYS_CONTEXT('USERENV', 'SID') || '/' || SYS_CONTEXT('USERENV', 'INSTANCE') FROM dual"
+
+const ORACLE_LOCKED: str = "SELECT sid || '/' || inst_id FROM gv$$session WHERE state = 'WAITING' AND wait_class = 'Application' AND blocking_session_status = 'VALID' AND wait_time_micro >= ${LOCK_S}000000"
+
+pub fn Waits.enter(w: Waits, move x: Wait) { w.list.with { mut v => v.push(move x) } }
+
+/// The statement ended. True if it was canceled because of a lock.
+pub fn Waits.leave(w: Waits, job: u64) -> bool {
+    w.list.with { mut v => {
+        for i in 0..v.len() { if v[i].job == job { let locked = v[i].locked; let _ = try v.remove(i); return locked } }
+        false
+    } }
+}
+
+/// Looks at the statements that take long until `finished`. There is one connection for each server, and `active` is where what it asks is canceled.
+/// `cancel` receives the job that waits for a lock, and `unseen` the one that takes long without anyone being able to say why.
+pub fn Waits.watch(w: Waits, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, finished: std.sync.Atomic<bool>, cancel: (u64) -> (), unseen: (Wait) -> ()) needs { bmsql.odbc.Api } {
+    let f = std.sync.WaitFlag.new()
+    // `.None` is a server that doesn't let the sessions be seen.
+    let open: Map<str, Option<bmsql.odbc.Conn>> = Map.new()
+    while !finished.load(.SeqCst) {
+        let _ = f.wait_timeout(500_000_000)
+        let now = std.perf.now_ns()
+        let slow: Vec<Wait> = w.list.with { mut v => { let out: Vec<Wait> = []; for x in v { if now >= x.since + LOOK_AFTER_S * 1_000_000_000 { out.push(x.clone()) } }; out } }
+        // Between two statements that take long, nothing is kept open: a tab can go hours without one.
+        if slow.len() == 0 && open.len() > 0 { open.for_each { _, k => if k is .Some(conn) { conn.close() } }; open = Map.new() }
+        let servers: Vec<str> = []
+        for x in slow { let s = bmsql.odbc.server_of(x.conn_str); if !servers.contains(s) { servers.push(move s) } }
+        for s in servers {
+            if finished.load(.SeqCst) { break }
+            if !open.contains(s) { let k: Option<bmsql.odbc.Conn> = try { .Some(bmsql.odbc.Conn.open(s)?) } catch { bmsql.odbc.Error.Sql { .. } => .None }; open.insert(s.clone(), k) }
+            let locked: Option<Vec<str>> = .None
+            if open.lookup(s) is .Some(kept) { if kept is .Some(conn) {
+                let k = conn
+                // `watch` cancels it if the server doesn't answer, and stopping the run does as well.
+                k.until = now + 10_000_000_000
+                locked = try { let l: Vec<str> = []; for t in k.run(ORACLE_LOCKED, active)?.tables { for r in t.rows { l.push(r[0].clone()) } }; .Some(move l) } catch { bmsql.odbc.Error.Sql { .. } => .None }
+                if locked is .None { conn.close(); open.insert(s.clone(), .None) }
+            } }
+            for x in slow {
+                if bmsql.odbc.server_of(x.conn_str) != s { continue }
+                if locked is .Some(l) { if l.contains(x.session) { w.give_up(x, cancel) } } else if now >= x.since + LOCK_S * 1_000_000_000 && w.tell_once(x) { unseen(x) }
+            }
+        }
+    }
+    open.for_each { _, k => if k is .Some(conn) { conn.close() } }
+    std.sync.WaitFlag.close(move f)
+}
+
+/// Cancels the statement, only if it is still that one: while the lock is held, the connection can't go on to the next.
+priv fn Waits.give_up(w: Waits, x: Wait, cancel: (u64) -> ()) {
+    w.list.with { mut v => for i in 0..v.len() { if v[i].job == x.job && v[i].since == x.since { v[i].locked = true; cancel(x.job) } } }
+}
+
+/// False if it was already said for that statement.
+priv fn Waits.tell_once(w: Waits, x: Wait) -> bool {
+    w.list.with { mut v => {
+        for i in 0..v.len() { if v[i].job == x.job && v[i].since == x.since { let first = !v[i].told; v[i].told = true; return first } }
+        false
+    } }
+}
+
+/// What is said of a statement that was canceled because of a lock.
+pub fn locked_text(lang: bmsql.lang.Lang) -> str { lang.tr("It waited $LOCK_S s for something that another session has locked", "Esperó $LOCK_S s algo que otra sesión tiene bloqueado") }
+
+/// What is said of one that takes long, when the sessions can't be seen.
+pub fn unseen_text(lang: bmsql.lang.Lang) -> str { lang.tr("It has been running for $LOCK_S s. Your user's permission doesn't let it see whether it's waiting for something that another session has locked. You can stop it.", "Lleva $LOCK_S s. El permiso de tu usuario no deja ver si espera algo que otra sesión tiene bloqueado. Podés detenerla.") }
+
+// ---- What is asked to an Oracle server by whoever runs something that writes
+
+/// Identifies the transaction. The commits of the session are there for what a procedure commits apart, in an autonomous transaction, and that doesn't touch this one.
+/// Seeing them needs a permission; without it there is only the transaction.
+const M_ORACLE: str = "SELECT COALESCE(DBMS_TRANSACTION.LOCAL_TRANSACTION_ID, 'none') || '/' || (SELECT s.value FROM v$$mystat s JOIN v$$statname n ON n.statistic# = s.statistic# WHERE n.name = 'user commits') FROM dual"
+const M_ORACLE_ALONE: str = "SELECT COALESCE(DBMS_TRANSACTION.LOCAL_TRANSACTION_ID, 'none') FROM dual"
+
+/// Starts the transaction, which otherwise wouldn't exist until the first change, and returns the query that identifies it.
+pub fn open_oracle(conn: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let _ = conn.run("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", active)?
+    let _ = conn.scalar("SELECT DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE) FROM dual", active)?
+    try { let _ = conn.scalar(M_ORACLE, active)?; M_ORACLE.clone() } catch { bmsql.odbc.Error.Sql { .. } => M_ORACLE_ALONE.clone() }
+}
+
+/// What the blocks left with DBMS_OUTPUT, in one row and with a line break after each message.
+const ORACLE_SAID: str = "WITH FUNCTION said RETURN CLOB IS l VARCHAR2(32767); s INTEGER; r CLOB; BEGIN LOOP DBMS_OUTPUT.GET_LINE(l, s); EXIT WHEN s <> 0; r := r || l || CHR(10); END LOOP; RETURN r; END; SELECT said() FROM dual"
+
+/// Its messages. If they can't be read, the script did its job all the same.
+pub fn said(conn: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<str> needs { bmsql.odbc.Api } {
+    let s = conn.run_whole(ORACLE_SAID, active, 1) catch { bmsql.odbc.Error.Sql { .. } => return [] }
+    if s.tables.len() == 0 || s.tables[0].rows.len() == 0 || s.tables[0].rows[0][0] == "NULL" { return [] }
+    let t = s.tables[0].rows[0][0].clone()
+    if t.ends_with("\n") { t = t[0..t.len() - 1].clone() }
+    t.split("\n")
+}
+
+/// `26ai` or `19c`, as people call them; if the name doesn't say it, the number.
+pub const ORACLE_VERSION: str = "SELECT COALESCE(REGEXP_SUBSTR(product, '[0-9]+[a-z]+'), version) FROM product_component_version WHERE ROWNUM = 1"
+
+/// Size of the schema in MB. Without permission only one's own is known.
+const ORACLE_SIZE: str = "SELECT ROUND(COALESCE(SUM(bytes), 0) / 1024) FROM dba_segments WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
+const ORACLE_OWN_SIZE: str = "SELECT CASE WHEN SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') = SYS_CONTEXT('USERENV', 'SESSION_USER') THEN (SELECT ROUND(COALESCE(SUM(bytes), 0) / 1024) FROM user_segments) END FROM dual"
+
+priv fn oracle_size(c: Channel, conn: bmsql.odbc.Conn) -> Option<u64> needs { bmsql.odbc.Api } {
+    let t = conn.scalar(ORACLE_SIZE, c.active) catch { bmsql.odbc.Error.Sql { .. } => conn.scalar(ORACLE_OWN_SIZE, c.active) catch { bmsql.odbc.Error.Sql { .. } => "" } }
+    bmsql.catalog.number(t)
+}

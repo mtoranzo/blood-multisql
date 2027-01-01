@@ -1,0 +1,285 @@
+/// The driver of an engine that isn't on this PC: offering it when it is needed, how its installation goes and how to do it by hand.
+namespace bmsql.window
+
+pub enum Drive {
+    Accept
+    License
+    Install
+    /// Stops the download.
+    Stop
+    ByHand
+    /// From doing it by hand, back to the offer.
+    Offer
+    Page
+    Copy
+    /// Looks again whether it is there.
+    Check
+    /// Goes on with what needed it.
+    GoOn
+}
+
+/// `engine` is the one being looked at, and `missing` whether its driver isn't installed. `job` is the installation in progress, or 0, and `job_engine` what it installs.
+/// `reason` is why it wasn't installed, and `again` what the user was doing.
+pub struct DriverOffer {
+    pub engine: bmsql.sql.Engine = .SqlServer
+    pub missing: bool = false
+    pub runtime: bool = true
+    pub accepted: bool = false
+    pub job: u64 = 0
+    pub jobs: u64 = 0
+    pub job_engine: bmsql.sql.Engine = .SqlServer
+    pub progress: bmsql.driver.Progress = bmsql.driver.Progress {}
+    pub reason: bmsql.driver.Outcome = .Installed
+    /// It was just installed.
+    pub arrived: bool = false
+    /// It was looked for again, and it isn't there.
+    pub still: bool = false
+    pub by_hand: bool = false
+    pub again: Option<Msg> = .None
+    /// Where the dialog goes back to.
+    pub back: Dialog = .NoneOpen
+    /// The user didn't want to install them now: looking at their servers doesn't ask again.
+    pub declined: Vec<bmsql.sql.Engine> = []
+}
+
+/// The engine being looked at is the one being installed.
+fn State.is_installing(s: State) -> bool { s.driver.job != 0 && s.driver.job_engine == s.driver.engine }
+
+/// This version knows how to install it, and nothing that it needs is missing.
+fn State.can_install(s: State) -> bool { !(bmsql.driver.kit(s.driver.engine) is .None) && (s.driver.engine != .Oracle || s.driver.runtime) }
+
+/// Looks whether the driver of an engine is there.
+fn State.look_for_driver(mut s: State, m: bmsql.sql.Engine) needs { bmsql.odbc.Api, bmsql.driver.Api } {
+    if s.driver.engine != m { s.driver.accepted = false }
+    s.driver.engine = m
+    s.driver.missing = bmsql.odbc.driver_of(m).len() == 0
+    s.driver.runtime = bmsql.driver.has_runtime()
+    s.driver.arrived = false
+    s.driver.still = false
+    s.driver.reason = .Installed
+    s.driver.by_hand = !s.can_install()
+}
+
+/// Servers that something is going to connect to, among what can offer the driver.
+fn State.servers_for(s: State, msg: Msg) -> Vec<u64> {
+    match msg {
+        .Validate | .Check | .Execute | .TestSelection | .Compare | .Retry => { let out: Vec<u64> = []; for b in s.cfg.lists[s.cfg.list].dbs { if b.include { out.push(b.server) } }; out }
+        .CompareSpot(x) | .CompareReference(x) | .CompareOther(x) => [x.server]
+        .Explore(x) => match x {
+            .Server(id) => [id]
+            .Open(spot) | .Refresh(spot) => [spot.server]
+            .Retry => { let out: Vec<u64> = []; for h in s.failing() { out.push(s.x.hosts[h].id) }; out }
+            _ => []
+        }
+        .Query(x) => match x { .Run(_) | .Estimate | .RunReal => { let .Some(q) = s.query() else { return [] }; [s.x.queries[q].server] }, _ => [] }
+        _ => []
+    }
+}
+
+/// If what is going to be done needs a driver that isn't there, offers it. Returns whether to stop: looking at a server goes on, and shows why it can't be read.
+fn State.offer_driver(mut s: State, msg: Msg) -> bool needs { bmsql.odbc.Api, bmsql.driver.Api } {
+    let looked: Vec<bmsql.sql.Engine> = []
+    for id in s.servers_for(msg) {
+        let .Some(srv) = s.cfg.server(id) else { continue }
+        if looked.contains(srv.engine) { continue }
+        looked.push(srv.engine)
+        if bmsql.odbc.driver_of(srv.engine).len() > 0 { continue }
+        let looking = msg is .Explore(_)
+        if looking && !(msg is .Explore(.Retry)) && s.driver.declined.contains(srv.engine) { return false }
+        s.look_for_driver(srv.engine)
+        s.driver.back = .NoneOpen
+        s.driver.again = if looking { .None } else { .Some(msg.clone()) }
+        s.dialog = .Driver
+        return !looking
+    }
+    false
+}
+
+fn State.driving(mut s: State, m: bmsql.worker.Desk, x: Drive, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bmsql.system.Api, bmsql.credentials.Api, bmsql.odbc.Api, bmsql.driver.Api } {
+    let engine = s.driver.engine
+    match x {
+        .Accept => s.driver.accepted = !s.driver.accepted
+        .License => { if bmsql.driver.kit(engine) is .Some(k) { let _ = bmsql.driver.browse(k.license) } }
+        .Install => {
+            let .Some(k) = bmsql.driver.kit(engine) else { return }
+            if s.driver.job != 0 || !s.can_install() || (k.license.len() > 0 && !s.driver.accepted) { return }
+            s.driver.jobs += 1
+            s.driver.job = s.driver.jobs
+            s.driver.job_engine = engine
+            s.driver.progress = bmsql.driver.Progress { id: s.driver.job, step: .Downloading }
+            s.driver.reason = .Installed
+            m.installer.ask(s.driver.job, engine)
+        }
+        .Stop => s.stop_download(m)
+        .ByHand => s.show_steps(.Installed)
+        .Offer => { s.driver.by_hand = false; s.driver.still = false; s.driver.reason = .Installed; if s.driver.back == .Server { s.dialog = .Server } }
+        .Page => { let _ = bmsql.driver.browse(bmsql.driver.page(engine)) }
+        .Copy => s.copied = bmsql.system.copy_text(bmsql.driver.steps_text(engine, s.driver.runtime, s.lang))
+        .Check => {
+            s.driver.runtime = bmsql.driver.has_runtime()
+            if bmsql.odbc.driver_of(engine).len() > 0 { s.driver_arrived(m) } else { s.driver.still = true }
+        }
+        .GoOn => { let next = s.driver.again.clone(); s.close_driver(m); if next is .Some(x) { cmds.send(x) } }
+    }
+}
+
+/// How to do it by hand, with the reason if it was tried.
+fn State.show_steps(mut s: State, reason: bmsql.driver.Outcome) {
+    s.driver.by_hand = true
+    s.driver.still = false
+    s.driver.reason = reason
+    s.copied = false
+    if s.dialog == .Server { s.driver.back = .Server; s.driver.again = .None }
+    s.dialog = .Driver
+}
+
+/// It only stops a download: what Windows is already installing ends on its own.
+fn State.stop_download(mut s: State, m: bmsql.worker.Desk) {
+    if s.driver.job == 0 || (s.driver.progress.step != .Downloading && s.driver.progress.step != .Checking) { return }
+    m.installer.cancel(s.driver.job)
+    s.driver.job = 0
+}
+
+/// Closes the dialog of the driver.
+fn State.close_driver(mut s: State, m: bmsql.worker.Desk) {
+    s.stop_download(m)
+    if s.driver.back == .NoneOpen && !s.driver.arrived && !s.driver.declined.contains(s.driver.engine) { s.driver.declined.push(s.driver.engine) }
+    s.driver.again = .None
+    s.dialog = s.driver.back
+    s.driver.back = .NoneOpen
+}
+
+/// The driver is there: what couldn't be read without it is read.
+priv fn State.driver_arrived(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    s.driver.missing = false
+    s.driver.arrived = true
+    s.driver.still = false
+    s.driver.by_hand = false
+    s.driver.reason = .Installed
+    if s.dialog == .Driver && s.driver.back == .Server { s.dialog = .Server; s.driver.back = .NoneOpen }
+    for h in 0..s.x.hosts.len() {
+        if s.engine_of(s.x.hosts[h].id) != s.driver.engine { continue }
+        s.x.hosts[h].error = ""
+        for p in 0..s.x.hosts[h].places.len() { s.x.hosts[h].places[p].error = "" }
+    }
+    s.look(m, false)
+    if s.dialog == .Server && s.from_lists { s.list_dbs(m, .None) }
+}
+
+/// Brings what the installation says. Without a dialog to show it in, it only looks whether the driver is there.
+fn State.take_driver(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.driver.job == 0 { return }
+    let p = m.installer.progress()
+    if p.id != s.driver.job { return }
+    s.driver.progress = p
+    if p.step != .Ended { return }
+    s.driver.job = 0
+    let there = bmsql.odbc.driver_of(s.driver.job_engine).len() > 0
+    let seen = s.driver.job_engine == s.driver.engine && (s.dialog == .Driver || s.dialog == .Server)
+    if there { if s.driver.job_engine == s.driver.engine { s.driver_arrived(m) }; return }
+    if seen { s.show_steps(if p.outcome == .Installed { .Unseen } else { p.outcome }) }
+}
+
+/// The user comes back to the window: perhaps from installing it.
+fn State.look_again(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+    if (s.dialog != .Driver && s.dialog != .Server) || !s.driver.missing || s.driver.job != 0 { return }
+    if bmsql.odbc.driver_of(s.driver.engine).len() > 0 { s.driver_arrived(m) }
+}
+
+// ---- Drawing
+
+/// Bytes as the pages of the makers write them.
+fn megabytes(n: u64) -> str { "${(n + 500_000) / 1_000_000}" }
+
+priv fn progress_text(s: State, t: Theme, name: str, total: u64) -> str {
+    match s.driver.progress.step {
+        .Downloading => t.lang.tr("Downloading the $name driver: ${megabytes(s.driver.progress.done)} of ${megabytes(total)} MB", "Descargando el controlador de $name: ${megabytes(s.driver.progress.done)} de ${megabytes(total)} MB")
+        .Checking => t.lang.tr("Checking that the $name driver is authentic…", "Comprobando que el controlador de $name sea auténtico…")
+        .Permission => t.lang.tr("Windows is asking for administrator permission. If you don't see its window, look for it in the taskbar.", "Windows está pidiendo permiso de administrador. Si no ves su ventana, buscala en la barra de tareas.")
+        _ => t.lang.tr("Installing the $name driver…", "Instalando el controlador de $name…")
+    }
+}
+
+/// That the driver is missing and what can be done, or how its installation goes. It goes in the dialog of the server and in its own.
+priv fn driver_offer(mut v: ui.View<Msg>, s: State, t: Theme, u: f32) {
+    let d = s.driver
+    let name = d.engine.name()
+    v.col("driver", ui.Box { gap: 6.0 }) { mut v =>
+        if d.arrived { paragraph(mut v, t.ok, "arrived", t.lang.tr("The $name driver is installed.", "El controlador de $name está instalado."), u); v.describe_live_polite(); return }
+        if s.is_installing() {
+            let total = if bmsql.driver.kit(d.engine) is .Some(k) { k.size() } else { 1 }
+            paragraph(mut v, t.ink, "step", progress_text(s, t, name, total), u)
+            v.describe_live_polite()
+            let stoppable = d.progress.step == .Downloading || d.progress.step == .Checking
+            if stoppable {
+                let back_color = v.style(ui.Style { bg: .Some(t.line), radius: 2.5, clip_children: true })
+                v.row("progress", ui.Box { w: fixed(u), h: fixed(5.0), style: back_color }) { mut v =>
+                    let st = v.style(ui.Style { bg: .Some(t.accent), radius: 2.5 })
+                    v.rect("r", ui.Box { w: fixed(std.num.min(u * d.progress.done.to_f32() / total.to_f32(), u)), h: fixed(5.0), style: st })
+                }
+                button(mut v, t, "stop", t.lang.tr("Cancel the download", "Cancelar la descarga"), "", .Plain, true, .Driver(.Stop))
+            }
+            return
+        }
+        bold(mut v, "missing", t.lang.tr("The $name driver is missing on this PC.", "Falta el controlador de $name en esta PC."), t.warn)
+        let .Some(k) = bmsql.driver.kit(d.engine) else {
+            paragraph(mut v, t.ink, "from", t.lang.tr("Download it from the page of its maker and install it.", "Descargalo de la página del fabricante e instalalo."), u)
+            v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                button(mut v, t, "page", t.lang.tr("Open the maker's page", "Abrir la página del fabricante"), "", .Plain, true, .Driver(.Page))
+                button(mut v, t, "check", t.lang.tr("Check again", "Comprobar de nuevo"), "", .Plain, true, .Driver(.Check))
+            }
+            if d.still { still_missing(mut v, t, u) }
+            return
+        }
+        if !s.can_install() {
+            paragraph(mut v, t.ink, "from", bmsql.driver.reason(.NoRuntime, d.engine, t.lang), u)
+            v.row("buttons", ui.Box { gap: 8.0 }) { mut v => button(mut v, t, "by_hand", t.lang.tr("How to install it", "Cómo instalarlo"), "", .Plain, true, .Driver(.ByHand)) }
+            return
+        }
+        paragraph(mut v, t.ink, "from", t.lang.tr("It is downloaded from ${k.site} (${megabytes(k.size())} MB). Windows will ask for administrator permission.", "Se descarga de ${k.site} (${megabytes(k.size())} MB). Windows va a pedir permiso de administrador."), u)
+        if k.license.len() > 0 {
+            let owner = if d.engine == .SqlServer { "Microsoft" } else { name }
+            v.row("license", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                option(mut v, t, "accept", t.lang.tr("I accept $owner's license", "Acepto la licencia de $owner"), mark(d.accepted), true, .Driver(.Accept))
+                button_of(mut v, t, "read", t.lang.tr("Read the license", "Leer la licencia"), "", "", .Flat, true, 26.0, .Driver(.License))
+            }
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, t, "install", t.lang.tr("Install the driver", "Instalar el controlador"), "", .Primary, d.job == 0 && (k.license.len() == 0 || d.accepted), .Driver(.Install))
+            button(mut v, t, "by_hand", t.lang.tr("I'd rather do it myself", "Prefiero hacerlo yo"), "", .Plain, true, .Driver(.ByHand))
+        }
+    }
+}
+
+priv fn still_missing(mut v: ui.View<Msg>, t: Theme, u: f32) { paragraph(mut v, t.warn, "still", t.lang.tr("It still isn't on this PC. If you just installed it, restart the application.", "Todavía no está en esta PC. Si lo acabás de instalar, reiniciá la aplicación."), u); v.describe_live_polite() }
+
+priv fn driver_dialog(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
+    let u = w - 36.0
+    let d = s.driver
+    let name = d.engine.name()
+    let by_hand = d.by_hand && !d.arrived && !s.is_installing()
+    dialog_box(mut v, s, t, "d_driver", t.lang.tr("$name driver", "Controlador de $name"), w, { mut v =>
+        if !by_hand { driver_offer(mut v, s, t, u); return }
+        let reason = bmsql.driver.reason(if !d.runtime && d.engine == .Oracle && d.reason == .Installed { .NoRuntime } else { d.reason }, d.engine, t.lang)
+        if reason.len() > 0 { paragraph(mut v, t.err, "reason", reason, u); v.describe_live_polite() } else { bold(mut v, "missing", t.lang.tr("The $name driver is missing on this PC.", "Falta el controlador de $name en esta PC."), t.warn) }
+        paragraph(mut v, t.ink, "how", t.lang.tr("To install it by hand, or to ask whoever administers this PC:", "Para instalarlo a mano, o pedírselo a quien administra esta PC:"), u)
+        let l = bmsql.driver.steps(d.engine, d.runtime, t.lang)
+        for i in 0..l.len() {
+            v.row_at("step", i, ui.Box { gap: 6.0 }) { mut v =>
+                cell(mut v, "n", "${i + 1}.", 18.0, t.dim, ui.FACE_REGULAR, false)
+                paragraph(mut v, t.ink, "p", l[i], u - 24.0)
+            }
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, t, "page", t.lang.tr("Open the maker's page", "Abrir la página del fabricante"), "", .Plain, true, .Driver(.Page))
+            button(mut v, t, "copy_text", if s.copied { t.lang.tr("Copied", "Copiado") } else { t.lang.tr("Copy the steps", "Copiar los pasos") }, "", .Plain, true, .Driver(.Copy))
+        }
+        if d.still { still_missing(mut v, t, u) }
+    }) { mut v =>
+        if by_hand && s.can_install() { button(mut v, t, "offer", t.lang.tr("Install it from here", "Instalarlo desde acá"), "", .Plain, true, .Driver(.Offer)) }
+        v.space()
+        if by_hand { button(mut v, t, "check", t.lang.tr("Check again", "Comprobar de nuevo"), "", .Primary, true, .Driver(.Check)) }
+        if d.arrived && !(d.again is .None) { button(mut v, t, "go_on", t.lang.tr("Continue", "Continuar"), "", .Primary, true, .Driver(.GoOn)) }
+        button(mut v, t, "close", if d.back == .Server { t.lang.tr("Back", "Volver") } else if d.arrived || by_hand || s.is_installing() { t.lang.tr("Close", "Cerrar") } else { t.lang.tr("Not now", "Ahora no") }, "", .Plain, true, .Close)
+    }
+}

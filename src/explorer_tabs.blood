@@ -204,10 +204,10 @@ priv fn server_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, he
     let used = page_problem(mut v, t, h.error, w)
     if !h.read { if h.error.len() == 0 { empty_state(mut v, t, t.lang.tr("Reading the databases…", "Leyendo las bases…"), w) }; return }
     let (n, kb, old) = bmsql.explore.totals(h)
-    // Without the permission, the number would be of only some of them.
-    let (all, waiting) = if p.sessions is .Some(x) { if x.partial { ("–", 0u64) } else { ("${x.list.len()}", bmsql.sessions.blocked(x.list)) } } else { ("–", 0u64) }
+    // Without the permission, the number would be of only some of them. In Oracle only their texts are missing.
+    let (all, waiting) = if p.sessions is .Some(x) { if x.partial && s.engine_of(p.spot.server) != .Oracle { ("–", 0u64) } else { ("${x.list.len()}", bmsql.sessions.blocked(x.list)) } } else { ("–", 0u64) }
     let held = if all == "–" { "–" } else { "$waiting" }
-    figures(mut v, t, [(t.lang.tr("Databases", "Bases"), "$n", false), (t.lang.tr("Space used", "Espacio usado"), bmsql.explore.kb_text(kb, t.lang), false), (t.lang.tr("No backup in 48 h", "Sin backup en 48 h"), if old is .Some(x) { "$x" } else { unavailable(t) }, (old ?? 0) > 0), (t.lang.tr("Sessions", "Sesiones"), all, false), (t.lang.tr("Blocked", "Bloqueadas"), held, waiting > 0)])
+    figures(mut v, t, [(t.lang.tr("Databases", "Bases"), "$n", false), (t.lang.tr("Space used", "Espacio usado"), size_or(t, kb), false), (t.lang.tr("No backup in 48 h", "Sin backup en 48 h"), if old is .Some(x) { "$x" } else { unavailable(t) }, (old ?? 0) > 0), (t.lang.tr("Sessions", "Sesiones"), all, false), (t.lang.tr("Blocked", "Bloqueadas"), held, waiting > 0)])
     rule(mut v, t, "rf")
     section_tabs(t, mut v, [t.lang.tr("Databases", "Bases"), t.lang.tr("Sessions", "Sesiones")], std.num.min(p.section, 1))
     rule(mut v, t, "rs")
@@ -234,7 +234,7 @@ priv fn sessions_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, 
     let .Some(x) = p.sessions else { if p.error.len() == 0 { empty_state(mut v, t, t.lang.tr("Reading the sessions…", "Leyendo las sesiones…"), w) }; return }
     let when = if p.ticket != 0 { t.lang.tr("Reading the sessions…", "Leyendo las sesiones…") } else { t.lang.tr("Read at ${p.at}.", "Leído a las ${p.at}.") }
     let notes: Vec<str> = []
-    if x.partial { notes.push(if s.engine_of(p.spot.server) == .Postgres { t.lang.tr("Your user's permission doesn't let it see what the sessions of others do.", "El permiso de tu usuario no deja ver qué hacen las sesiones de otros.") } else { t.lang.tr("Your user's permission only lets it see its own sessions.", "El permiso de tu usuario solo deja ver sus propias sesiones.") }) }
+    if x.partial { notes.push(if s.engine_of(p.spot.server) == .Oracle { t.lang.tr("Your user's permission doesn't let it see what the sessions run.", "El permiso de tu usuario no deja ver qué ejecutan las sesiones.") } else if s.engine_of(p.spot.server) == .Postgres { t.lang.tr("Your user's permission doesn't let it see what the sessions of others do.", "El permiso de tu usuario no deja ver qué hacen las sesiones de otros.") } else { t.lang.tr("Your user's permission only lets it see its own sessions.", "El permiso de tu usuario solo deja ver sus propias sesiones.") }) }
     if x.list.len() >= bmsql.sessions.MOST { let n = bmsql.explore.thousands(bmsql.sessions.MOST, t.lang); notes.push(t.lang.tr("Only the first $n are shown.", "Se muestran las primeras $n.")) }
     let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
     v.row("read", ui.Box { h: fixed(26.0), align: .Center, gap: 8.0, style: bar }) { mut v => text(mut v, "n", when, t.dim); v.describe_live_polite() }
@@ -249,7 +249,7 @@ priv fn sessions_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, 
         let y = x.list[l.session]
         let blocks = y.by.len() > 0 || l.blocks > 0
         match k {
-            0 => ("${"    ".repeat(std.num.min(l.level, 8))}${y.id}${if y.own { t.lang.tr(" · this application", " · esta aplicación") } else { "" }}", blocks)
+            0 => ("${"    ".repeat(std.num.min(l.level, 8))}${bmsql.sessions.id_text(y.id)}${if y.own { t.lang.tr(" · this application", " · esta aplicación") } else { "" }}", blocks)
             1 => (y.user.clone(), false)
             2 => (y.db.clone(), false)
             3 => (y.doing.text(t.lang), blocks)
@@ -346,7 +346,11 @@ priv fn object_page(s: State, t: Theme, mut v: ui.View<Msg>, p: Page, w: f32, he
                 (match c { 0 => std.text.join(q.columns, ", "), 1 => if q.out { t.lang.tr("points to", "apunta a") } else { t.lang.tr("used by", "la usa") }, _ => "${q.other} (${std.text.join(q.other_columns, ", ")})" }, false)
             }
         }
-        _ => if d.lines.len() == 0 { empty_state(mut v, t, t.lang.tr("Definition not available: it's encrypted or you don't have permission to see it.", "Definición no disponible: está cifrada o no tenés permiso para verla."), w) } else { definition(s, t, mut v, d, w, free - used) }
+        _ => if d.lines.len() == 0 { empty_state(mut v, t, t.lang.tr("Definition not available: it's encrypted or you don't have permission to see it.", "Definición no disponible: está cifrada o no tenés permiso para verla."), w) } else {
+            // Partitions, for example, or an expression that the user can't see.
+            let short = if d.known { 0.0 } else { page_problem(mut v, t, t.lang.tr("The definition isn't complete: part of it can't be shown here.", "La definición no está completa: hay partes que no se pueden mostrar acá."), w) }
+            definition(s, t, mut v, d, w, free - used - short)
+        }
     }
 }
 

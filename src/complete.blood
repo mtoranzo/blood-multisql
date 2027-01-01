@@ -12,14 +12,15 @@ pub struct Completion { pub typed: u64 = 0, pub list: Vec<Suggestion> = [], pub 
 
 const MOST: u64 = 200
 
+/// Oracle keeps in upper case what was written without quotes, so only those names can go without them.
 fn quote(name: str, engine: Engine) -> str {
     let plain = name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9') && !is_reserved(std.text.ascii_upper_str(name.clone()), engine)
     for i in 0..name.len() {
         let b = name.byte(i)
-        if !is_word_byte(b) || (engine == .Postgres && ((b >= 'A' && b <= 'Z') || b == '@' || b == '#')) { plain = false; break }
+        if !is_word_byte(b) || (engine == .Postgres && ((b >= 'A' && b <= 'Z') || b == '@' || b == '#')) || (engine == .Oracle && (!((b >= 'A' && b <= 'Z') || (i > 0 && ((b >= '0' && b <= '9') || b == '_' || b == '$' || b == '#'))))) { plain = false; break }
     }
     if plain { return name.clone() }
-    match engine { .SqlServer => "[${name.replace("]", "]]")}]", .Postgres => "\"${name.replace("\"", "\"\"")}\"", .MySql => "`${name.replace("`", "``")}`" }
+    match engine { .SqlServer => "[${name.replace("]", "]]")}]", .Postgres | .Oracle => "\"${name.replace("\"", "\"\"")}\"", .MySql => "`${name.replace("`", "``")}`" }
 }
 
 /// With its schema, unless it is the usual one.
@@ -232,9 +233,10 @@ priv fn alias_for(name: str, taken: Vec<str>, engine: Engine) -> str {
         if is_reserved(u, engine) || one_of(u, KEYWORDS) || one_of(u, NOT_ALIAS) { continue }
         let there = false
         for y in taken { if y == x { there = true } }
-        if !there { return x.clone() }
+        if !there { return if engine == .Oracle { u } else { x.clone() } }
     }
-    "$initials${taken.len() + 100}"
+    let last = "$initials${taken.len() + 100}"
+    if engine == .Oracle { std.text.ascii_upper_str(last) } else { last }
 }
 
 /// `a.x = b.y`, for each column.
@@ -268,8 +270,50 @@ priv fn rows_text(x: bmsql.names.Table, engine: Engine, lang: bmsql.lang.Lang) -
 /// The cursor, seen from the text. `at` is the piece being written, or the one that follows, and `start` where its name begins, with what goes before its dots.
 priv struct Spot { at: u64, start: u64, typing: bool, dotted: bool, owners: Vec<str>, asked: bool, small: bool, next: u8 }
 
+priv fn is_small(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+/// Whether what the user is writing goes in lower case: what is being typed says it, or else the name that is closest.
+priv fn writes_small(s: str, at: u64, engine: Engine) -> bool {
+    let start = at
+    while start > 0 && is_word_byte(s.byte(start - 1)) { start -= 1 }
+    if start < at { return is_small(s.byte(start)) }
+    let .Some((from, to)) = extent(s, start, engine) else { return false }
+    let ps = tokens(s, from, to, engine)
+    let k: u64 = 0
+    while k < ps.len() && ps[k].start < start { k += 1 }
+    for named in [true, false] {
+        for j in 0..ps.len() {
+            let i = if j < k { k - 1 - j } else { j }
+            if is_name(ps[i]) && !ps[i].quoted && is_keyword(ps[i]) != named { return is_small(s.byte(ps[i].start)) }
+        }
+    }
+    false
+}
+
+/// A suggestion in lower case, except for what goes in quotes.
+priv fn in_small(t: str) -> str {
+    let out: Vec<str> = []
+    let quoted = false
+    for x in t.split("\"") { out.push(if quoted { x.clone() } else { std.text.ascii_lower_str(x.clone()).replace(" on ", " ON ").replace(" and ", " AND ") }); quoted = !quoted }
+    std.text.join(out, "\"")
+}
+
 /// What can go at byte `at` of the text. `used` is how many times the user chose each name, and `asked` if it was requested with Ctrl+Space.
+/// Oracle says its names in upper case, and there they are written the way the user is writing.
 pub fn complete(s: str, at: u64, engine: Engine, names: bmsql.names.Names, used: Map<str, u64>, asked: bool, lang: bmsql.lang.Lang) -> Completion {
+    let out = suggest(s, at, engine, names, used, asked, lang)
+    if engine != .Oracle || out.list.len() == 0 || !writes_small(s, at, engine) { return out }
+    for i in 0..out.list.len() {
+        // The words of the language already follow what is typed, and the columns of a `*` have no name of their own.
+        if out.list[i].name.len() == 0 && s.byte(std.num.max(at, 1) - 1) != '*' { continue }
+        if out.list[i].name.len() > 0 { out.list[i].text = in_small(out.list[i].text) } else { out.list[i].detail = in_small(out.list[i].detail) }
+        out.list[i].insert = in_small(out.list[i].insert)
+    }
+    out
+}
+
+/// The same, with the names as the database has them.
+priv fn suggest(s: str, at: u64, engine: Engine, names: bmsql.names.Names, used: Map<str, u64>, asked: bool, lang: bmsql.lang.Lang) -> Completion {
     let start = at
     while start > 0 && is_word_byte(s.byte(start - 1)) { start -= 1 }
     let typed = at - start
@@ -333,7 +377,8 @@ priv fn after_top(c: Scene, i: u64) -> bool {
 
 priv fn tables(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, used: Map<str, u64>, lang: bmsql.lang.Lang, mut f: Finder) {
     if c.owners.len() > 1 { return }
-    let owner = if c.owners.len() == 1 { std.text.lower(c.owners[0]) } else { "" }
+    let owned = c.owners.len() == 1
+    let owner = if owned { names.schema(c.owners[0]) } else { "" }
     let usual = bmsql.catalog.default_schema(engine)
     let next = if c.typing { c.at + 1 } else { c.at }
     let has_alias = up_at(sc.ps, next) == "AS" || (next < sc.ps.len() && can_name(sc.ps[next]))
@@ -357,14 +402,14 @@ priv fn tables(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, use
                     let other = if out { k.to } else { k.from }
                     let (my, their) = if out { (k.columns.clone(), k.others.clone()) } else { (k.others.clone(), k.columns.clone()) }
                     let t = names.tables[other]
-                    if owner.len() > 0 && std.text.lower(t.schema) != owner { continue }
+                    if owned && std.text.lower(t.schema) != owner { continue }
                     let (present, done) = (false, false)
                     for x in here { if x.1 == other && x.0 != h.0 { present = true; if compared(sc.ps, mine, my[0], label(sc.sources[x.0]), their[0]) { done = true } } }
                     if done { continue }
                     if f.rank(if present { 1 } else { 0 }, t.name, used) is .Some(rank) {
                         let alias = alias_for(t.name, taken, engine)
                         let on = condition(alias, their, mine, my, engine)
-                        let name = if owner.len() > 0 { quote(t.name, engine) } else { reference_of(t.schema, t.name, engine) }
+                        let name = if owned { quote(t.name, engine) } else { reference_of(t.schema, t.name, engine) }
                         f.add(rank, Suggestion { text: "$name $alias ON $on", insert: "$name $alias ON $on", detail: lang.tr("by key", "por clave"), name: t.name.clone() })
                     }
                 }
@@ -373,7 +418,7 @@ priv fn tables(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, use
     }
     let group: u64 = if with_on { 2 } else { 0 }
     let on = if with_on { " ON " } else { "" }
-    if owner.len() == 0 && sc.want != .Target {
+    if !owned && sc.want != .Target {
         for w in sc.ctes {
             if w.statement != statement { continue }
             if f.rank(group, w.name, used) is .Some(rank) { let t = "${quote(w.name, engine)}${if with_alias { " ${alias_for(w.name, taken, engine)}" } else { "" }}"; f.add(rank, Suggestion { text: t.clone(), insert: "$t$on", detail: "WITH", name: w.name.clone() }) }
@@ -383,16 +428,16 @@ priv fn tables(sc: Scene, names: bmsql.names.Names, c: Spot, engine: Engine, use
     let picked: Vec<(u64, u64)> = []
     for i in 0..names.tables.len() {
         let t = names.tables[i]
-        if owner.len() > 0 && !(t.schema.len() == owner.len() && std.text.lower(t.schema) == owner) { continue }
+        if owned && !(t.schema.len() == owner.len() && std.text.lower(t.schema) == owner) { continue }
         let level = bmsql.names.level(f.typed, t.name)
         // Whoever starts with the schema also finds its tables.
-        if level != 0 && owner.len() == 0 && t.schema != usual { if bmsql.names.level(f.typed, t.schema) == 0 { level = std.num.min(level, 1) } }
+        if level != 0 && !owned && t.schema != usual { if bmsql.names.level(f.typed, t.schema) == 0 { level = std.num.min(level, 1) } }
         if f.place(group, level, t.name, used) is .Some(rank) { picked.push((rank, i)) }
     }
     picked.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
     for k in 0..std.num.min(picked.len(), MOST) {
         let t = names.tables[picked[k].1]
-        let name = if owner.len() > 0 { quote(t.name, engine) } else { reference_of(t.schema, t.name, engine) }
+        let name = if owned { quote(t.name, engine) } else { reference_of(t.schema, t.name, engine) }
         let text = if with_alias { "$name ${alias_for(t.name, taken, engine)}" } else { name }
         f.found.push((picked[k].0, Suggestion { text: text.clone(), insert: "$text$on", detail: rows_text(t, engine, lang), name: t.name.clone() }))
     }
@@ -490,8 +535,11 @@ priv fn assigns(c: Scene, at: u64, p: u64) -> bool {
 priv fn routines(names: bmsql.names.Names, c: Spot, engine: Engine, procedures: bool, group: u64, used: Map<str, u64>, lang: bmsql.lang.Lang, mut f: Finder) {
     if c.owners.len() > 1 { return }
     for x in names.routines {
-        if x.procedure != procedures || (c.owners.len() == 1 && !same_name(x.schema, c.owners[0])) { continue }
-        if f.rank(group, x.name, used) is .Some(rank) {
+        if x.procedure != procedures || (c.owners.len() == 1 && std.text.lower(x.schema) != names.schema(c.owners[0])) { continue }
+        let level = bmsql.names.level(f.typed, x.name)
+        // Whoever starts with the package also finds its members.
+        if engine == .Oracle && level != 0 && c.owners.len() == 0 && x.schema.len() > 0 { if bmsql.names.level(f.typed, x.schema) == 0 { level = std.num.min(level, 1) } }
+        if f.place(group, level, x.name, used) is .Some(rank) {
             // SQL Server asks for the schema of a function, even if it is the usual one.
             let name = if c.owners.len() == 1 { quote(x.name, engine) } else if !procedures && engine == .SqlServer { "${quote(x.schema, engine)}.${quote(x.name, engine)}" } else { reference_of(x.schema, x.name, engine) }
             f.add(rank, Suggestion { text: name.clone(), insert: if procedures || c.next == '(' { name } else { "$name(" }, detail: if procedures { lang.tr("procedure", "procedimiento") } else { lang.tr("function", "función") }, name: x.name.clone() })

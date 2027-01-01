@@ -58,6 +58,13 @@ priv fn squeezed(t: str) -> str {
     out
 }
 
+/// What is inside the quotes of a name of Oracle, if it means the same without them; empty if not.
+priv fn bare_name(t: str) -> str {
+    if t.len() < 3 { return "" }
+    let x = t[1..t.len() - 1].clone()
+    if quote(x, .Oracle) == x { x } else { "" }
+}
+
 /// What each line of `s` says once the ignored things are removed. Two texts are equal if all their lines, joined, are.
 /// `tag` is the mark that surrounds the body of a PostgreSQL function written in SQL: inside there is code, not a text.
 /// With `fold`, names in upper and lower case are the same.
@@ -113,12 +120,18 @@ pub fn normal(s: str, engine: Engine, ignore: Ignore, tag: str, fold: bool) -> V
         }
         let edge: Edge = .Other
         let folds = fold
+        let piece = ""
         if b == '$' && tag.len() > 0 && std.text.matches_at(s, i, tag) {
             end = i + tag.len()
             edge = .Separator
         } else {
             end = if b == '-' || b == '/' || b == '#' { i } else { opaque(s, i, engine) }
-            if end > i { edge = .Quoted; folds = fold && (b == '[' || b == '`') }
+            if end > i {
+                edge = .Quoted
+                folds = fold && (b == '[' || b == '`')
+                // In Oracle `"ID"` and `ID` are the same name. It writes its own ones in quotes.
+                if engine == .Oracle && b == '"' { piece = bare_name(s[i..end]); if piece.len() > 0 { edge = .Word; folds = fold } }
+            }
             else if is_word_byte(b) {
                 while end < s.len() && is_word_byte(s.byte(end)) { end += 1 }
                 edge = .Word
@@ -127,8 +140,11 @@ pub fn normal(s: str, engine: Engine, ignore: Ignore, tag: str, fold: bool) -> V
                 if is_operator(b) { edge = .Operator } else if b == '(' || b == ')' || b == ',' || b == ';' { edge = .Separator }
             }
         }
-        if ignore.spaces && gap && blank_matters(last, edge) { line.push(" ") }
-        if folds { put(mut out, mut line, std.text.lower(s[i..end])) } else { put(mut out, mut line, s[i..end]) }
+        // Without its quotes, a name could join the word next to it.
+        let touches = !gap && last == .Word && edge == .Word && i > 0 && (piece.len() > 0 || s.byte(std.num.max(i, 1) - 1) == '"') && !is_blank_byte(s.byte(std.num.max(i, 1) - 1))
+        if touches || (ignore.spaces && gap && blank_matters(last, edge)) { line.push(" ") }
+        if piece.len() == 0 { piece = s[i..end].clone() }
+        if folds { put(mut out, mut line, std.text.lower(piece)) } else { put(mut out, mut line, piece) }
         gap = false
         last = edge
         i = end

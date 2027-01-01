@@ -66,6 +66,23 @@ test "rejects foreign or damaged files" {
     assert !failure(text())
 }
 
+test "an Oracle server keeps its service, which tells it from another" {
+    let c = bmsql.config.blank(.En)
+    c.next_id = 3
+    c.servers.push(bmsql.config.Server { id: 1, name: "o", engine: .Oracle, host: "h", user: "ana", service: "SHOP" })
+    c.servers.push(bmsql.config.Server { id: 2, name: "p", engine: .Oracle, host: "h", port: "1521", user: "ana", service: "OTHER" })
+    c.lists[0].dbs = [bmsql.config.Db { server: 1, name: "A", include: true }, bmsql.config.Db { server: 2, name: "A", include: true }]
+    c.files.push(bmsql.config.File { path: "C:\\s\\1.sql", include: true, only: 4 })
+    let t = std.json.encode(build(c, ["SELECT 1 FROM dual"]))
+    let same = c.clone()
+    let added: Vec<u64> = try { apply(mut same, read(t, .En)?, .En) } catch { Error.Invalid { .. } => [99] }
+    assert added.len() == 0 && same.servers == c.servers && same.lists == c.lists && same.files[0].only == 4
+    let blank = bmsql.config.blank(.En)
+    added = try { apply(mut blank, read(t, .En)?, .En) } catch { Error.Invalid { .. } => [] }
+    assert added.len() == 2 && blank.servers[1].service == "OTHER" && blank.servers[1].engine == .Oracle
+    assert failure(t.replace("\"service\":\"OTHER\"", "\"service\":\"\""))
+}
+
 test "carries no passwords" { assert !std.text.lower(text()).contains("password") && !std.text.lower(text()).contains("pwd") }
 
 test "opens projects of version 1, with names in Spanish" {

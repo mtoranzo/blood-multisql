@@ -8,9 +8,46 @@ La aplicación tiene tres espacios, en las pestañas de arriba: **Explorar**, **
 
 Empezá por agregar tus servidores, con **Agregar…** en Explorar. Windows pide la contraseña y la guarda en su Administrador de credenciales. **Probar conexión** revisa los datos antes de guardar. Elegí el **ambiente** de cada servidor: Producción, Prueba o Desarrollo. El **alias** es opcional, y aparece en gris al lado del nombre.
 
+### Conectarse a Oracle
+
+Un servidor Oracle necesita su dirección, su puerto (1521 si lo dejás vacío), su **nombre del servicio**, como `ORCLPDB1`, y un usuario con contraseña. En Oracle, **cada esquema cuenta como una base**: la aplicación se conecta con tu usuario y después pasa al esquema, así que un nombre sin esquema se busca ahí.
+
+La conexión tiene que estar cifrada. Si el servidor no lo permite, la conexión falla, salvo que marques **Permitir conexión sin cifrar**.
+
+Tu usuario necesita `CREATE SESSION`, y permiso para lo que hagan tus scripts y consultas. El resto es opcional, y la aplicación avisa cuando falta. El rol `SELECT_CATALOG_ROLE` incluye todos estos permisos. No da acceso a las tablas, pero sí muestra el SQL que ejecutan otros usuarios, que puede tener datos:
+
+| Para | Necesita leer | Sin eso |
+| --- | --- | --- |
+| Ver el tamaño de otros esquemas | `DBA_SEGMENTS` | Solo el tamaño del tuyo |
+| Ver el último backup | `V$BACKUP_DATAFILE` | "No disponible" |
+| Ver las sesiones, y cancelar un cambio que espera más de 30 segundos a otra sesión | `GV$SESSION` | No hay sesiones, y el cambio sigue esperando hasta que lo detengas |
+| Saber que un procedimiento confirmó algo aparte | `V$MYSTAT` | Dice que no puede saberlo |
+| Plan de ejecución con las filas reales | `V$SESSION` y `V$SQL_PLAN_STATISTICS_ALL` | La consulta no se ejecuta. El plan estimado funciona |
+| Comparar un esquema que no es tuyo | Las vistas `DBA_` del diccionario | Solo se compara lo que podés ver, y no se dice que falte nada |
+
+No está disponible para Oracle: conectarse con un wallet, con `tnsnames.ora` o con el usuario de Windows. Solo se probó con la versión 26ai: ni las anteriores ni los clústeres.
+
+## Controladores
+
+Windows se conecta a cada motor con un controlador. Cuando elegís un motor cuyo controlador falta en la PC, o usás un servidor que lo necesita, la aplicación lo dice y ofrece instalarlo. Funciona con SQL Server, PostgreSQL y Oracle.
+
+1. **Instalar el controlador** lo descarga del sitio del fabricante: microsoft.com (10 MB), github.com (5 MB) u oracle.com (145 MB). Microsoft y Oracle piden que antes aceptes su licencia.
+2. La aplicación comprueba que el archivo sea exactamente el que se publicó. Si no lo es, se borra y nunca se usa.
+3. Windows pide permiso de administrador, y el controlador se instala. Lo que tenías escrito en el formulario sigue ahí.
+
+**Prefiero hacerlo yo** muestra los pasos, que podés copiar y mandarle a quien administra la PC. También aparecen si falla la descarga o la instalación, o si se rechaza el permiso. **Comprobar de nuevo** busca el controlador cuando ya está instalado.
+
+Para tener en cuenta:
+
+- No se descarga nada hasta que apretás el botón, y la aplicación no busca versiones nuevas.
+- Windows muestra que el programa que pide permiso es de un editor desconocido, porque no tiene firma digital.
+- El controlador de Oracle va a `Oracle\instantclient_23_26`, en Archivos de programa. Si esa carpeta ya existe no se toca, y hay que instalarlo a mano. Los otros dos se quitan desde la Configuración de Windows, como cualquier programa.
+- El controlador de MySQL no se instala desde acá: solo está el enlace a su página.
+- La instalación todavía no se probó en una PC sin los controladores, ni con el pedido de permiso real de Windows. La descarga y las comprobaciones, sí.
+
 ## Explorar
 
-Elegí un servidor para ver sus bases. Hasta entonces no se lee nada. Cada base se abre en sus tablas, vistas, procedimientos, funciones y triggers. La barra detrás de un tamaño lo compara con el más grande.
+Elegí un servidor para ver sus bases. Hasta entonces no se lee nada. Cada base se abre en sus tablas, vistas, procedimientos, funciones y triggers; en Oracle, también paquetes, tipos, secuencias y sinónimos. La barra detrás de un tamaño lo compara con el más grande.
 
 - **Todas las bases de…** o **Solo las de…** una lista. Con una lista, las bases se agrupan por servidor.
 - **Buscar** encuentra bases, y objetos de las bases que estén abiertas.
@@ -31,6 +68,7 @@ Para tener en cuenta:
 - PostgreSQL y MySQL estiman las filas de una tabla, y por eso dice "unas". Tampoco registran los backups, y dice "no disponible".
 - SQL Server solo muestra las conexiones activas y los backups a los usuarios con permiso para verlos.
 - Para ver todas las sesiones, SQL Server necesita `VIEW SERVER STATE`, y PostgreSQL el rol `pg_read_all_stats`. Sin eso, la pestaña dice que está incompleta, y no las cuenta. En PostgreSQL, otra copia de la aplicación con el mismo usuario y desde la misma dirección también se marca como esta.
+- En Oracle, ver las sesiones necesita permiso para leer `GV$SESSION`, que está incluido en el rol `SELECT_CATALOG_ROLE`. Sin eso, la pestaña lo dice. En un clúster, la sesión se muestra con su instancia, como `57@2`; eso no se probó.
 - En MySQL nunca se probó contra un servidor real.
 
 ## Consultar
@@ -70,9 +108,11 @@ Los pasos son un árbol: cada uno toma lo que le dan los de abajo. Ves las filas
 
 - Estimar un `UPDATE` o un `DELETE` no necesita **Permitir cambios**, porque no se ejecuta nada. Va por otra conexión, y no toca lo que la pestaña tenga pendiente. A los 30 segundos desiste.
 - Con `USE` al principio, la pestaña pasa a esa base, igual que al ejecutar.
-- Lo que cambia la estructura no tiene plan. En PostgreSQL, tampoco un procedimiento.
-- SQL Server necesita el permiso `SHOWPLAN`. PostgreSQL, el permiso para ejecutar la consulta.
+- Lo que cambia la estructura no tiene plan. En PostgreSQL y Oracle, tampoco un procedimiento ni un bloque.
+- SQL Server necesita el permiso `SHOWPLAN`. PostgreSQL y Oracle, el permiso para ejecutar la consulta.
 - Con filas reales, la consulta se lee hasta el final, aunque solo se muestren las filas del límite. En PostgreSQL recibís el plan en lugar de las filas, y no se informa cuántas filas cambiaron.
+- En Oracle, las filas reales necesitan permiso para leer `V$SESSION` y `V$SQL_PLAN_STATISTICS_ALL`. Sin eso, la consulta no se ejecuta y dice cuál falta. Si la consulta tiene columnas que se tienen que convertir para mostrarlas, como los intervalos, recibís el plan sin las filas.
+- Oracle no sugiere índices en sus planes.
 - Los porcentajes son del costo que estimó el servidor, no del tiempo.
 - PostgreSQL puede calcular una función declarada como `IMMUTABLE` mientras planifica. Lo hace en una transacción de solo lectura.
 - En MySQL solo está el plan estimado, y nunca se probó contra un servidor real. Las versiones viejas pueden ejecutar las subconsultas del `FROM` para estimar.
@@ -97,7 +137,8 @@ Lo que no se envía, ni siquiera con cambios permitidos:
 - Lo que no puede ir en una transacción, como `CREATE DATABASE`, `VACUUM` o `CREATE INDEX CONCURRENTLY`.
 - Un `USE` que no esté [al principio](#cambiar-de-base-con-use).
 - En SQL Server, lo que actúa fuera de la base, como `xp_cmdshell` u `OPENQUERY`.
-- En MySQL, los cambios de estructura: MySQL los confirma al instante.
+- En MySQL y Oracle, los cambios de estructura, incluido `TRUNCATE`: se confirman al instante, junto con lo anterior.
+- En Oracle, los comandos de SQL*Plus y sus variables con `&`. Los bloques entre `BEGIN` y `END` sí se envían.
 
 Lo que no está garantizado:
 
@@ -105,6 +146,9 @@ Lo que no está garantizado:
 - Solo se mira el texto que ejecutás. Un `WHERE` que siempre se cumple, o un `DELETE` sin `WHERE` dentro de un procedimiento, no te espera.
 - Cuando SQL Server no permite distinguirlas, las filas afectadas incluyen las de triggers y procedimientos, y el aviso lo dice. Con `SET NOCOUNT ON` el servidor no informa cuántas.
 - En SQL Server, un procedimiento que vuelve atrás por su cuenta también termina en "revisá a mano", porque lo que vino después pudo quedar confirmado.
+- En Oracle, un trigger o un procedimiento puede confirmar cambios aparte, y volver atrás no los deshace. Cuando pasa lo dice, si tu usuario puede leer `V$MYSTAT`; si no, dice que no lo puede saber.
+- Oracle no informa cuántas filas cambió un bloque, y el aviso lo dice.
+- En Oracle, esperar más de 30 segundos por datos que otra sesión tiene bloqueados cancela la sentencia. Necesita permiso para leer `GV$SESSION`; sin eso, sigue esperando hasta que la detengas.
 - PostgreSQL tiene que ser versión 10 o posterior. En MySQL nada de esto se probó contra un servidor real.
 
 **Generar** `SELECT`, `INSERT`, `UPDATE`, `DELETE` o `CREATE`, en el clic derecho de una tabla, lo escribe en una pestaña nueva con sus columnas reales. Completá lo que está entre `<` y `>`.
@@ -186,15 +230,23 @@ Una tabla es un solo objeto: sus columnas, claves, restricciones e índices son 
 **Ignorar** deja de lado, al comparar, lo que no suele importar. El SQL se muestra siempre completo.
 
 - **Espacios en blanco**: espacios y saltos de línea fuera de los textos y de los nombres entre comillas.
-- **Comentarios**: los de vistas, procedimientos, funciones y triggers.
+- **Comentarios**: los de vistas, procedimientos, funciones y triggers; en Oracle, también los de paquetes y tipos.
 - **Nombres automáticos**: los que el motor les pone a las restricciones y los índices cuando nadie elige uno. PostgreSQL no dice cuáles son: un nombre cuenta como automático si es exactamente el que pondría PostgreSQL.
+
+En Oracle se compara un esquema con otro, también del mismo servidor. Además se comparan los **paquetes** (especificación y cuerpo), los **tipos**, las **secuencias** y los **sinónimos**; las vistas materializadas van con las vistas. Lo que no cuenta como diferencia:
+
+- El nombre de cada esquema, en su propio código y sus definiciones. Una referencia a un tercer esquema sí cuenta.
+- El número por el que va una secuencia. Cómo cuenta, como su incremento o su máximo, sí.
+- Las comillas y las mayúsculas en un nombre que quiere decir lo mismo sin ellas: `"ID"` e `id`.
 
 **Copiar todo** y **Exportar…** dan las diferencias de todas las bases como texto. La comparación queda ahí hasta que elijas **Limpiar** o empieces otra.
 
 Lo que no hace:
 
-- No compara permisos, el orden de las columnas, si una restricción o un trigger está deshabilitado, ni opciones de almacenamiento como la compresión, las particiones o el factor de relleno. Tampoco compara secuencias, tipos ni sinónimos.
+- No compara permisos, el orden de las columnas, si una restricción o un trigger está deshabilitado, ni opciones de almacenamiento como la compresión, las particiones o el factor de relleno. Las secuencias, los tipos y los sinónimos solo se comparan en Oracle. Ahí, una restricción deshabilitada sí cuenta, y un trigger deshabilitado no.
 - Un objeto cifrado, o que no tenés permiso para ver, aparece como **sin comparar**. Nunca se cuenta como igual.
+- En Oracle, una tabla con particiones, de un clúster, externa, organizada como índice o con tablas anidadas también aparece como **sin comparar**, porque la aplicación no lee toda su definición.
+- En Oracle, si tu usuario no ve todo lo que hay en un esquema, lo que no se ve ahí también aparece como **sin comparar**, y la comparación avisa que puede haber más diferencias. El dueño del esquema, o un usuario con el rol `SELECT_CATALOG_ROLE`, lo ve completo.
 - Si dos definiciones son demasiado distintas, solo empareja cómo empiezan y cómo terminan, y lo avisa.
 - En MySQL nunca se probó contra un servidor real. Antes de la versión 8.0.16 no se comparan las restricciones CHECK.
 
@@ -268,53 +320,78 @@ La aplicación usa español si Windows está en español, e inglés en cualquier
 
 ## Rendimiento
 
-Mediana, con el mínimo y el máximo entre paréntesis. Medido el 30/12/2026 con la versión 0.5.0 en desarrollo:
+Mediana, con el mínimo y el máximo entre paréntesis. Medido el 1/1/2027 con la versión 0.6.0:
 
-- **PC**: AMD Ryzen 7 7445HS (6 núcleos, 12 hilos), 64 GB de memoria, disco NVMe, Windows 11 Pro 10.0.26300. El procesador estaba al 5 o 6 % antes de empezar.
-- **Servidores**: SQL Server 2022 (16.0.4335.5) y PostgreSQL 16.16, en contenedores en la misma PC. No hay demora de red: con servidores reales, todo lo que consulta una base tarda más.
-- **Drivers**: ODBC Driver 18 for SQL Server (2018.187.1.1) y PostgreSQL Unicode (18.0.0.9).
+- **PC**: AMD Ryzen 7 7445HS (6 núcleos, 12 hilos), 64 GB de memoria, disco NVMe, Windows 11 Pro 10.0.26300. El procesador estaba entre el 5 y el 9 % antes de empezar cada parte.
+- **Servidores**: SQL Server 2022 (16.0.4335.5), PostgreSQL 16.16 y Oracle Database 26ai Free (23.26.4.0.0), en contenedores en la misma PC. No hay demora de red: con servidores reales, todo lo que consulta una base tarda más.
+- **Drivers**: ODBC Driver 18 for SQL Server (2018.187.1.1), PostgreSQL Unicode (18.0.0.9) y el de Oracle Instant Client 23.26.
 
 | Abrir | Milisegundos |
 | --- | ---: |
-| Primera vez de una copia nueva del programa, 10 veces | 288 (286 a 318) |
-| Veces siguientes, 20 veces | 220 (204 a 253) |
+| Primera vez de una copia nueva del programa, 10 veces | 396 (383 a 433) |
+| Veces siguientes, 20 veces | 303 (301 a 322) |
 
 Se cuenta desde que arranca el proceso hasta que la ventana se puede ver y responde. La primera vez después de encender la PC no se midió, y probablemente tarda más. La ventana estaba en un escritorio de Windows que no se muestra en la pantalla, y eso puede cambiar un poco este tiempo.
 
-| Ejecuciones y consultas, en milisegundos | SQL Server | PostgreSQL |
-| --- | ---: | ---: |
-| Validar, 1 base | 59 (51 a 63) | 61 (59 a 84) |
-| Validar, 30 bases, una por una | 1.238 (1.193 a 2.485) | 1.386 (1.332 a 1.438) |
-| Validar, 30 bases, de a 6 | 331 (318 a 339) | 433 (412 a 463) |
-| Ejecutar, 1 base | 59 (54 a 71) | 63 (57 a 100) |
-| Ejecutar, 30 bases, una por una | 1.120 (1.074 a 1.152) | 1.679 (1.612 a 1.761) |
-| Ejecutar, 30 bases, de a 6 | 465 (455 a 496) | 523 (501 a 543) |
-| Primeras 100 filas, con la conexión | 25 (23 a 30) | 35 (32 a 57) |
-| Primeras 100 filas, ya conectada | 7 (6 a 8) | 9 (8 a 10) |
-| 50.000 filas | 169 (151 a 185) | 418 (397 a 425) |
+| Ejecuciones y consultas, en milisegundos | SQL Server | PostgreSQL | Oracle |
+| --- | ---: | ---: | ---: |
+| Validar, 1 base | 66 (60 a 71) | 67 (66 a 77) | 333 (323 a 344) |
+| Validar, 3 bases, una por una | 152 (147 a 239) | 158 (153 a 182) | 660 (643 a 684) |
+| Validar, 3 bases, de a 3 | 84 (76 a 89) | 81 (77 a 97) | 371 (349 a 392) |
+| Validar, 30 bases, una por una | 1.357 (1.332 a 2.510) | 1.512 (1.488 a 1.552) | – |
+| Validar, 30 bases, de a 6 | 338 (326 a 349) | 463 (435 a 484) | – |
+| Ejecutar, 1 base | 68 (63 a 72) | 71 (65 a 75) | 331 (328 a 352) |
+| Ejecutar, 3 bases, una por una | 137 (133 a 156) | 163 (153 a 193) | 590 (573 a 651) |
+| Ejecutar, 3 bases, de a 3 | 91 (86 a 94) | 87 (85 a 104) | 380 (361 a 395) |
+| Ejecutar, 30 bases, una por una | 1.168 (1.129 a 1.233) | 1.504 (1.451 a 1.599) | – |
+| Ejecutar, 30 bases, de a 6 | 466 (446 a 511) | 546 (537 a 575) | – |
+| Primeras 100 filas, con la conexión | 31 (29 a 33) | 40 (39 a 44) | 122 (120 a 128) |
+| Primeras 100 filas, ya conectada | 7 (6 a 9) | 10 (9 a 11) | 18 (17 a 22) |
+| 50.000 filas | 256 (245 a 289) | 594 (579 a 617) | 1.382 (1.358 a 1.416) |
 
-10 vueltas, después de una que no se cuenta. Cada vuelta va en el orden contrario a la anterior, salvo que la validación siempre va antes que su ejecución. El script tiene 4 sentencias: `UPDATE`, `INSERT`, `DELETE` y `SELECT`, sobre tablas de 10.000 filas. Son tiempos del mismo código que usa la aplicación, sin dibujar la ventana. Validar una por una en SQL Server tardó el doble una vez, en la misma vuelta de las dos mediciones: puede ser una tarea del servidor que llega después de cierta cantidad de trabajo, pero no se confirmó.
+10 vueltas, después de una que no se cuenta. Cada vuelta va en el orden contrario a la anterior, salvo que la validación siempre va antes que su ejecución. El script tiene 4 sentencias: `UPDATE`, `INSERT`, `DELETE` y `SELECT`, sobre tablas de 10.000 filas. Son tiempos del mismo código que usa la aplicación, sin dibujar la ventana. Oracle se midió solo con hasta 3 esquemas. Validar una por una en 30 bases de SQL Server tardó el doble en una vuelta de cada medición: puede ser una tarea del servidor que llega después de cierta cantidad de trabajo, pero no se confirmó.
+
+| Bases grandes, en milisegundos | SQL Server | PostgreSQL | Oracle |
+| --- | ---: | ---: | ---: |
+| Ver sus objetos en Explorar | 107 (103 a 109) | 736 (708 a 760) | 538 (515 a 1.033) |
+| Leer los nombres para el editor | 270 (261 a 280) | 342 (324 a 367) | 1.177 (1.158 a 2.076) |
+| Leer dos bases para compararlas | 1.298 (1.236 a 2.058) | 1.960 (1.779 a 2.061) | 4.646 (4.510 a 5.843) |
+| Compararlas, ya leídas | 7 (6 a 10) | 7 (6 a 12) | 6 (5 a 8) |
+
+10 vueltas. Cada base tiene 2.000 tablas de 10 columnas, 500 vistas y 500 procedimientos de unas 100 líneas, y las dos se diferencian en una columna.
 
 | Memoria, en MB | Privada | En la memoria física |
 | --- | ---: | ---: |
-| Recién abierta | 156 (156 a 157) | 124 (124 a 124) |
-| Con un servidor y una base abiertos en Explorar | 163 (162 a 164) | 130 (130 a 130) |
-| Pico al validar en 30 bases, de a 6 | 188 (185 a 189) | 138 (137 a 140) |
-| Después de 1 validación | 184 (183 a 184) | 134 (134 a 134) |
-| Después de 5 validaciones | 186 (185 a 187) | 136 (135 a 136) |
-| Pico al ejecutar en 30 bases, de a 6 | 191 (190 a 192) | 142 (141 a 142) |
-| Con 50.000 filas en pantalla, primera vez | 205 (204 a 206) | 155 (155 a 155) |
-| Después de cerrarlas | 189 (186 a 192) | 140 (140 a 140) |
-| Con 50.000 filas en pantalla, quinta vez | 207 (202 a 208) | 166 (162 a 166) |
-| Después de cerrarlas, y 30 segundos más tarde | 193 (188 a 194) | 151 (147 a 152) |
+| Recién abierta | 163 (162 a 163) | 125 (125 a 126) |
+| Con un servidor y una base abiertos en Explorar | 168 (166 a 168) | 130 (130 a 131) |
+| Pico al validar en 30 bases, de a 6 | 192 (190 a 193) | 139 (137 a 140) |
+| Después de 1 validación | 188 (187 a 189) | 134 (134 a 135) |
+| Después de 5 validaciones | 191 (189 a 191) | 136 (136 a 136) |
+| Pico al ejecutar en 30 bases, de a 6 | 195 (193 a 195) | 142 (142 a 143) |
+| Con 50.000 filas en pantalla, primera vez | 209 (208 a 210) | 156 (156 a 156) |
+| Después de cerrarlas | 192 (188 a 194) | 141 (141 a 141) |
+| Con 50.000 filas en pantalla, quinta vez | 209 (202 a 216) | 164 (160 a 170) |
+| Después de cerrarlas, y 30 segundos más tarde | 194 (188 a 203) | 149 (145 a 156) |
 
-5 sesiones. "Privada" es la que usa solo la aplicación, y es la del README. "En la memoria física" cuenta también la que comparte con otros programas, como las bibliotecas de Windows, y deja afuera lo que Windows pasó al disco.
+5 sesiones, con SQL Server. "Privada" es la que usa solo la aplicación, y es la del README. "En la memoria física" cuenta también la que comparte con otros programas, como las bibliotecas de Windows, y deja afuera lo que Windows pasó al disco.
+
+| Memoria privada con bases grandes, en MB | SQL Server | Oracle |
+| --- | ---: | ---: |
+| Con una base grande abierta en Explorar | 169 (166 a 169) | 177 (173 a 178) |
+| Con 50.000 filas en pantalla, primera vez | 194 (192 a 195) | 213 (211 a 214) |
+| Con 50.000 filas en pantalla, quinta vez | 207 (203 a 208) | 239 (236 a 241) |
+| Después de cerrarlas | 193 (189 a 195) | 221 (218 a 223) |
+| Pico al comparar dos bases grandes | 233 (231 a 239) | 315 (313 a 317) |
+| Con la comparación en pantalla | 217 (212 a 218) | 255 (254 a 260) |
+
+5 sesiones por motor, haciendo todo en ese orden. Con PostgreSQL no se midió.
 
 Para tener en cuenta:
 
-- Cerrar un resultado grande no devuelve toda su memoria. En otra prueba, ejecutar 120 veces una consulta de 50.000 filas en la misma pestaña pasó de 213 MB, después de 10 veces, a 255 MB. Con 100 filas no crece. Cerrar la aplicación libera todo.
-- Los programas que leen la ventana, como un lector de pantalla, hacen crecer su memoria: leerla entera 90 veces sumó 25 MB.
-- La medición completa se repitió desde el principio, y las medianas de los tiempos y de la memoria cambiaron hasta un 7 %.
+- Estos tiempos no se pueden comparar con los publicados para la versión 0.5.0: esta vez la PC estaba más lenta. Medidas por turnos el mismo día, las dos versiones tardaron casi lo mismo.
+- Cerrar un resultado grande no devuelve toda su memoria. En otra prueba, con la versión 0.5.0, ejecutar 120 veces una consulta de 50.000 filas en la misma pestaña pasó de 213 MB, después de 10 veces, a 255 MB. Con 100 filas no crece. Cerrar la aplicación libera todo.
+- Los programas que leen la ventana, como un lector de pantalla, hacen crecer su memoria: con la versión 0.5.0, leerla entera 90 veces sumó 25 MB.
+- La medición se hizo dos veces, y las medianas cambiaron hasta un 7 %, o cerca de 1 ms en los tiempos más cortos. Las ejecuciones en Oracle se cronometraron de otra forma la primera vez, así que no entran en esa comparación.
 
 Para repetirla, con los contenedores y la contraseña de las [pruebas](#pruebas):
 
@@ -324,7 +401,7 @@ Para repetirla, con los contenedores y la contraseña de las [pruebas](#pruebas)
 powershell -ExecutionPolicy Bypass -File tests\measure.ps1
 ```
 
-Tarda unos 12 minutos, y abre y cierra la ventana muchas veces. Crea las bases `measure_01` a `measure_30` en los contenedores y dos contraseñas en el Administrador de credenciales (`BloodMultiSQL/9001` y `9002`), y las borra al final. **Si esas bases ya existen, las elimina.** Los resultados quedan en `bin\measure`.
+Tarda una media hora, y abre y cierra la ventana muchas veces. Crea las bases `measure_01` a `measure_30`, `measure_large_1` y `measure_large_2` en los contenedores, en Oracle los esquemas `BM_1` a `BM_3`, y tres contraseñas en el Administrador de credenciales (`BloodMultiSQL/9001` a `9003`), y borra todo al final. **Si esas bases o esquemas ya existen, los elimina.** Los resultados quedan en `bin\measure`.
 
 ## Pruebas
 
@@ -332,10 +409,12 @@ Tarda unos 12 minutos, y abre y cierra la ventana muchas veces. Crea las bases `
 .\blood.cmd test
 ```
 
-Las de integración prueban la ejecución, la comparación, el explorador, las consultas, los planes, las sesiones y las sugerencias contra SQL Server y PostgreSQL en Docker. **Borran y vuelven a crear las bases `bm_1` a `bm_3` de esos contenedores, y los usuarios `bm_reader` y `bm_poor`.** Usar la imagen de SQL Server implica aceptar la licencia de Microsoft.
+Las de integración prueban la ejecución, la comparación, el explorador, las consultas, los planes, las sesiones y las sugerencias contra SQL Server, PostgreSQL y Oracle en Docker. **Borran y vuelven a crear las bases `bm_1` a `bm_3` de esos contenedores, y los usuarios `bm_reader` y `bm_poor`. En Oracle, los esquemas `BM_1` a `BM_3`, `BM_READER` y `BM_POOR`.** Usar la imagen de SQL Server implica aceptar la licencia de Microsoft, y usar la de Oracle, la de Oracle.
+
+Hacen falta Git y los controladores de los tres motores. Si el de Oracle no está instalado, esa parte cuenta como error.
 
 1. Copiá `tests/.env.example` como `tests/.env` y poné una contraseña.
-2. Levantá los contenedores:
+2. Levantá los contenedores. Oracle tarda más que los otros hasta que se puede usar:
 
    ```powershell
    docker compose -f tests/docker-compose.yml up -d
@@ -347,6 +426,13 @@ Las de integración prueban la ejecución, la comparación, el explorador, las c
    .\blood.cmd build bmsql.integration.main -o ..\bin\integration.exe
    ```
 
-4. Corré `sh tests/integration.sh` desde Git Bash.
+4. Corré `sh tests/integration.sh` desde Git Bash. Tarda unos 12 minutos.
 
-`BMSQL_CONFIG` cambia la carpeta de configuración, `BMSQL_LANG` fuerza el idioma (`en` o `es`) y `BMSQL_THEME` el tema (`light` o `dark`).
+Los controladores que instala la aplicación tienen su propia prueba, que los descarga y los comprueba de verdad, unos 160 MB, sin instalar ninguno. Conviene correrla antes de publicar una versión, porque las direcciones pueden dejar de funcionar:
+
+```powershell
+.\blood.cmd build bmsql.integration.drivers.main -o ..\bin\drivers.exe
+.\bin\drivers.exe | Out-Host
+```
+
+`BMSQL_CONFIG` cambia la carpeta de configuración, `BMSQL_LANG` fuerza el idioma (`en` o `es`) y `BMSQL_THEME` el tema (`light` o `dark`). `BMSQL_DRIVERS=missing` esconde los controladores instalados, y mientras esté puesta no se instala ninguno.

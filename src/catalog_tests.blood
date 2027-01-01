@@ -44,3 +44,19 @@ test "the databases that can't be used say why" {
     assert v.len() == 3 && v[0].why == .Denied && v[1].why == .Offline && v[2].why == .Unready && v[1].why.text(.Es) == "Fuera de línea"
     assert is_own(.SqlServer, "master") && !is_own(.Postgres, "master") && is_own(.MySql, "mysql")
 }
+
+test "Oracle: the space is joined with its table" {
+    let tables: Vec<Vec<str>> = [["", "T", "7"], ["", "EMPTY", "NULL"]]
+    let parts: Vec<Vec<str>> = [["T_PK", "T", "1"], ["T_I", "T", "1"], ["SYS_LOB1", "T", "0"]]
+    assert oracle_space(tables, parts, .Some([["T", "64"], ["T_PK", "8"], ["T_I", "8"], ["SYS_LOB1", "100"], ["OTHER", "5"]])) == [["", "T", "7", "164", "16"], ["", "EMPTY", "NULL", "0", "0"]]
+    // What can't be seen isn't nothing.
+    assert oracle_space(tables, parts, .None)[0] == ["", "T", "7", "NULL", "NULL"]
+}
+
+test "Oracle: an index says the column or the expression, and not the one that Oracle made" {
+    let rows = index_columns([["I", "NORMAL", "NONUNIQUE"], ["PK", "NORMAL", "UNIQUE"], ["D", "DOMAIN", "NONUNIQUE"]], [["I", "1", "A", "ASC"], ["I", "2", "SYS_NC1$$", "DESC"], ["I", "3", "SYS_NC2$$", "ASC"], ["PK", "1", "ID", "ASC"]],
+        [["I", "2", "\"B\""], ["I", "3", "UPPER(\"C\")"]], [["PK", "U"], ["PK", "P"]])
+    let v = oracle_indexes(rows, [["I", "8"]])
+    assert v.len() == 5 && v[0] == ["PK", "1", "1", "NULL", "ID"] && v[1] == ["I", "0", "0", "8", "A"] && v[2][4] == "B" && v[3][4] == "UPPER(\"C\")" && v[4] == ["D", "0", "0", "NULL", "NULL"]
+    assert bare("\"A\"||\"B\"") == "\"A\"||\"B\"" && bare("\"") == "\""
+}

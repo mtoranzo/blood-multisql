@@ -1,0 +1,66 @@
+/// Reads the ZIP files that some drivers come in. Only what they use: without encryption and without parts of more than 4 GB.
+namespace bmsql.unzip
+
+pub enum Error { Broken }
+
+/// A file inside a ZIP: where its data starts, how much it takes there and how much it is.
+pub struct Entry { pub name: str, priv at: u64, priv packed: u64, priv size: u64, priv crc: u32, priv deflated: bool }
+
+priv fn small(d: [u8], at: u64) -> u64 fails { Error } {
+    if at + 2 > d.len() { fail Error.Broken }
+    d[at].to_u64() + d[at + 1].to_u64() * 256
+}
+
+priv fn large(d: [u8], at: u64) -> u64 fails { Error } { small(d, at)? + small(d, at + 2)? * 65536 }
+
+const LIST: u64 = 0x06054b50
+const LISTED: u64 = 0x02014b50
+const FILE: u64 = 0x04034b50
+
+/// Whether a name stays inside the folder where it is extracted.
+pub fn is_inside(name: str) -> bool {
+    if name.len() == 0 || name.contains("\\") || name.contains(":") || name.contains("\0") { return false }
+    for p in name.split("/") { if p.len() == 0 || p == "." || p == ".." { return false } }
+    true
+}
+
+/// The files of a ZIP, without its folders.
+pub fn entries(d: [u8]) -> Vec<Entry> fails { Error } {
+    if d.len() < 22 { fail Error.Broken }
+    // The list goes at the end, before a comment that is almost never there.
+    let end = d.len() - 22
+    let first = if end > 65535 { end - 65535 } else { 0 }
+    while large(d, end)? != LIST { if end == first { fail Error.Broken }; end -= 1 }
+    let n = small(d, end + 10)?
+    let at = large(d, end + 16)?
+    let out: Vec<Entry> = []
+    for _ in 0..n {
+        if large(d, at)? != LISTED { fail Error.Broken }
+        let flags = small(d, at + 8)?
+        let method = small(d, at + 10)?
+        let letters = small(d, at + 28)?
+        let name_at = at + 46
+        if name_at + letters > d.len() { fail Error.Broken }
+        let name = std.text.from_utf8_slice(d[name_at..name_at + letters]) catch { std.Malformed { .. } => fail Error.Broken }
+        let file = large(d, at + 42)?
+        let packed = large(d, at + 20)?
+        let size = large(d, at + 24)?
+        let crc = large(d, at + 16)?.to_u32()
+        at = name_at + letters + small(d, at + 30)? + small(d, at + 32)?
+        if name.ends_with("/") { continue }
+        if flags % 2 == 1 || (method != 0 && method != 8) || !is_inside(name) || large(d, file)? != FILE { fail Error.Broken }
+        let start = file + 30 + small(d, file + 26)? + small(d, file + 28)?
+        if start + packed > d.len() { fail Error.Broken }
+        out.push(Entry { name, at: start, packed, size, crc, deflated: method == 8 })
+    }
+    out
+}
+
+/// What the file has, checked.
+pub fn content(d: [u8], e: Entry) -> Vec<u8> fails { Error } {
+    let data = d[e.at..e.at + e.packed]
+    let out: Vec<u8> = []
+    if e.deflated { out = std.compress.deflate.inflate_raw(data, e.size) catch { _ => fail Error.Broken } } else { for b in data { out.push(b) } }
+    if out.len() != e.size || std.hash.crc32(out) != e.crc { fail Error.Broken }
+    out
+}

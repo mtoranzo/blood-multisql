@@ -77,3 +77,10 @@ test "the tabs come back with their text, their file and what wasn't saved" {
         assert r.changed_on_disk(2)
     }
 }
+
+test "a title in capitals fits in its column" {
+    assert title_letters("amount") == 6 && title_letters("AMOUNT") == 8 && title_letters("") == 0
+    assert titled_width(3, "AMOUNT", 7.0) == column_width(8, 7.0) && titled_width(20, "AMOUNT", 7.0) == column_width(20, 7.0)
+    let x = shown(1)
+    assert x.widths[0] == 4 && x.widths[1] == 4
+}

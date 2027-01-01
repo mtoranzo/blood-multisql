@@ -7,8 +7,22 @@ test "decimals under 1 have their zero" {
 /// A connection for the tests that don't use it.
 pub fn nowhere() -> Conn { Conn { env: 0, dbc: 0 } }
 
+test "the schema of Oracle is taken out of the connection string" {
+    let base = "Driver={Oracle in x};DBQ=h;UID=u;PWD=\"a;Schema={b}\""
+    assert split_schema("$base;Schema={SALES}") == (base.clone(), "SALES")
+    assert split_schema("$base;Schema={}") == (base.clone(), "")
+    let other = "Driver={PostgreSQL Unicode(x64)};Pwd={a;Schema={b}"
+    assert split_schema(other) == (other.clone(), "")
+}
+
 test "what is a lost connection, and what is a lock" {
     for x in ["08S01", "08003", "57P01"] { assert is_lost(x) }
     for x in ["", "42000", "57014", "HY000"] { assert !is_lost(x) }
     assert is_lock("55P03", 0) && is_lock("HYT00", 1222) && !is_lock("42000", 8134)
+}
+
+test "only the reading of a whole schema asks for more in each trip" {
+    let s = bmsql.config.Server { name: "o", engine: .Oracle, host: "h", user: "ana", service: "SHOP" }
+    let t = s.conn_str("SALES", "x", "Oracle in x")
+    assert !t.contains("FBS") && in_bulk(t).contains(";BNF=T;FBS=4000000;UID=ana;") && split_schema(in_bulk(t)).1 == "SALES"
 }

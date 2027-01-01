@@ -16,6 +16,10 @@ pub struct Object {
     pub parts: Vec<Part> = []
     /// The server gave the whole definition: it isn't encrypted and the user may see it.
     pub known: bool = true
+    /// It isn't known because it has something that isn't read, such as partitions, and not because of the permissions.
+    pub partial: bool = false
+    /// Schema of Oracle whose name doesn't count in its SQL. Empty in the other engines, where the name is part of it.
+    pub own: str = ""
     /// Mark that surrounds the body of a PostgreSQL function, when that body is SQL.
     pub tag: str = ""
     /// Identifies the object inside its database, and sorts it.
@@ -142,11 +146,15 @@ priv fn owned(sql: str, table: str, function: str) -> str {
     t
 }
 
+/// Everything that is compared of a database. `whole`: nothing in it is out of sight of the user. If not, it can't be said that something is missing.
+pub struct Structure { pub objects: Vec<Object> = [], pub whole: bool = true }
+
 /// Reads everything that is compared. Changes nothing.
-pub fn read(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Vec<Object> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
-    let c = bmsql.odbc.Conn.open(conn_str)?
+pub fn read(conn_str: str, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Structure needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let c = bmsql.odbc.Conn.open(if engine == .Oracle { bmsql.odbc.in_bulk(conn_str) } else { conn_str.clone() })?
     defer c.close()
-    gather(c, engine, active, "", "")?
+    if engine == .Oracle { let (rows, whole) = gather_schema(c, active)?; return Structure { objects: assemble(rows, engine), whole } }
+    Structure { objects: gather(c, engine, active, "", "")? }
 }
 
 /// Reads a single object, over an open connection. None if it doesn't exist any more.
@@ -160,9 +168,10 @@ pub fn read_one(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.M
             (if routine { "false" } else { "$place AND c.relname = ${bmsql.catalog.literal(engine, if parent.len() > 0 { parent } else { name })}" }, if routine { "$place AND f.proname::text || '(' || pg_get_function_identity_arguments(f.oid) || ')' = ${bmsql.catalog.literal(engine, name)}" } else { "false" })
         }
         // Without filter: these views are quick enough.
-        .MySql => ("", "")
+        .MySql | .Oracle => ("", "")
     }
     let k = key(kind, schema, parent, name, engine)
+    if engine == .Oracle { for x in assemble(gather_oracle(c, active, kind, parent, name)?, engine) { if x.key == k { return .Some(x.clone()) } }; return .None }
     for x in move gather(c, engine, active, table, function)? { if x.key == k { return .Some(x.clone()) } }
     .None
 }
@@ -176,6 +185,8 @@ priv fn gather(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mu
             c.collect(if table.len() > 0 { t.replace("o.is_ms_shipped = 0", "o.is_ms_shipped = 0 AND $table") } else { t }, active, mut rows)?
         }
         .Postgres => for q in POSTGRES { c.collect(owned(q, table, function), active, mut rows)? }
+        // It has its own way, in `gather_schema` and `gather_oracle`.
+        .Oracle => {}
         .MySql => {
             // Without this, MySQL cuts the lists of columns.
             let _ = c.run("SET SESSION group_concat_max_len = 1000000", active)?
@@ -196,9 +207,9 @@ priv fn bmsql.odbc.Conn.collect(c: bmsql.odbc.Conn, sql: str, active: std.sync.M
 
 /// A table and a view can't share a name: if one became the other, it counts as missing plus extra.
 pub fn key(kind: bmsql.schema.Kind, schema: str, parent: str, name: str, engine: bmsql.sql.Engine) -> str {
-    let k: u64 = match kind { .Table => 0, .View => 1, .Procedure => 2, .Function => 3, .Trigger => 4, .Column => 5 }
+    let k: u64 = match kind { .Table => 0, .View => 1, .Procedure => 2, .Function => 3, .Trigger => 4, .Column => 5, .Package => 6, .Type => 7, .Sequence => 8, .Synonym => 9 }
     let t = "$k\u{1F}$schema\u{1F}$parent\u{1F}$name"
-    if engine == .Postgres { t } else { std.text.lower(t) }
+    if engine == .Postgres || engine == .Oracle { t } else { std.text.lower(t) }
 }
 
 /// Puts together the rows of the queries: first the objects, then what belongs to each table. Sorted by key.
@@ -206,12 +217,13 @@ pub fn assemble(move rows: Vec<Vec<str>>, engine: bmsql.sql.Engine) -> Vec<Objec
     let out: Vec<Object> = []
     let places: Map<str, u64> = Map.new()
     for r in rows {
-        let kind: bmsql.schema.Kind = match r[0].trim() { "T" => .Table, "V" => .View, "P" => .Procedure, "F" => .Function, "R" => .Trigger, _ => .Column }
-        let hidden = r[5].trim() == "N"
+        let kind: bmsql.schema.Kind = match r[0].trim() { "T" => .Table, "V" => .View, "P" => .Procedure, "F" => .Function, "R" => .Trigger, "G" => .Package, "E" => .Type, "S" => .Sequence, "N" => .Synonym, _ => .Column }
+        let partial = engine == .Oracle && r[5] == "P"
+        let hidden = partial || r[5].trim() == "N"
         if kind != .Column {
             let k = key(kind, r[1], r[2], r[3], engine)
             places.insert(k.clone(), out.len())
-            out.push(Object { kind, schema: r[1].clone(), parent: r[2].clone(), name: r[3].clone(), text: r[4].clone(), known: !hidden, tag: if engine == .Postgres { body_tag(r[4], r[5]) } else { "" }, key: k })
+            out.push(Object { kind, schema: r[1].clone(), parent: r[2].clone(), name: r[3].clone(), text: r[4].clone(), known: !hidden, partial, own: if r.len() > 6 { r[6].clone() } else { "" }, tag: if engine == .Postgres { body_tag(r[4], r[5]) } else { "" }, key: k })
             continue
         }
         let at = places.lookup(key(.Table, r[1], "", r[2], engine)) ?? places.lookup(key(.View, r[1], "", r[2], engine)) ?? out.len()
@@ -219,7 +231,7 @@ pub fn assemble(move rows: Vec<Vec<str>>, engine: bmsql.sql.Engine) -> Vec<Objec
         if at >= out.len() { continue }
         let part: PartKind = match r[0].trim() { "Y" => .Primary, "K" => .Key, "I" => .Index, _ => .Column }
         out[at].parts.push(Part { kind: part, name: r[3].clone(), text: r[4].clone() })
-        if hidden { out[at].known = false }
+        if hidden { out[at].known = false; out[at].partial = out[at].partial || partial }
     }
     for x in mut out { x.sign(engine) }
     out.sort_by { a, b => std.text.cmp(a.key, b.key) }
@@ -253,30 +265,47 @@ pub fn Part.shown(p: Part) -> str { unnamed(p.text, false) }
 /// What counts of a part when comparing it.
 pub fn Part.form(p: Part, engine: bmsql.sql.Engine, ignore: bmsql.sql.Ignore) -> str { std.text.join(bmsql.sql.normal(unnamed(p.text, ignore.names), engine, ignore, "", engine != .Postgres), "") }
 
+const PLAIN: bmsql.sql.Ignore = bmsql.sql.Ignore { spaces: true, names: true, comments: true }
+
 /// Identifies a part inside its table: by its name or, if the engine chose it, by what it says. There is a single primary key.
 pub fn Part.key(p: Part, engine: bmsql.sql.Engine) -> str {
     let k: u64 = match p.kind { .Column => 0, .Primary => 1, .Key => 2, .Index => 3 }
-    let n = if p.kind == .Primary { "" } else if p.kind != .Column && p.text.contains(AUTO) { "\u{1F}${unnamed(p.text, true)}" } else { p.name.clone() }
-    "$k${if engine == .Postgres { n } else { std.text.lower(n) }}"
+    let auto = p.kind != .Column && p.text.contains(AUTO)
+    // Oracle keeps a condition as it was written, so the same one can have other blanks.
+    let n = if p.kind == .Primary { "" } else if auto && engine == .Oracle { "\u{1F}${p.form(engine, PLAIN)}" } else if auto { "\u{1F}${unnamed(p.text, true)}" } else { p.name.clone() }
+    "$k${if engine == .Postgres || engine == .Oracle { n } else { std.text.lower(n) }}"
 }
 
 /// Position of a combination in `prints`.
 pub fn combination(i: bmsql.sql.Ignore) -> u64 { (if i.spaces { 1 } else { 0 }) + (if i.comments { 2 } else { 0 }) + (if i.names { 4 } else { 0 }) }
+
+/// The text, without what is known to be different in each schema of Oracle: its name and, in a sequence, the number it is at.
+fn Object.core(x: Object) -> str {
+    if x.own.len() == 0 { return x.text.clone() }
+    let t = bmsql.sql.without_schema(x.text, x.own, [x.name.clone(), x.parent.clone()])
+    if x.kind != .Sequence { return t }
+    let lines: Vec<str> = []
+    for l in t.split("\n") { lines.push(if l.starts_with(STARTS) { "" } else { l.clone() }) }
+    std.text.join(lines, "\n")
+}
 
 /// Computes the fingerprints, so that comparing or changing an option doesn't go through the texts again.
 priv fn Object.sign(mut x: Object, engine: bmsql.sql.Engine) {
     let whole: Vec<u8> = []
     for b in std.hash.blake3(std.bytes.of_str(x.text).view_of()) { whole.push(b) }
     x.source = std.text.to_hex(whole)
+    let core = x.core()
+    let keys: Vec<str> = []
+    for p in x.parts { keys.push(p.key(engine)) }
     for n in 0..8u64 {
         // The names only matter in the parts.
         if n >= 4 && x.parts.len() == 0 { x.prints.push(x.prints[n - 4]); continue }
         let ignore = bmsql.sql.Ignore { spaces: n % 2 == 1, comments: n / 2 % 2 == 1, names: n >= 4 }
         let b = std.bytes.Bytes.new()
-        // How a table starts only says its name.
-        if x.kind != .Table { for l in bmsql.sql.normal(x.text, engine, ignore, x.tag, false) { b.push_str(l) } }
+        // How a table starts only says its name. In Oracle, also whether it is temporary.
+        if x.kind != .Table || engine == .Oracle { for l in bmsql.sql.normal(core, engine, ignore, x.tag, false) { b.push_str(l) } }
         let forms: Vec<str> = []
-        for p in x.parts { forms.push("${p.key(engine)}\u{1E}${p.form(engine, ignore)}") }
+        for i in 0..x.parts.len() { forms.push("${keys[i]}\u{1E}${x.parts[i].form(engine, ignore)}") }
         // The order of the columns isn't compared.
         forms.sort()
         for f in forms { b.push_str("\u{1D}"); b.push_str(f) }

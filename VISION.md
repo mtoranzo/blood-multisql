@@ -24,7 +24,8 @@ In this order. When two of them clash, the first one wins.
 ## What it will never do
 
 - Save passwords outside Windows Credential Manager.
-- Send anything to anyone: no telemetry, accounts or cloud.
+- Send anything to anyone: no telemetry, accounts or cloud. Besides the servers of the user, it only contacts the Internet to download the driver of an engine from its maker's site, and only when the user presses the button that says so. It doesn't look for new versions of anything.
+- Install something that it can't prove to be what the maker published.
 - Change a database without the user having confirmed it.
 - Rewrite the user's SQL silently.
 
@@ -39,16 +40,18 @@ In this order. When two of them clash, the first one wins.
 
 | Area | State |
 | --- | --- |
-| Validate, run, roll back, resume the pending ones | Works on SQL Server 2022 and PostgreSQL 16 |
-| Comparing results and structures, Excel, time limit | Works on both |
-| Exploring servers, databases, tables and code | Works on both |
-| Queries with their results, .sql files with the recent ones, and changing database with `USE` | Works on both |
-| Execution plans, estimated or with real rows, and sessions with who blocks whom | Works on both |
-| Changing data from a query, with automatic or manual transactions | Works on both |
-| Completion with joins by foreign key, query history and snippets | Works on both |
+| Validate, run, roll back, resume the pending ones | Works on SQL Server 2022, PostgreSQL 16 and Oracle 26ai |
+| Comparing results and structures, Excel, time limit | Works on the three |
+| Exploring servers, databases, tables and code | Works on the three |
+| Queries with their results, .sql files with the recent ones, and changing database with `USE` | Works on the three |
+| Execution plans, estimated or with real rows, and sessions with who blocks whom | Works on the three |
+| Changing data from a query, with automatic or manual transactions | Works on the three |
+| Completion with joins by foreign key, query history and snippets | Works on the three |
 | MySQL | Written, never tested against a real server |
+| Oracle | Finished. Each schema is a database. Changes to the structure aren't run, because Oracle commits them immediately. Versions before 26ai, clusters and other ways of connecting haven't been tested |
 | Windows authentication, SQL Server before 2016 | Written, not tested |
 | Installer | Works, without a digital signature |
+| Installing the drivers of SQL Server, PostgreSQL and Oracle | Written. Downloading and checking them is tested; the step that needs administrator permission isn't |
 
 ## What may come next
 

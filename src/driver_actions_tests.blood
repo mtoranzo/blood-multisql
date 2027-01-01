@@ -1,0 +1,56 @@
+namespace bmsql.window
+
+fn two_servers() -> State {
+    let s = state()
+    s.cfg.servers = [bmsql.config.Server { id: 1, name: "a", host: "a" }, bmsql.config.Server { id: 2, name: "o", host: "o", engine: .Oracle }]
+    s.cfg.lists[0].dbs = [bmsql.config.Db { server: 1, name: "x", include: true }, bmsql.config.Db { server: 2, name: "Y", include: false }]
+    s
+}
+
+test "what is going to be used tells which driver is needed" {
+    let s = two_servers()
+    assert s.servers_for(.Validate) == [1] && s.servers_for(.Explore(.Server(2))) == [2] && s.servers_for(.Compare) == [1]
+    s.cfg.lists[0].dbs[1].include = true
+    assert s.servers_for(.Check) == [1, 2] && s.servers_for(.Tick).len() == 0 && s.servers_for(.Query(.Run(false))).len() == 0
+    let _ = s.add_query(bmsql.explore.Spot { server: 2, db: "Y" }, "Query 1", "")
+    s.x.pages = [Page { kind: .Query, spot: bmsql.explore.Spot { server: 2, db: "Y" } }]
+    assert s.servers_for(.Query(.Stop)).len() == 0
+}
+
+test "only what this version knows how to install is installed from here" {
+    let s = state()
+    for (m, runtime, can) in [(bmsql.sql.Engine.SqlServer, false, true), (.Postgres, true, true), (.Oracle, true, true), (.Oracle, false, false), (.MySql, true, false)] {
+        s.driver.engine = m
+        s.driver.runtime = runtime
+        assert s.can_install() == can
+    }
+    assert megabytes(145_258_385) == "145" && megabytes(4_718_592) == "5" && megabytes(10_092_544) == "10" && megabytes(0) == "0"
+}
+
+test "closing goes back to where the user was, without losing the form" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = state()
+        let m = bmsql.worker.Desk.new(.En)
+        s.form = bmsql.config.Server { name: "o", host: "typed", engine: .Oracle }
+        s.dialog = .Server
+        s.driver.engine = .Oracle
+        s.driver.missing = true
+        s.show_steps(.Refused)
+        assert s.dialog == .Driver && s.driver.by_hand && s.driver.reason == .Refused
+        s.close_driver(m)
+        assert s.dialog == .Server && s.form.host == "typed" && s.driver.declined.len() == 0
+        s.show_steps(.Installed)
+        s.driver.back = .NoneOpen
+        s.close_driver(m)
+        assert s.dialog == .NoneOpen && s.driver.declined == [.Oracle]
+        // A download is stopped; what Windows is already installing isn't.
+        s.driver.job = 1
+        s.driver.progress = bmsql.driver.Progress { id: 1, step: .Installing }
+        s.stop_download(m)
+        assert s.driver.job == 1 && s.listing()
+        s.driver.progress.step = .Downloading
+        s.stop_download(m)
+        assert s.driver.job == 0 && !s.listing()
+        bmsql.worker.Desk.close(move m)
+    }
+}

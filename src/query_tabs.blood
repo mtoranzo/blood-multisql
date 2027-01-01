@@ -34,7 +34,10 @@ fn State.notes_of(s: State, q: Query) -> Vec<(str, bool)> {
         if e.unsure { out.push((s.lang.tr("Something committed the transaction while it was running: check manually whether it changed anything.", "Algo confirmó la transacción durante la ejecución: revisá a mano si cambió algo."), false)) }
         // It is of the last run while nothing else happened to its transaction.
         if q.deal.state == .Unknown { out.push((s.doubt_text(), false)) }
-        let undone = if e.change is .Some(c) { s.undone_text(c.state) } else { "" }
+        // A run that was undone by itself says it with its error, or where its results would be.
+        let own = if e.change is .Some(c) { c.state == .RolledBack } else { false }
+        if (q.deal.state == .None || q.deal.state == .RolledBack) && q.deal.apart == .Something && !own { out.push((undone_words("", .Something, s.lang), false)) }
+        let undone = if e.change is .Some(c) { s.undone_text(c) } else { "" }
         if e.error.len() > 0 { out.push(("${s.error_text(q.sent.len(), e)}${if undone.len() > 0 && q.deal.state != .Unknown { " $undone" } else { "" }}", q.line > 0)) }
         if e.crowded && !(e.change is .None) { out.push((s.lang.tr("There are more results: only the first ${bmsql.querier.MOST_RESULTS} are shown.", "Hay más resultados: se muestran los primeros ${bmsql.querier.MOST_RESULTS}."), false)) }
         else if e.crowded { out.push((s.lang.tr("There are more results: only the first ${bmsql.querier.MOST_RESULTS} are shown, and the rest wasn't run.", "Hay más resultados: se muestran los primeros ${bmsql.querier.MOST_RESULTS}, y el resto no se ejecutó."), false)) }
@@ -174,17 +177,19 @@ priv fn query_notes(s: State, t: Theme, mut v: ui.View<Msg>, q: Query, w: f32) {
     }
 }
 
+priv fn reads_any(q: Query) -> bool { for p in q.sent { if bmsql.sql.has_plan(p, .Oracle) && bmsql.sql.refusal(p, .Oracle) is .None { return true } }; false }
+
 fn State.empty_query(s: State, q: Query) -> str {
     if q.ticket != 0 { return if q.stopping { s.lang.tr("Stopping…", "Deteniendo…") } else { s.lang.tr("Running…", "Ejecutando…") } }
     if !(q.template is .None) { return s.lang.tr("Reading the columns…", "Leyendo las columnas…") }
     if q.end is .Some(e) {
         if e.change is .Some(c) {
-            if e.stopped { let t = s.undone_text(c.state); return if q.deal.state == .Unknown { "" } else { "${s.lang.tr("Stopped.", "Se detuvo.")} $t" } }
+            if e.stopped { let t = s.undone_text(c); return if q.deal.state == .Unknown { "" } else { "${s.lang.tr("Stopped.", "Se detuvo.")} $t" } }
             let news = s.good_news(q)
             if e.error.len() == 0 && news.len() > 0 { return "$news." }
             if q.pending() || q.deal.state == .Unknown || q.deal.state == .Lost || q.deal.state == .Expired || q.problem.len() > 0 { return "" }
         }
-        return if e.stopped { s.lang.tr("Stopped.", "Se detuvo.") } else if e.error.len() > 0 { "" } else if q.real && s.engine_of(q.server) == .Postgres { s.lang.tr("PostgreSQL answers with the plan instead of the rows.", "PostgreSQL responde con el plan en lugar de las filas.") } else { s.lang.tr("It returned no results.", "No devolvió resultados.") }
+        return if e.stopped { s.lang.tr("Stopped.", "Se detuvo.") } else if e.error.len() > 0 { "" } else if q.real && s.engine_of(q.server) == .Postgres { s.lang.tr("PostgreSQL answers with the plan instead of the rows.", "PostgreSQL responde con el plan en lugar de las filas.") } else if q.real && s.engine_of(q.server) == .Oracle && reads_any(q) { bmsql.planner.unshown(s.lang) } else { s.lang.tr("It returned no results.", "No devolvió resultados.") }
     }
     if q.problem.len() > 0 || q.refused.len() > 0 { return "" }
     s.lang.tr("F5 runs everything, or the selection. Ctrl+Enter runs the query where the cursor is.", "F5 ejecuta todo, o lo seleccionado. Ctrl+Enter ejecuta la consulta donde está el cursor.")

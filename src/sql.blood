@@ -2,13 +2,14 @@
 /// transaction and warns about risky ones. Ignores comments, texts and quoted identifiers.
 namespace bmsql.sql
 
-@derive(Copy, Eq, std.Json) pub enum Engine { SqlServer, Postgres, MySql }
+@derive(Copy, Eq, std.Json) pub enum Engine { SqlServer, Postgres, MySql, Oracle }
 
-pub const ENGINES: [Engine; 3] = [.SqlServer, .Postgres, .MySql]
+pub const ENGINES: [Engine; 4] = [.SqlServer, .Postgres, .MySql, .Oracle]
 
-pub fn Engine.name(m: Engine) -> str { match m { .SqlServer => "SQL Server", .Postgres => "PostgreSQL", .MySql => "MySQL" } }
+pub fn Engine.name(m: Engine) -> str { match m { .SqlServer => "SQL Server", .Postgres => "PostgreSQL", .MySql => "MySQL", .Oracle => "Oracle" } }
 
-pub struct Batch { pub sql: str, pub line: u64, pub times: u64 }
+/// `start..end` are its bytes in the script, with its `;`; only in Oracle, where several can share a line.
+pub struct Batch { pub sql: str, pub line: u64, pub times: u64, pub start: u64 = 0, pub end: u64 = 0 }
 pub struct Note { pub line: u64, pub text: str }
 pub struct Analysis { pub batches: Vec<Batch>, pub warnings: Vec<Note>, pub blockers: Vec<Note> }
 
@@ -65,10 +66,11 @@ priv fn dollar_tag(s: str, i: u64) -> u64 {
 priv fn opaque(s: str, i: u64, engine: Engine) -> u64 {
     let b = s.byte(i)
     let next_byte: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
-    // In MySQL two dashes are a comment only before a space, and comments don't nest.
+    // In MySQL two dashes are a comment only before a space, and neither there nor in Oracle comments nest.
     if b == '-' && next_byte == '-' && (engine != .MySql || i + 2 >= s.len() || s.byte(i + 2) <= ' ') { return s.find_from("\n", i) ?? s.len() }
     if b == '#' && engine == .MySql { return s.find_from("\n", i) ?? s.len() }
-    if b == '/' && next_byte == '*' { return skip_block(s, i + 2, engine != .MySql) }
+    if b == '/' && next_byte == '*' { return skip_block(s, i + 2, engine != .MySql && engine != .Oracle) }
+    if engine == .Oracle && (b == 'q' || b == 'Q' || b == 'n' || b == 'N') { return own_quotes(s, i) }
     if b == '`' && engine == .MySql { return skip(s, i + 1, '`', false) }
     if b == '"' && engine == .MySql { return std.num.min(skip(s, i + 1, '"', true), s.len()) }
     if b == '\'' {
@@ -105,6 +107,7 @@ priv fn go_line(line: str) -> u64 {
 priv fn is_blank(s: str) -> bool { s.trim().len() == 0 }
 
 pub fn batches(s: str, engine: Engine) -> Vec<Batch> {
+    if engine == .Oracle { return oracle_batches(s) }
     let out: Vec<Batch> = []
     let origin: u64 = 0
     let start_line: u64 = 1
@@ -157,7 +160,10 @@ priv fn words(s: str, line0: u64, engine: Engine) -> Vec<Word> {
         if is_word_byte(b) {
             let j = i
             while j < s.len() && is_word_byte(s.byte(j)) { j += 1 }
-            out.push(Word { t: std.text.ascii_upper_str(s[i..j].clone()), line })
+            // `list.DELETE` is no statement, but `DBMS_TRANSACTION.COMMIT` and `numbers.NEXTVAL` do what they say.
+            let member = engine == .Oracle && i > 0 && s.byte(i - 1) == '.' && !(out.len() > 0 && out[out.len() - 1].t.starts_with("DBMS_"))
+            let w = std.text.ascii_upper_str(s[i..j].clone())
+            out.push(Word { t: if member && w != "NEXTVAL" { "?" } else { w }, line })
             i = j
             continue
         }
@@ -218,6 +224,7 @@ priv fn any_of(s: str, engine: Engine, list: [str]) -> bool {
 
 /// The script may change something: it isn't just queries.
 pub fn changes(s: str, engine: Engine) -> bool {
+    if engine == .Oracle && has_blocks(s) { return true }
     any_of(s, engine, ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "ALTER", "CREATE", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "CALL", "DO", "GRANT", "REVOKE", "INTO", "DENY", "COMMENT"])
 }
 
@@ -226,6 +233,7 @@ pub fn changes_rows(s: str, engine: Engine) -> bool { any_of(s, engine, ["INSERT
 pub fn calls_routines(s: str, engine: Engine) -> bool { any_of(s, engine, ["CALL"]) }
 
 pub fn analyze(s: str, engine: Engine, lang: bmsql.lang.Lang) -> Analysis {
+    if engine == .Oracle { return analyze_oracle(s, lang) }
     let r = Analysis { batches: batches(s, engine), warnings: [], blockers: [] }
     for l in r.batches {
         let ps = words(l.sql, l.line, engine)

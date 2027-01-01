@@ -1,0 +1,153 @@
+/// Comparing structures on Oracle, where each database is a schema. Drops and recreates the users BM_1 to BM_3 and BM_POOR.
+namespace bmsql.integration
+
+/// Objects that don't need each other, so that they can be created in any order. `@S` is the name of the schema.
+priv fn oracle_loose() -> Vec<str> {
+    let v: Vec<str> = [
+        "CREATE TABLE named (a NUMBER CONSTRAINT a_firm NOT NULL, b NUMBER, CONSTRAINT b_check CHECK (b > 0 OR b IS NULL))"
+        "CREATE GLOBAL TEMPORARY TABLE scratch (a NUMBER) ON COMMIT PRESERVE ROWS"
+        "CREATE TABLE doubled (a NUMBER DEFAULT @S.counter.NEXTVAL, b NUMBER GENERATED ALWAYS AS (a * 2) VIRTUAL)"
+        "CREATE TABLE late (a NUMBER)"
+        "CREATE TABLE cut (a NUMBER, d DATE) PARTITION BY RANGE (a) (PARTITION low VALUES LESS THAN (10), PARTITION high VALUES LESS THAN (MAXVALUE))"
+        "CREATE VIEW named_view AS SELECT * FROM @S.named"
+        "CREATE PROCEDURE @S.qualified IS n NUMBER; BEGIN SELECT COUNT(*) INTO n FROM @S.named; END;"
+        "CREATE TRIGGER @S.late_tr BEFORE INSERT ON @S.late FOR EACH ROW BEGIN NULL; END;"
+        "CREATE TRIGGER @S.entry AFTER LOGON ON @S.SCHEMA BEGIN NULL; END;"
+        "CREATE SYNONYM other_name FOR @S.named"
+        "CREATE PACKAGE only_spec AS n NUMBER; END;"
+    ]
+    v
+}
+
+/// What is created in both schemas, what is changed in the second one, with `|` between statements, and what the report says about it.
+const ORACLE_CHANGES: [(str, str, str); 27] = [
+    ("CREATE TABLE x_type (a NUMBER(10))", "ALTER TABLE x_type MODIFY a NUMBER(12)", "table X_TYPE | - A NUMBER(10) | + A NUMBER(12)")
+    ("CREATE TABLE x_length (a VARCHAR2(10 BYTE))", "ALTER TABLE x_length MODIFY a VARCHAR2(10 CHAR)", "table X_LENGTH | - A VARCHAR2(10 BYTE) | + A VARCHAR2(10 CHAR)")
+    ("CREATE TABLE x_null (a NUMBER)", "ALTER TABLE x_null MODIFY a NOT NULL", "table X_NULL | - A NUMBER | + A NUMBER NOT NULL")
+    ("CREATE TABLE x_default (a NUMBER DEFAULT 1)", "ALTER TABLE x_default MODIFY a DEFAULT 2", "table X_DEFAULT | - A NUMBER DEFAULT 1 | + A NUMBER DEFAULT 2")
+    ("CREATE TABLE x_identity (a NUMBER GENERATED ALWAYS AS IDENTITY)", "ALTER TABLE x_identity MODIFY a GENERATED ALWAYS AS IDENTITY (INCREMENT BY 3)", "table X_IDENTITY | - A NUMBER GENERATED ALWAYS AS IDENTITY NOT NULL | + A NUMBER GENERATED ALWAYS AS IDENTITY (INCREMENT BY 3) NOT NULL")
+    ("CREATE TABLE x_virtual (a NUMBER, b NUMBER GENERATED ALWAYS AS (a + 1) VIRTUAL)", "ALTER TABLE x_virtual MODIFY b GENERATED ALWAYS AS (a + 2) VIRTUAL", "table X_VIRTUAL | - B NUMBER GENERATED ALWAYS AS (\"A\"+1) VIRTUAL | + B NUMBER GENERATED ALWAYS AS (\"A\"+2) VIRTUAL")
+    ("CREATE TABLE x_check (a NUMBER, CONSTRAINT x_ck CHECK (a > 0))", "ALTER TABLE x_check DROP CONSTRAINT x_ck|ALTER TABLE x_check ADD CONSTRAINT x_ck CHECK (a >= 0)", "table X_CHECK | - CONSTRAINT X_CK CHECK (a > 0) | + CONSTRAINT X_CK CHECK (a >= 0)")
+    ("CREATE TABLE x_key (a NUMBER, b NUMBER, CONSTRAINT x_pk PRIMARY KEY (a, b))", "ALTER TABLE x_key DROP CONSTRAINT x_pk|ALTER TABLE x_key ADD CONSTRAINT x_pk PRIMARY KEY (b, a)", "table X_KEY | - CONSTRAINT X_PK PRIMARY KEY (A, B) | + CONSTRAINT X_PK PRIMARY KEY (B, A)")
+    ("CREATE TABLE x_parent (a NUMBER PRIMARY KEY, up NUMBER, CONSTRAINT x_fk FOREIGN KEY (up) REFERENCES x_parent (a))", "ALTER TABLE x_parent DROP CONSTRAINT x_fk|ALTER TABLE x_parent ADD CONSTRAINT x_fk FOREIGN KEY (up) REFERENCES x_parent (a) ON DELETE CASCADE", "table X_PARENT | - CONSTRAINT X_FK FOREIGN KEY (UP) REFERENCES X_PARENT (A) | + CONSTRAINT X_FK FOREIGN KEY (UP) REFERENCES X_PARENT (A) ON DELETE CASCADE")
+    ("CREATE TABLE x_off (a NUMBER, CONSTRAINT x_of CHECK (a > 0))", "ALTER TABLE x_off DISABLE CONSTRAINT x_of", "table X_OFF | - CONSTRAINT X_OF CHECK (a > 0) | + CONSTRAINT X_OF CHECK (a > 0) DISABLE")
+    ("CREATE TABLE x_more (a NUMBER)", "ALTER TABLE x_more ADD b DATE", "table X_MORE | + B DATE")
+    ("CREATE TABLE x_function (a VARCHAR2(9))", "CREATE INDEX x_upper ON x_function (UPPER(a))", "table X_FUNCTION | + CREATE INDEX X_UPPER ON X_FUNCTION (UPPER(\"A\"));")
+    ("CREATE TABLE x_descending (a NUMBER)", "CREATE INDEX x_down ON x_descending (a DESC)", "table X_DESCENDING | + CREATE INDEX X_DOWN ON X_DESCENDING (A DESC);")
+    ("CREATE TABLE x_gone (a NUMBER)", "DROP TABLE x_gone PURGE", "table X_GONE")
+    ("CREATE VIEW x_view AS SELECT 1 AS a FROM dual", "CREATE OR REPLACE VIEW x_view AS SELECT 2 AS a FROM dual", "view X_VIEW")
+    ("CREATE PROCEDURE x_procedure IS BEGIN NULL; END;", "CREATE OR REPLACE PROCEDURE x_procedure IS BEGIN ROLLBACK; END;", "procedure X_PROCEDURE")
+    ("CREATE FUNCTION x_code RETURN NUMBER IS BEGIN RETURN 1; END;", "CREATE OR REPLACE FUNCTION x_code RETURN NUMBER IS BEGIN RETURN 2; END;", "function X_CODE")
+    ("CREATE PACKAGE x_spec AS n NUMBER; END;", "CREATE OR REPLACE PACKAGE x_spec AS n DATE; END;", "package X_SPEC")
+    ("CREATE PACKAGE x_body AS PROCEDURE p; END;", "CREATE PACKAGE BODY x_body AS PROCEDURE p IS BEGIN NULL; END; END;", "package X_BODY")
+    ("CREATE TYPE x_kind AS OBJECT (a NUMBER)", "CREATE OR REPLACE TYPE x_kind AS OBJECT (a DATE)", "type X_KIND")
+    ("CREATE SEQUENCE x_step", "ALTER SEQUENCE x_step INCREMENT BY 7", "sequence X_STEP")
+    ("CREATE SYNONYM x_alias FOR named", "CREATE OR REPLACE SYNONYM x_alias FOR late", "synonym X_ALIAS")
+    ("CREATE MATERIALIZED VIEW x_kept AS SELECT 1 AS a FROM dual", "DROP MATERIALIZED VIEW x_kept", "view X_KEPT")
+    ("CREATE TABLE x_fired (a NUMBER)", "CREATE TRIGGER x_tr BEFORE DELETE ON x_fired BEGIN NULL; END;", "trigger X_FIRED.X_TR")
+    ("CREATE GLOBAL TEMPORARY TABLE x_brief (a NUMBER)", "DROP TABLE x_brief", "table X_BRIEF")
+    ("CREATE SEQUENCE x_new", "DROP SEQUENCE x_new|CREATE SEQUENCE x_newer", "sequence X_NEWER")
+    ("CREATE TABLE x_hidden (a NUMBER, b NUMBER)", "ALTER TABLE x_hidden MODIFY a INVISIBLE", "table X_HIDDEN | - A NUMBER | + A NUMBER INVISIBLE")
+]
+
+priv fn whole_structure(d: bmsql.runner.Target) -> bmsql.definition.Structure needs { bmsql.odbc.Api, std.sys.Stdio } {
+    let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+    let r: bmsql.definition.Structure = try { bmsql.definition.read(d.conn_str, d.engine, active)? } catch { bmsql.odbc.Error.Sql { msg, .. } => { std.sys.Stdio.eprintln("        $msg"); bmsql.definition.Structure {} } }
+    let _ = std.sync.Mutex.into_inner(move active)
+    r
+}
+
+priv fn compared(a: bmsql.definition.Structure, b: bmsql.definition.Structure, ignore: bmsql.sql.Ignore) -> bmsql.compare.Outcome { bmsql.compare.compare_seen(a.objects, b.objects, (a.whole, b.whole), .Oracle, ignore) }
+
+/// The report, in one line.
+priv fn reported(a: bmsql.definition.Structure, b: bmsql.definition.Structure, ignore: bmsql.sql.Ignore) -> str needs { std.sys.Stdio } {
+    if a.objects.len() == 0 { return "nothing read" }
+    let t: Vec<str> = []
+    for l in bmsql.compare.report(compared(a, b, ignore), a.objects, b.objects, "b", .Oracle, ignore, .En) { t.push(l.trim().clone()) }
+    let s = std.text.join(t, " | ")
+    std.sys.Stdio.eprintln("        ${if s.len() > 3000 { s[0..s.floor_char_boundary(3000)] } else { s }}")
+    s
+}
+
+priv fn oracle_compare(mut c: Tally, password: str) needs { bmsql.odbc.Api, std.sys.Stdio } {
+    if bmsql.odbc.driver_oracle().len() == 0 { return }
+    let system = oracle_at("SYSTEM", password, "")
+    if one_value(system, "SELECT 1 FROM dual") != "1" { return }
+    drop_users(system)
+    let admin = bmsql.runner.Target { db: 0, engine: .Oracle, conn_str: system.clone() }
+    let ds: Vec<bmsql.runner.Target> = []
+    for i in 1..=3u64 {
+        prepare(admin, ["CREATE USER BM_$i NO AUTHENTICATION DEFAULT TABLESPACE SYSAUX", "GRANT CREATE TABLE, UNLIMITED TABLESPACE TO BM_$i"])
+        ds.push(bmsql.runner.Target { db: i - 1, engine: .Oracle, conn_str: oracle_at("SYSTEM", password, "BM_$i") })
+    }
+    let (a, b) = (ds[0].clone(), ds[1].clone())
+
+    std.sys.Stdio.eprintln("Oracle: compare the same objects, created in another order")
+    let loose = oracle_loose()
+    let first: Vec<str> = ["CREATE SEQUENCE counter START WITH 1"]
+    let second: Vec<str> = ["CREATE SEQUENCE counter START WITH 500", "CREATE TABLE junk (a NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, b NUMBER NOT NULL)", "DROP TABLE junk"]
+    for x in loose { first.push(x.replace("@S", "BM_1")) }
+    first.append_move(oracle_objects())
+    for x in ORACLE_CHANGES { first.push(x.0.clone()) }
+    for i in 0..ORACLE_CHANGES.len() { let x = ORACLE_CHANGES[ORACLE_CHANGES.len() - 1 - i]; if !x.0.contains(" SYNONYM ") { second.push(x.0.clone()) } }
+    second.append_move(oracle_objects())
+    // Whoever reads the others goes last; the view, the synonym and the code are after their table.
+    let after: Vec<str> = []
+    for i in 0..loose.len() { let x = loose[loose.len() - 1 - i].replace("@S", "\"BM_2\""); if x.contains(" TABLE ") { second.push(x) } else { after.push(x) } }
+    second.append_move(move after)
+    second.push("CREATE SYNONYM x_alias FOR named")
+    second.push("DECLARE n NUMBER; BEGIN n := numbers.NEXTVAL; n := numbers.NEXTVAL; END;")
+    prepare(a, first)
+    prepare(b, second)
+    let (x, y) = (whole_structure(a), whole_structure(b))
+    let partitioned = "Couldn't be compared: definition not available (1) | table CUT: it has partitions or something else that the application doesn't read"
+    check(mut c, "${x.objects.len()} objects are read, all of them", x.whole && x.objects.len() == y.objects.len() && x.objects.len() >= 50)
+    check(mut c, "nothing differs from itself", reported(x, whole_structure(a), NOTHING) == partitioned)
+    check(mut c, "nothing differs between the two schemas", reported(x, y, USUAL) == partitioned)
+    check(mut c, "nor the other way around", reported(y, x, USUAL) == partitioned)
+    check(mut c, "the automatic names only count if asked", reported(x, y, bmsql.sql.Ignore { spaces: true, names: false, comments: false }).starts_with("Different ("))
+    for o in y.objects { if o.name == "QUALIFIED" || o.name == "LATE_TR" { check(mut c, "the text that is shown keeps the schema: ${o.name}", o.text.contains("BM_2")) } }
+
+    std.sys.Stdio.eprintln("Oracle: compare after changing something of each kind")
+    let changed: Vec<str> = []
+    for q in ORACLE_CHANGES { for t in q.1.split("|") { changed.push(t.clone()) } }
+    prepare(b, changed)
+    let z = whole_structure(b)
+    let report = reported(x, z, USUAL)
+    for q in ORACLE_CHANGES { check(mut c, q.2, report.contains(q.2)) }
+    let o = compared(x, z, USUAL)
+    check(mut c, "and nothing else: ${o.count(.Different)} different, ${o.count(.Missing)} missing, ${o.count(.Extra)} extra, ${o.count(.Unknown)} unknown", o.count(.Different) == 22 && o.count(.Missing) == 4 && o.count(.Extra) == 2 && o.count(.Unknown) == 1)
+
+    std.sys.Stdio.eprintln("Oracle: compare with few permissions")
+    prepare(admin, ["CREATE USER BM_POOR IDENTIFIED BY \"$password\"", "GRANT CREATE SESSION TO BM_POOR", "GRANT SELECT ON BM_1.customers TO BM_POOR", "GRANT EXECUTE ON BM_1.billing TO BM_POOR"])
+    let poor = bmsql.runner.Target { db: 1, engine: .Oracle, conn_str: oracle_at("BM_POOR", password, "BM_1") }
+    let seen = whole_structure(poor)
+    let lacking = compared(x, seen, USUAL)
+    let _ = reported(x, seen, USUAL)
+    check(mut c, "it is known that not everything is seen", !seen.whole && !lacking.whole)
+    // Of a table that isn't seen, its trigger isn't listed.
+    check(mut c, "nothing is missing nor different: ${lacking.count(.Unknown)} not compared", lacking.differences() == 0 && lacking.count(.Unknown) + lacking.equal == x.objects.len() - 1 && lacking.equal <= 1)
+    let around = compared(seen, x, USUAL)
+    check(mut c, "nor extra the other way around", around.differences() == 0 && around.count(.Unknown) == lacking.count(.Unknown))
+    check(mut c, "and it isn't said to be the same", bmsql.compare.summary(compared(seen, seen, USUAL), .En).contains("no visible differences"))
+    check(mut c, "its own schema is seen whole", whole_structure(bmsql.runner.Target { db: 1, engine: .Oracle, conn_str: oracle_at("BM_POOR", password, "") }).whole)
+    prepare(admin, ["GRANT SELECT_CATALOG_ROLE TO BM_POOR"])
+    let role = whole_structure(poor)
+    check(mut c, "with SELECT_CATALOG_ROLE, everything", role.whole && reported(x, role, NOTHING) == partitioned)
+
+    std.sys.Stdio.eprintln("Oracle: compare two schemas with 1,000 tables, 500 views and 500 procedures")
+    prepare(admin, ["DROP USER BM_2 CASCADE", "CREATE USER BM_2 NO AUTHENTICATION DEFAULT TABLESPACE SYSAUX", "GRANT CREATE TABLE, UNLIMITED TABLESPACE TO BM_2"])
+    for i in 1..=2u64 {
+        let order = if i == 1 { "1.." } else { "REVERSE 1.." }
+        prepare(ds[i], ["BEGIN FOR i IN ${order}1000 LOOP EXECUTE IMMEDIATE 'CREATE TABLE detail_' || i || ' (id NUMBER(10) PRIMARY KEY, up NUMBER(10) REFERENCES detail_' || i || ' (id), name VARCHAR2(50) DEFAULT ''x'' NOT NULL, amount NUMBER(12,2) CHECK (amount > ' || i || ')) SEGMENT CREATION DEFERRED'; EXECUTE IMMEDIATE 'CREATE INDEX ix_' || i || ' ON detail_' || i || ' (UPPER(name), amount)'; END LOOP; END;",
+            "BEGIN FOR i IN ${order}500 LOOP EXECUTE IMMEDIATE 'CREATE VIEW recent_' || i || ' AS SELECT id, name FROM detail_' || i; EXECUTE IMMEDIATE 'CREATE PROCEDURE work_' || i || ' IS' || CHR(10) || 'BEGIN' || CHR(10) || '  NULL;' || CHR(10) || 'END;'; END LOOP; END;"])
+    }
+    let t = std.perf.now_ns()
+    let (p, q) = (whole_structure(ds[1]), whole_structure(ds[2]))
+    let big = compared(p, q, USUAL)
+    let ms = (std.perf.now_ns() - t) / 1_000_000
+    check(mut c, "${big.equal} equal objects in $ms ms", big.pairs.len() == 0 && big.equal == 2000 && ms < 60000)
+    prepare(ds[2], ["ALTER TABLE detail_777 ADD extra DATE"])
+    check(mut c, "one difference among them", reported(p, whole_structure(ds[2]), USUAL) == "Different (1) | table DETAIL_777 | + EXTRA DATE")
+    drop_users(system)
+}

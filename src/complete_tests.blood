@@ -258,3 +258,31 @@ test "names are quoted only when needed" {
     assert quote("order", .SqlServer) == "[order]" && quote("a]b", .SqlServer) == "[a]]b]" && quote("Name", .SqlServer) == "Name"
     assert quote("Name", .Postgres) == "\"Name\"" && quote("name", .Postgres) == "name" && quote("a b", .MySql) == "`a b`"
 }
+
+/// As Oracle gives it: its names in upper case, without schema, with a synonym, a package and a table of another schema.
+priv fn oracle_shop() -> bmsql.names.Names {
+    let v = of_table("", "CUSTOMERS", ["ID", "FULL_NAME"])
+    for t in [of_table("", "ORDERS", ["ID", "CUSTOMER_ID"]), of_table("", "Order Lines", ["ORDER_ID", "Note"]), of_table("SALES", "INVOICES", ["ID", "TOTAL"])] { for i in t { v.push(i.clone()) } }
+    v.push(bmsql.schema.Item { kind: .Synonym, schema: "", parent: "CUSTOMERS", name: "CLIENTS", detail: "" })
+    v.push(bmsql.schema.Item { kind: .Function, schema: "BILLING", parent: "", name: "TOTAL_OF", detail: "" })
+    let n = bmsql.names.build(v, [["", "CUSTOMERS", "ID"]], [["FK", "", "ORDERS", "CUSTOMER_ID", "", "CUSTOMERS", "ID"], ["FK2", "", "Order Lines", "ORDER_ID", "", "ORDERS", "ID"]], [])
+    n.own = "SHOP"
+    n
+}
+
+priv fn in_oracle(t: str) -> str { let none: Map<str, u64> = Map.new(); joined(complete(t.replace("|", ""), t.find("|") ?? 0, .Oracle, oracle_shop(), none, false, .En)) }
+
+test "Oracle: names follow the case of what is written, except the ones in quotes" {
+    let bad = ""
+    for c in [
+        ("select * from cus|", "customers c"), ("SELECT * FROM CUS|", "CUSTOMERS C"), ("select * from inv|", "sales.invoices i")
+        ("select * from orders o join |", "customers c ON c.id = o.customer_id"), ("SELECT * FROM ORDERS O JOIN |", "CUSTOMERS C ON C.ID = O.CUSTOMER_ID"), ("select * from orders o join |", "customers c ON c.id")
+        ("select l.no| from \"Order Lines\" l", "\"Note\""), ("select x.full| from clients x", "full_name"), ("select * from shop.cus|", "customers c"), ("select * from sales.|", "invoices i"), ("select billing.tot| from dual", "total_of(")
+        ("select * from customers c start with c.i|", "id"), ("select * from customers c minus select * from orders o where o.cu|", "customer_id"), ("select q'[it's from]' x, c.fu| from customers c", "full_name")
+    ] { let o = in_oracle(c.0); if !o.starts_with(c.1) { bad.push("\n${c.0}\n  -> $o") } }
+    assert bad == ""
+}
+
+test "Oracle: only a name in upper case goes without quotes" {
+    assert quote("CUSTOMERS", .Oracle) == "CUSTOMERS" && quote("A_1$$#", .Oracle) == "A_1$$#" && quote("customers", .Oracle) == "\"customers\"" && quote("1A", .Oracle) == "\"1A\"" && quote("_A", .Oracle) == "\"_A\"" && quote("SELECT", .Oracle) == "\"SELECT\""
+}

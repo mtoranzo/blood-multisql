@@ -1,0 +1,493 @@
+/// What only the scripts of Oracle have: it takes one statement at a time, a block has its own `;` inside, and SQL*Plus has commands that the server doesn't know.
+/// A wrong cut can only end in an error of the server: a block that isn't whole doesn't compile, so none of it runs.
+namespace bmsql.sql
+
+/// Commands of SQL*Plus. They take their line, without `;`.
+const PLUS: str = " @ @@ ! $ ACC ACCEPT APPEND ARCHIVE ATTRIBUTE BRE BREAK BTI BTITLE CHANGE CL CLEAR COL COLUMN COMP COMPUTE CONN CONNECT COPY DEF DEFINE DESC DESCRIBE DISC DISCONNECT ED EDIT EXEC EXECUTE EXIT GET HELP HO HOST INPUT L LIST PASSW PASSWORD PAU PAUSE PRI PRINT PRO PROMPT QUIT R RECOVER REM REMARK REPF REPFOOTER REPH REPHEADER RUN SAVE SET SHO SHOW SHUTDOWN SPO SPOOL STA START STARTUP STORE TIMI TIMING TTI TTITLE UNDEF UNDEFINE VAR VARIABLE WHENEVER XQUERY "
+
+/// Oracle commits these immediately.
+const STRUCTURE: str = " ADMINISTER ALTER ANALYZE ASSOCIATE AUDIT COMMENT CREATE DISASSOCIATE DROP FLASHBACK GRANT NOAUDIT PURGE RENAME REVOKE TRUNCATE "
+
+/// What can be rolled back, besides `SET CONSTRAINTS` and the options of `ALTER SESSION`.
+const UNDOABLE: str = " SELECT WITH INSERT UPDATE DELETE MERGE CALL LOCK SAVEPOINT EXPLAIN BEGIN DECLARE ( "
+
+priv fn listed(words: str, t: str) -> bool { t.len() > 0 && words.contains(" $t ") }
+
+/// If a text with its own quotes, like `q'[it's]'`, starts at `i`, returns where it ends; otherwise returns `i`.
+priv fn own_quotes(s: str, i: u64) -> u64 {
+    if i > 0 && is_word_byte(s.byte(i - 1)) { return i }
+    let p = i
+    if s.byte(p) == 'n' || s.byte(p) == 'N' { p += 1 }
+    if p + 2 >= s.len() || (s.byte(p) != 'q' && s.byte(p) != 'Q') || s.byte(p + 1) != '\'' { return i }
+    p += 2
+    let b = s.byte(p)
+    if b <= ' ' { return i }
+    // Any letter can be the quote, also one of several bytes.
+    let e = p + 1
+    while e < s.len() && !s.is_char_boundary(e) { e += 1 }
+    let close = "${if b == '[' { "]" } else if b == '(' { ")" } else if b == '{' { "}" } else if b == '<' { ">" } else { s[p..e] }}'"
+    let at = s.find_from(close, e) ?? return s.len()
+    at + close.len()
+}
+
+/// The content of a text, without its quotes.
+priv fn unquoted(t: str) -> str {
+    let a = t.find("'") ?? return t.clone()
+    let end = if t.ends_with("'") && t.len() > a + 1 { t.len() - 1 } else { t.len() }
+    if own_quotes(t, 0) == 0 { let x = t[a + 1..end].clone(); return x.replace("''", "'") }
+    let from = a + 2
+    while from < t.len() && !t.is_char_boundary(from) { from += 1 }
+    let to = std.num.max(end, 1) - 1
+    while to > from && !t.is_char_boundary(to) { to -= 1 }
+    if to > from { t[from..to].clone() } else { "" }
+}
+
+/// From `i`, past blanks and comments.
+priv fn past_blanks(s: str, i: u64) -> u64 {
+    let p = i
+    while p < s.len() {
+        let b = s.byte(p)
+        if b <= ' ' { p += 1; continue }
+        let e = if b == '-' || b == '/' { opaque(s, p, .Oracle) } else { p }
+        if e == p { return p }
+        p = e
+    }
+    p
+}
+
+/// Where the first word of a statement is, past the comments and the labels `<<x>>`.
+priv fn head(s: str, i: u64) -> u64 {
+    let p = past_blanks(s, i)
+    while p + 1 < s.len() && s.byte(p) == '<' && s.byte(p + 1) == '<' { p = past_blanks(s, (s.find_from(">>", p) ?? return s.len()) + 2) }
+    p
+}
+
+/// The word at `p` in upper case, or its only letter if it isn't a word.
+priv fn word_at(s: str, p: u64) -> str {
+    if p >= s.len() { return "" }
+    // `@file`, `!ls` and `$ls` need no space.
+    if s.byte(p) == '@' || s.byte(p) == '$' || s.byte(p) == '!' { return s[p..p + 1].clone() }
+    let e = p
+    while e < s.len() && is_word_byte(s.byte(e)) { e += 1 }
+    if e > p { std.text.ascii_upper_str(s[p..e].clone()) } else if s.byte(p) < 128 { s[p..p + 1].clone() } else { "?" }
+}
+
+/// The command of SQL*Plus at `p`, or empty. `SET ROLE` and a few more are of the server.
+priv fn plus_command(s: str, p: u64) -> str {
+    let w = word_at(s, p)
+    if !listed(PLUS, w) { return "" }
+    if w == "SET" && one_of(word_at(s, past_blanks(s, p + 3)), ["TRANSACTION", "ROLE", "CONSTRAINT", "CONSTRAINTS"]) { return "" }
+    w
+}
+
+/// If the `/` at `p` is alone on its line, returns the end of the line; otherwise 0.
+priv fn slash_line(s: str, p: u64) -> u64 {
+    let a = p
+    while a > 0 && s.byte(a - 1) != '\n' { a -= 1; if s.byte(a) > ' ' { return 0 } }
+    let e = s.find_from("\n", p) ?? s.len()
+    if s[p + 1..e].trim().len() > 0 { return 0 }
+    e
+}
+
+/// What is open inside a block. `Local`: the declarations before a BEGIN. `Inline`: the functions of a query, between WITH and its SELECT.
+@derive(Copy, Eq) priv enum Frame { Local, Body, Case, If, Loop, Inline }
+
+/// Follows the words of a statement to know where it ends. `whole`: it only ends at a `/`, because it creates code.
+/// `pending`: a PROCEDURE or FUNCTION was named, and an IS would open its body. `closed`: what the last END closed.
+priv struct Nesting { block: bool = false, whole: bool = false, frames: Vec<Frame> = [], pending: bool = false, last: str = ";", first: str = "", count: u64 = 0, closed: Option<Frame> = .None, level: i64 = 0 }
+
+priv fn Nesting.top(r: Nesting) -> Option<Frame> { if r.frames.len() > 0 { .Some(r.frames[r.frames.len() - 1]) } else { .None } }
+
+priv fn Nesting.word(mut r: Nesting, w: str) {
+    let last = std.mem.replace(mut r.last, w.clone())
+    r.count += 1
+    if r.count == 1 {
+        r.first = w.clone()
+        if w == "BEGIN" { r.block = true; r.frames.push(.Body) }
+        if w == "DECLARE" { r.block = true; r.frames.push(.Local) }
+        return
+    }
+    if r.whole { return }
+    if !r.block {
+        if r.first == "CREATE" && r.count <= 9 && one_of(w, ["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE", "JAVA", "MLE"]) && one_of(last, ["CREATE", "REPLACE", "EDITIONABLE", "NONEDITIONABLE", "RESOLVE", "COMPILE", "FORCE", "NOFORCE", "EXISTS"]) { r.whole = true }
+        if last == "WITH" && (w == "PROCEDURE" || w == "FUNCTION") { r.pending = true; r.frames.push(.Inline); r.block = true }
+        return
+    }
+    let top = r.top()
+    // `WITH function AS (...)` is a query with that name.
+    if top == .Some(.Inline) && r.pending && w == "AS" && (last == "FUNCTION" || last == "PROCEDURE") { r.block = false; r.frames = []; return }
+    if w == "END" {
+        r.closed = top
+        let _ = try r.frames.pop()
+        return
+    }
+    if last == "END" {
+        // The rest of `END IF`, or the name of what ends.
+        if (w == "IF" && r.closed == .Some(.If)) || (w == "LOOP" && r.closed == .Some(.Loop)) || (w == "CASE" && r.closed == .Some(.Case)) || r.closed == .Some(.Body) { return }
+    }
+    if one_of(last, ["IS", "AS"]) && one_of(w, ["LANGUAGE", "EXTERNAL", "MLE"]) && top == .Some(.Local) { let _ = try r.frames.pop(); return }
+    match w {
+        "BEGIN" => if top == .Some(.Local) { r.frames[r.frames.len() - 1] = .Body } else { r.frames.push(.Body) }
+        "CASE" => r.frames.push(.Case)
+        "IF" => r.frames.push(.If)
+        "LOOP" => r.frames.push(.Loop)
+        "PROCEDURE" | "FUNCTION" => if top == .Some(.Local) || top == .Some(.Inline) { r.pending = true }
+        "IS" | "AS" => if r.pending && r.level == 0 && (top == .Some(.Local) || top == .Some(.Inline)) { r.pending = false; r.frames.push(.Local) }
+        // After its functions, the query is like any other.
+        _ => if top == .Some(.Inline) && !r.pending { r.block = false; r.frames = [] }
+    }
+}
+
+/// Whether the `;` ends the statement, and whether it is part of it.
+priv fn Nesting.ends(mut r: Nesting) -> (bool, bool) {
+    r.last = ";"
+    if r.whole { return (false, false) }
+    if !r.block { return (true, false) }
+    if r.level == 0 { r.pending = false }
+    (r.frames.len() == 0, true)
+}
+
+/// Statements, one by one as Oracle takes them. A `/` alone on its line also separates.
+priv fn oracle_batches(s: str) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    let line: u64 = 1
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && s.byte(i) <= ' ' { i += 1 }
+        let p = past_blanks(s, i)
+        // Comments that nothing follows aren't sent.
+        if p >= s.len() { break }
+        line += count_lines(s, seen, i)
+        seen = i
+        if s.byte(p) == '/' { let e = slash_line(s, p); if e > 0 { i = e; continue } }
+        if s.byte(p) == ';' { i = p + 1; continue }
+        if plus_command(s, p).len() > 0 {
+            let e = s.find_from("\n", p) ?? s.len()
+            // A `-` at the end continues on the next line.
+            while e < s.len() && s[p..e].trim().ends_with("-") { e = s.find_from("\n", e + 1) ?? s.len() }
+            out.push(Batch { sql: s[i..e].trim().clone(), line, times: 1, start: i, end: e })
+            i = e
+            continue
+        }
+        let r = Nesting {}
+        let k = head(s, i)
+        let (end, next) = (s.len(), s.len())
+        while k < s.len() {
+            let b = s.byte(k)
+            if b == '/' { let e = slash_line(s, k); if e > 0 { end = k; next = e; break } }
+            let e = opaque(s, k, .Oracle)
+            if e > k {
+                if b != '-' && b != '/' { r.word("?") }
+                k = e
+                continue
+            }
+            if is_word_byte(b) {
+                while e < s.len() && is_word_byte(s.byte(e)) { e += 1 }
+                r.word(if k > 0 && s.byte(k - 1) == '.' { "?" } else { std.text.ascii_upper_str(s[k..e].clone()) })
+                k = e
+                continue
+            }
+            if b == '(' { r.level += 1; r.last = "(" }
+            if b == ')' { r.level -= 1; r.last = ")" }
+            k += 1
+            if b == ';' {
+                let (ends, included) = r.ends()
+                if ends { end = if included { k } else { k - 1 }; next = k; break }
+            }
+        }
+        let t = s[i..end].trim()
+        if t.len() > 0 { out.push(Batch { sql: t.clone(), line, times: 1, start: i, end: next }) }
+        i = next
+    }
+    out
+}
+
+/// A block, or a call to a procedure: it doesn't say how many rows it changed, and it can send messages.
+pub fn is_block(sql: str) -> bool { one_of(word_at(sql, head(sql, 0)), ["BEGIN", "DECLARE", "CALL"]) }
+
+pub fn has_blocks(s: str) -> bool { for l in oracle_batches(s) { if is_block(l.sql) { return true } }; false }
+
+priv fn first_number(t: str) -> u64 {
+    let a: u64 = 0
+    while a < t.len() && (t.byte(a) < '0' || t.byte(a) > '9') { a += 1 }
+    let b = a
+    while b < t.len() && t.byte(b) >= '0' && t.byte(b) <= '9' { b += 1 }
+    std.num.parse_u64(t[a..b]) ?? 0
+}
+
+/// Line of what was sent where an error is. In a block the message says it, in the language of the server: ORA-06550 if it doesn't compile, and ORA-06512 if it
+/// failed while running, with a name in quotes when the line is of a stored procedure. Of any other statement only its beginning is known.
+pub fn oracle_line(sql: str, msg: str) -> u64 {
+    if is_block(sql) {
+        let at = msg.find("ORA-06550: ") ?? msg.len()
+        if at < msg.len() { return first_number(msg[at + 11..]) }
+        let from: u64 = 0
+        while from < msg.len() {
+            let a = msg.find_from("ORA-06512: ", from) ?? break
+            let e = std.num.min(msg.find_from("\n", a) ?? msg.len(), msg.find_from("ORA-", a + 11) ?? msg.len())
+            if !msg[a + 11..e].contains("\"") { return first_number(msg[a + 11..e]) }
+            from = e
+        }
+    }
+    1 + count_lines(sql, 0, head(sql, 0))
+}
+
+/// `&name`, which SQL*Plus would replace: its line, and whether it is inside a text.
+priv fn replaced(s: str, line0: u64) -> Vec<(str, u64, bool)> {
+    let out: Vec<(str, u64, bool)> = []
+    let line = line0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let e = opaque(s, i, .Oracle)
+        let inside = e > i
+        if !inside { e = i + 1 }
+        if b != '-' && (b != '/' || !inside) {
+            let k = i
+            while k < e {
+                if s.byte(k) == '\n' { line += 1 }
+                if s.byte(k) == '&' {
+                    let from = k
+                    while k < s.len() && s.byte(k) == '&' { k += 1 }
+                    let to = k
+                    while to < s.len() && is_word_byte(s.byte(to)) { to += 1 }
+                    if to > k { out.push((s[from..to].clone(), line, inside)) }
+                    k = to
+                    continue
+                }
+                k += 1
+            }
+            i = std.num.max(e, k)
+        } else { line += count_lines(s, i, e); i = e }
+    }
+    out
+}
+
+/// What follows an EXECUTE IMMEDIATE: the SQL if it is a text, whether more is joined to it, and its line.
+priv fn immediate(s: str, line0: u64) -> Vec<(Option<str>, bool, u64)> {
+    let out: Vec<(Option<str>, bool, u64)> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let e = opaque(s, i, .Oracle)
+        if e > i { i = e; continue }
+        if !is_word_byte(s.byte(i)) { i += 1; continue }
+        let w = word_at(s, i)
+        while i < s.len() && is_word_byte(s.byte(i)) { i += 1 }
+        if w != "EXECUTE" { continue }
+        let p = past_blanks(s, i)
+        if word_at(s, p) != "IMMEDIATE" { continue }
+        p = past_blanks(s, p + 9)
+        while p < s.len() && s.byte(p) == '(' { p = past_blanks(s, p + 1) }
+        let line = line0 + count_lines(s, 0, p)
+        let q = if p < s.len() { opaque(s, p, .Oracle) } else { p }
+        if q == p || s.byte(p) == '"' { out.push((.None, false, line)); continue }
+        let after = past_blanks(s, q)
+        let text = s[p..q].clone()
+        out.push((.Some(unquoted(text)), after < s.len() && s.byte(after) == '|', line))
+        i = q
+    }
+    out
+}
+
+/// It handles the transaction. `word` is what says so.
+priv fn closes_oracle(ps: Vec<Word>, i: u64) -> bool {
+    let t = ps[i].t.clone()
+    let next = word(ps, i + 1)
+    t == "COMMIT" || (t == "ROLLBACK" && next != "TO" && !(next == "WORK" && word(ps, i + 2) == "TO")) || (t == "SET" && next == "TRANSACTION") || one_of(t, ["COMMIT_FORCE", "COMMIT_COMMENT", "ROLLBACK_FORCE", "AUTONOMOUS_TRANSACTION"])
+}
+
+priv fn analyze_oracle(s: str, lang: bmsql.lang.Lang) -> Analysis {
+    let r = Analysis { batches: oracle_batches(s), warnings: [], blockers: [] }
+    for l in r.batches.clone() {
+        for x in replaced(l.sql, l.line) {
+            if x.2 { r.warnings.push(Note { line: x.1, text: lang.tr("${x.0} is sent as it is: only SQL*Plus replaces it with a value.", "${x.0} se envía tal cual: solo SQL*Plus lo reemplaza por un valor.") }) }
+            else { r.blockers.push(Note { line: x.1, text: lang.tr("${x.0} is a variable of SQL*Plus, and here nothing replaces it. Write its value.", "${x.0} es una variable de SQL*Plus, y acá nada la reemplaza. Escribí su valor.") }) }
+        }
+        review(l.sql, l.line, lang, mut r)
+    }
+    r
+}
+
+/// Looks at one statement, and at the SQL that it runs from a text.
+priv fn review(sql: str, line0: u64, lang: bmsql.lang.Lang, mut r: Analysis) {
+    let at = head(sql, 0)
+    let first = word_at(sql, at)
+    let line = line0 + count_lines(sql, 0, at)
+    let plus = plus_command(sql, at)
+    if plus.len() > 0 { r.blockers.push(Note { line, text: lang.tr("$plus is a command of SQL*Plus, not of the server. Remove it.", "$plus es un comando de SQL*Plus, no del servidor. Quitalo.") }); return }
+    let ps = words(sql, line0, .Oracle)
+    if first == "ALTER" && word(ps, 1) == "SESSION" && word(ps, 2) == "SET" {
+        for p in ps {
+            if p.t == "CONTAINER" { r.blockers.push(Note { line, text: lang.tr("The script can't move to another database.", "El script no puede pasar a otra base.") }) }
+            if p.t == "CURRENT_SCHEMA" { r.warnings.push(Note { line, text: lang.tr("CURRENT_SCHEMA switches schemas: what follows doesn't run on the selected database.", "CURRENT_SCHEMA cambia de esquema: lo que sigue no corre en la base elegida.") }) }
+        }
+        return
+    }
+    if listed(STRUCTURE, first) { r.blockers.push(Note { line, text: commits(first, lang) }); return }
+    let handles = false
+    for i in 0..ps.len() {
+        if !closes_oracle(ps, i) { continue }
+        handles = true
+        let t = if ps[i].t == "SET" { "SET TRANSACTION" } else { ps[i].t.clone() }
+        r.blockers.push(Note { line: ps[i].line, text: if t == "AUTONOMOUS_TRANSACTION" { lang.tr("$t commits on its own, and that can't be rolled back.", "$t confirma por su cuenta, y eso no se puede volver atrás.") } else { lang.tr("$t controls the transaction from the script. Remove it: the application commits or rolls back for you.", "$t maneja la transacción desde el script. Quitalo: la aplicación confirma o vuelve atrás por vos.") } })
+    }
+    if !handles && !listed(UNDOABLE, first) && !(first == "SET" && word(ps, 1).starts_with("CONSTRAINT")) && first != "ROLLBACK" {
+        r.blockers.push(Note { line, text: lang.tr("It isn't known whether $first can be rolled back, so it isn't run.", "No se sabe si $first se puede volver atrás, así que no se ejecuta.") })
+        return
+    }
+    for i in 0..ps.len() {
+        let t = ps[i].t.clone()
+        let next = word(ps, i + 1)
+        if t == "DELETE" && whole_table(ps, i) { r.warnings.push(Note { line: ps[i].line, text: lang.tr("DELETE without WHERE: deletes every row.", "DELETE sin WHERE: borra todas las filas.") }) }
+        if t == "UPDATE" && whole_table(ps, i) { r.warnings.push(Note { line: ps[i].line, text: lang.tr("UPDATE without WHERE: modifies every row.", "UPDATE sin WHERE: modifica todas las filas.") }) }
+        if t == "EXEC_DDL_STATEMENT" { r.blockers.push(Note { line: ps[i].line, text: commits(t, lang) }) }
+        if t == "DBMS_SQL" && next == "PARSE" { r.warnings.push(Note { line: ps[i].line, text: unknown_sql(t, lang) }) }
+    }
+    if !is_block(sql) { return }
+    for x in immediate(sql, line0) {
+        let known = if x.0 is .Some(t) { let w = word_at(t, head(t, 0)); listed(STRUCTURE, w) || listed(UNDOABLE, w) || w == "COMMIT" || w == "ROLLBACK" } else { false }
+        if x.0 is .Some(t) {
+            if !x.1 { review(t, x.2, lang, mut r); continue }
+            // Only its beginning is in sight: what is missing may be its WHERE.
+            let part = Analysis { batches: [], warnings: [], blockers: [] }
+            if known { review(t, x.2, lang, mut part) }
+            for n in part.blockers { r.blockers.push(Note { line: n.line, text: n.text.clone() }) }
+        }
+        if !known { r.warnings.push(Note { line: x.2, text: unknown_sql("EXECUTE IMMEDIATE", lang) }) }
+    }
+}
+
+/// The first thing in a statement that isn't sent even when the tab can change data, also in the SQL that a block runs from a text. What it can't see is known after running it.
+priv fn barred_oracle(sql: str, line0: u64) -> Option<Barred> {
+    let at = head(sql, 0)
+    let first = word_at(sql, at)
+    let line = line0 + count_lines(sql, 0, at)
+    let plus = plus_command(sql, at)
+    if plus.len() > 0 { return .Some(Barred { word: plus, line, why: .Plus }) }
+    for x in replaced(sql, line0) { if !x.2 { return .Some(Barred { word: x.0.clone(), line: x.1, why: .Variable }) } }
+    let ps = words(sql, line0, .Oracle)
+    if first == "ALTER" && word(ps, 1) == "SESSION" && word(ps, 2) == "SET" {
+        for p in ps { if one_of(p.t, ["CONTAINER", "CURRENT_SCHEMA"]) { return .Some(Barred { word: p.t.clone(), line: p.line, why: .Moves }) } }
+        return .None
+    }
+    if listed(STRUCTURE, first) { return .Some(Barred { word: first, line, why: .Instant }) }
+    // Inside a block they only go back to a point of its own.
+    if one_of(first, ["SAVEPOINT", "ROLLBACK"]) { return .Some(Barred { word: first, line, why: .Transaction }) }
+    for i in 0..ps.len() {
+        let t = ps[i].t.clone()
+        if t == "AUTONOMOUS_TRANSACTION" { return .Some(Barred { word: t, line: ps[i].line, why: .Alone }) }
+        if closes_oracle(ps, i) { return .Some(Barred { word: if t == "SET" { "SET TRANSACTION" } else { t }, line: ps[i].line, why: .Transaction }) }
+        if t == "EXEC_DDL_STATEMENT" { return .Some(Barred { word: t, line: ps[i].line, why: .Instant }) }
+    }
+    if !listed(UNDOABLE, first) && !(first == "SET" && word(ps, 1).starts_with("CONSTRAINT")) { return .Some(Barred { word: first, line, why: .Unsure }) }
+    if !is_block(sql) { return .None }
+    for x in immediate(sql, line0) {
+        let .Some(t) = x.0 else { continue }
+        // With more joined to it, its first word may not be whole.
+        let w = word_at(t, head(t, 0))
+        if x.1 && !listed(STRUCTURE, w) && !listed(UNDOABLE, w) && !one_of(w, ["COMMIT", "ROLLBACK"]) { continue }
+        if barred_oracle(t, x.2) is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+/// UPDATE or DELETE without WHERE, also in the SQL that a block runs from a text. If only the beginning of that text is in sight, its WHERE may be in the rest.
+priv fn risk_oracle(sql: str) -> str {
+    let ps = words(sql, 1, .Oracle)
+    for i in 0..ps.len() { if whole_table(ps, i) { return ps[i].t.clone() } }
+    if !is_block(sql) { return "" }
+    for x in immediate(sql, 1) { if x.0 is .Some(t) { if !x.1 { let w = risk_oracle(t); if w.len() > 0 { return w } } } }
+    ""
+}
+
+/// An UPDATE or DELETE that changes every row. `THEN UPDATE SET` is of a MERGE; `THEN UPDATE t`, of an IF.
+priv fn whole_table(ps: Vec<Word>, i: u64) -> bool {
+    let t = ps[i].t.clone()
+    if t != "UPDATE" && t != "DELETE" { return false }
+    let before = if i > 0 { ps[i - 1].t.clone() } else { ";" }
+    let next = word(ps, i + 1)
+    !one_of(before, ["ON", "FOR", "OF", "OR", "("]) && !(before == "THEN" && next == "SET") && !one_of(next, ["", ";", "(", ")"]) && lacks_where(ps, i)
+}
+
+/// What a query can't have. Only SELECT can be sent, and a function written inside it can't change anything on its own either.
+/// `numbers.NEXTVAL` is spent even if everything is rolled back, and the server doesn't refuse it.
+priv fn refused_oracle(ps: Vec<Word>, i: u64) -> str {
+    let t = ps[i].t.clone()
+    let first: u64 = 0
+    while word(ps, first) == "(" { first += 1 }
+    if i < first { return "" }
+    if i == first { return if one_of(t, ["SELECT", "WITH"]) { "" } else { t } }
+    if t == "NEXTVAL" { return t }
+    if word(ps, first) != "WITH" || !one_of(word(ps, first + 1), ["FUNCTION", "PROCEDURE"]) { return "" }
+    if one_of(t, ["AUTONOMOUS_TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT"]) { return t }
+    if one_of(t, ["INSERT", "UPDATE", "DELETE", "MERGE", "EXECUTE", "LOCK"]) && one_of(ps[i - 1].t, ["BEGIN", ";", "THEN", "ELSE", "LOOP"]) { t } else { "" }
+}
+
+/// What a message complains about: the last name in quotes of its first line, as in `"BM_1"."MISSING"`. The older versions don't say it.
+priv fn complaint_oracle(msg: str) -> str {
+    let p = msg[0..msg.find("\n") ?? msg.len()].clone().split("\"")
+    if p.len() < 3 || p.len() % 2 == 0 { "" } else { p[p.len() - 2].clone() }
+}
+
+priv fn commits(t: str, lang: bmsql.lang.Lang) -> str { lang.tr("Oracle can't roll back $t: it commits it immediately, along with everything before it.", "Oracle no puede volver atrás $t: lo confirma al instante, junto con todo lo anterior.") }
+
+priv fn unknown_sql(t: str, lang: bmsql.lang.Lang) -> str { lang.tr("$t runs SQL that can't be seen here. If it changes the structure, Oracle commits it at once, also when validating.", "$t ejecuta SQL que acá no se ve. Si cambia la estructura, Oracle lo confirma al instante, también al validar.") }
+
+/// The same SQL, without what Oracle's driver misunderstands. It joins the spaces that are outside the texts, but takes an apostrophe in a comment, or inside `q'[it's]'`, for the start or the end of one:
+/// from there on it would change the texts, or refuse a script that is right. Each line stays where it was.
+pub fn for_driver(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        let e = opaque(s, i, .Oracle)
+        if e == i { i += 1; continue }
+        let t = s[i..e].clone()
+        if t.starts_with("--") || t.starts_with("/*") { if t.contains("'") { out.push_str(s[from..i]); out.push_str(t.replace("'", " ")); from = e } }
+        // The letter before says it: `q'[...]'` or `nq'[...]'`.
+        else if own_quotes(s, i) == e && t.len() >= 5 && t.ends_with("'") {
+            let p = t.find("'") ?? 0
+            out.push_str(s[from..i])
+            out.push_str(t[0..std.num.max(p, 1) - 1])
+            out.push_str("'${unquoted(t).replace("'", "''")}'")
+            from = e
+        }
+        i = e
+    }
+    out.push_str(s[from..s.len()])
+    out.finish()
+}
+
+/// The SQL of an object as if its schema had no name: `own` before a name is removed, because each schema that is compared has its own.
+/// `names` are those of the object and its table, which were already matched: they are written as Oracle keeps them. Texts and comments aren't touched, and each line stays where it was.
+pub fn without_schema(s: str, own: str, names: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let from: u64 = 0
+    // After a dot or an `@`, a name is of something else.
+    let part = false
+    while i < s.len() {
+        let b = s.byte(i)
+        let e = opaque(s, i, .Oracle)
+        let name = ""
+        if e > i && b == '"' { name = s[i + 1..std.num.max(e, i + 2) - 1].clone().replace("\"\"", "\"") }
+        else if e > i { if b != '-' && b != '/' { part = false }; i = e; continue }
+        else if is_word_byte(b) {
+            e = i
+            while e < s.len() && is_word_byte(s.byte(e)) { e += 1 }
+            name = std.text.ascii_upper_str(s[i..e].clone())
+        } else { if b > ' ' { part = b == '.' || b == '@' }; i += 1; continue }
+        if !part && name == own && e < s.len() && s.byte(e) == '.' {
+            out.push_str(s[from..i])
+            from = e + 1
+            i = e + 1
+            continue
+        }
+        if !part && names.contains(name) { out.push_str(s[from..i]); out.push_str(quote(name, .Oracle)); from = e }
+        part = false
+        i = e
+    }
+    out.push_str(s[from..s.len()])
+    out.finish()
+}

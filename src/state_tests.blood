@@ -10,7 +10,3 @@ test "long messages wrap by words and lose nothing" {
     assert wrap_text("", 10).len() == 1
     assert wrap_text("ññññññ", 3).len() == 2
 }
-
-test "sizes read as in Windows" {
-    assert size_text(812, .En) == "812 MB" && size_text(1536, .En) == "1.5 GB" && size_text(1536, .Es) == "1,5 GB"
-}

@@ -186,7 +186,7 @@ priv fn results(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
     let total: f32 = 0.0
     for g in s.groups {
         let x = db_w
-        for a in g.widths { x += column_width(a, per_letter) }
+        for k in 0..g.widths.len() { x += titled_width(g.widths[k], g.columns[k], per_letter) }
         total = std.num.max(total, x + 24.0)
     }
     let overflows = total > w
@@ -214,7 +214,7 @@ priv fn results(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
                     x += db_w
                 }
                 for k in 0..g.widths.len() {
-                    let a = column_width(g.widths[k], per_letter)
+                    let a = titled_width(g.widths[k], g.columns[k], per_letter)
                     if to_skip >= a && k + 1 < g.widths.len() { to_skip -= a; continue }
                     to_skip = 0.0
                     if x > w { break }
@@ -228,6 +228,15 @@ priv fn results(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
     }
     if overflows { hbar(mut v, t, s, R_DATA, total, w) }
 }
+
+/// Letters that a title takes up. Capitals are wider, and Oracle writes all its names with them.
+fn title_letters(title: str) -> u64 {
+    let capitals: u64 = 0
+    for c in title.chars() { if c >= 65 && c <= 90 { capitals += 1 } }
+    bmsql.run.letters(title) + (capitals + 2) / 3
+}
+
+fn titled_width(max_letters: u64, title: str, per_letter: f32) -> f32 { column_width(std.num.max(max_letters, title_letters(title)), per_letter) }
 
 fn column_width(max_letters: u64, per_letter: f32) -> f32 { std.num.min(max_letters, 60).to_f32() * per_letter + 18.0 }
 
@@ -326,7 +335,7 @@ priv fn contrasts(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) 
     let total: f32 = 0.0
     for x in s.contrasts {
         let a = mark_w
-        for n in x.widths { a += column_width(n, per_letter) }
+        for k in 0..x.widths.len() { a += titled_width(x.widths[k], x.columns[k], per_letter) }
         if x.odd.len() > 0 { total = std.num.max(total, a + 24.0) }
     }
     let overflows = total > w
@@ -367,7 +376,7 @@ priv fn contrasts(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) 
                     let at = mark_w
                     let to_skip = std.num.min(s.side[R_CONTRAST], std.num.max(total - w, 0.0))
                     for k in 0..x.widths.len() {
-                        let a = column_width(x.widths[k], per_letter)
+                        let a = titled_width(x.widths[k], x.columns[k], per_letter)
                         if to_skip >= a && k + 1 < x.widths.len() { to_skip -= a; continue }
                         to_skip = 0.0
                         if at > w { break }

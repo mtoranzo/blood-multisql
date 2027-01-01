@@ -52,3 +52,16 @@ test "without permission SQL Server isn't asked for the texts" {
     let v = build(rows)
     assert v[0].doing == .Open && v[0].ms == .Some(7000) && v[0].own && v[1].by == [8] && !v[1].own
 }
+
+test "Oracle: each session gets its text and since when its transaction is open" {
+    let rows: Vec<Vec<str>> = [["8", "ANA", "SHOP", "open", "1000", "", "0", "", "1/abc", "1/00AB"], ["9", "ANA", "SHOP", "active", "3000", "8", "1", "", "1/def", "1/NULL"], ["10", "ANA", "SHOP", "idle", "5000", "", "0", "", "1/", "1/"]]
+    complete_oracle(mut rows, [["1/00AB", "90000"]], [["1/abc", "UPDATE t"], ["1/def", "DELETE\nFROM t"]])
+    let v = build(rows)
+    assert v[0].doing == .Open && v[0].ms == .Some(90000) && v[0].sql == "UPDATE t" && v[1].doing == .Waiting && v[1].by == [8] && v[1].own && v[1].sql == "DELETE FROM t" && v[2].sql == "" && v[2].doing == .Idle
+}
+
+test "in a cluster of Oracle the number has its instance" {
+    let x = 2 * INSTANCES + 57
+    assert id_text(57) == "57" && id_text(4194304) == "4194304" && id_text(x) == "57@2"
+    assert blocking_text(Session { id: 1, user: "", db: "", doing: .Waiting, by: [x] }, Line { session: 0 }, .En) == "blocked by 57@2"
+}

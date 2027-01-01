@@ -1,7 +1,7 @@
 /// Pieces of SQL with a name, to use them again. They are in %APPDATA%\BloodMultiSQL\snippets.json.
 namespace bmsql.snippets
 
-/// `only`: 0 is for all, 1 SQL Server, 2 PostgreSQL, 3 MySQL.
+/// `only`: 0 is for all, 1 SQL Server, 2 PostgreSQL, 3 MySQL, 4 Oracle.
 @derive(std.Eq, std.Json) pub struct Snippet { pub name: str = "", pub sql: str = "", pub only: u64 = 0 }
 
 @derive(std.Eq, std.Json) pub struct Shelf { pub list: Vec<Snippet> = [] }
@@ -11,7 +11,7 @@ pub const MOST_TEXT: u64 = 500_000
 
 pub enum Error { Failed { reason: str } }
 
-priv fn number(engine: bmsql.sql.Engine) -> u64 { match engine { .SqlServer => 1, .Postgres => 2, .MySql => 3 } }
+priv fn number(engine: bmsql.sql.Engine) -> u64 { match engine { .SqlServer => 1, .Postgres => 2, .MySql => 3, .Oracle => 4 } }
 
 /// Positions of the ones that are of use on an engine; without one, all.
 pub fn Shelf.for_engine(x: Shelf, engine: Option<bmsql.sql.Engine>) -> Vec<u64> {
@@ -37,9 +37,12 @@ pub fn initial(lang: bmsql.lang.Lang) -> Shelf {
         Snippet { only: 2, name: sizes.clone(), sql: "SELECT n.nspname AS schema, c.relname AS table, c.reltuples::bigint AS about_rows,\n    pg_total_relation_size(c.oid) / 1048576 AS mb\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')\nORDER BY pg_total_relation_size(c.oid) DESC\nLIMIT 50;" }
         Snippet { only: 2, name: sessions.clone(), sql: "SELECT pid, usename, datname, client_addr, state, wait_event_type, query_start, query\nFROM pg_stat_activity\nWHERE backend_type = 'client backend'\nORDER BY pid;" }
         Snippet { only: 2, name: find.clone(), sql: "${change}SELECT table_schema, table_name, column_name, data_type\nFROM information_schema.columns\nWHERE column_name ILIKE '%id%'\nORDER BY table_schema, table_name, column_name;" }
-        Snippet { only: 3, name: sizes, sql: "SELECT table_name, table_rows AS about_rows, ROUND((data_length + index_length) / 1048576) AS mb\nFROM information_schema.tables\nWHERE table_schema = DATABASE()\nORDER BY data_length + index_length DESC\nLIMIT 50;" }
-        Snippet { only: 3, name: sessions, sql: "SELECT id, user, host, db, command, time, state\nFROM information_schema.processlist\nORDER BY id;" }
-        Snippet { only: 3, name: find, sql: "${change}SELECT table_name, column_name, column_type\nFROM information_schema.columns\nWHERE table_schema = DATABASE() AND column_name LIKE '%id%'\nORDER BY table_name, column_name;" }
+        Snippet { only: 3, name: sizes.clone(), sql: "SELECT table_name, table_rows AS about_rows, ROUND((data_length + index_length) / 1048576) AS mb\nFROM information_schema.tables\nWHERE table_schema = DATABASE()\nORDER BY data_length + index_length DESC\nLIMIT 50;" }
+        Snippet { only: 3, name: sessions.clone(), sql: "SELECT id, user, host, db, command, time, state\nFROM information_schema.processlist\nORDER BY id;" }
+        Snippet { only: 3, name: find.clone(), sql: "${change}SELECT table_name, column_name, column_type\nFROM information_schema.columns\nWHERE table_schema = DATABASE() AND column_name LIKE '%id%'\nORDER BY table_name, column_name;" }
+        Snippet { only: 4, name: sizes, sql: "SELECT owner, segment_name AS table_name, ROUND(SUM(bytes) / 1048576) AS mb\nFROM dba_segments\nWHERE segment_type LIKE 'TABLE%' AND owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')\nGROUP BY owner, segment_name\nORDER BY SUM(bytes) DESC\nFETCH FIRST 50 ROWS ONLY;" }
+        Snippet { only: 4, name: sessions, sql: "SELECT sid, serial#, username, machine, schemaname, status, event, blocking_session, logon_time\nFROM v$$session\nWHERE type = 'USER'\nORDER BY sid;" }
+        Snippet { only: 4, name: find, sql: "${change}SELECT owner, table_name, column_name, data_type\nFROM all_tab_columns\nWHERE column_name LIKE UPPER('%id%') AND owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')\nORDER BY owner, table_name, column_name;" }
         Snippet { name: twice, sql: repeated }
     ] }
 }

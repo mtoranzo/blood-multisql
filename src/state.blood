@@ -1,7 +1,7 @@
 /// Window state and the calculations the drawing needs.
 namespace bmsql.window
 
-@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, OpenFiles, Overwrite, Discard, Notice, SaveQuery, Value, Snippet, DeleteSnippet, ClearPast, Allow, Undecided }
+@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, OpenFiles, Overwrite, Discard, Notice, SaveQuery, Value, Snippet, DeleteSnippet, ClearPast, Allow, Undecided, Driver }
 
 @derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, Limit, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access, Reference, Compared, ObjectKind, Scope, Order, Tree, QueryDb, RowLimit, Transactions, Snippet }
 
@@ -22,6 +22,8 @@ pub struct Script {
     pub on_disk: str = ""
     /// On how many of the selected databases it was already run.
     pub already: u64 = 0
+    /// It has blocks of Oracle, whose rows aren't in any total.
+    pub uncounted: bool = false
 }
 
 /// Line of colored text for the dialogs that show SQL or messages.
@@ -45,9 +47,9 @@ pub struct Catalog { pub server: u64, pub dbs: Vec<str>, pub error: str, pub loa
 /// Tree row: a server (empty `db`), a database or a notice.
 pub struct Node { pub server: u64, pub db: str, pub notice: str }
 
-/// Structure of one of the databases being compared, and how it differs from the reference. The text of the objects is in `State.texts`.
+/// Structure of one of the databases being compared, and how it differs from the reference. `whole`: the user sees everything in it. The text of the objects is in `State.texts`.
 /// `picked`: it was chosen one by one, and it's freed when it is no longer looked at.
-pub struct Structure { pub server: u64, pub db: str, pub picked: bool = false, pub key: str, pub name: str, pub engine: bmsql.sql.Engine, pub objects: Vec<bmsql.definition.Object> = [], pub outcome: bmsql.compare.Outcome = bmsql.compare.Outcome {}, pub error: str = "", pub done: bool = false }
+pub struct Structure { pub server: u64, pub db: str, pub picked: bool = false, pub name: str, pub engine: bmsql.sql.Engine, pub objects: Vec<bmsql.definition.Object> = [], pub whole: bool = true, pub outcome: bmsql.compare.Outcome = bmsql.compare.Outcome {}, pub error: str = "", pub done: bool = false }
 
 /// Database that can be chosen to compare, or what happens with a server if it has no `db`.
 pub struct Pick { pub spot: bmsql.explore.Spot, pub text: str }
@@ -154,6 +156,7 @@ pub struct State {
     /// The explorer.
     pub x: Explorer = Explorer {}
     pub picker: Picker = Picker {}
+    pub driver: DriverOffer = DriverOffer {}
     pub aside: Aside = Aside {}
     /// The server dialog was opened from "Lists and servers", and goes back there.
     pub from_lists: bool = false
@@ -205,7 +208,9 @@ pub const C_PAST: u64 = 11
 pub const C_SNIPPET: u64 = 12
 /// Search of the recent files.
 pub const C_FILES: u64 = 13
-const FIELDS: u64 = 14
+/// Service of an Oracle server.
+pub const C_SERVICE: u64 = 14
+const FIELDS: u64 = 15
 
 // Scrolling areas
 pub const R_SQL: u64 = 0
@@ -265,6 +270,7 @@ pub fn State.form_key(s: State) -> str {
     let f = s.form.clone()
     f.host = s.fields[C_HOST].value.trim().clone()
     f.port = s.fields[C_PORT].value.trim().clone()
+    f.service = s.fields[C_SERVICE].value.trim().clone()
     f.user = if f.windows { "" } else { s.fields[C_USER].value.trim().clone() }
     "${f.login()}|${f.trust}"
 }
@@ -322,7 +328,6 @@ pub fn State.title(s: State) -> str {
 /// There is work that would be lost by opening another project.
 fn State.unsaved(s: State) -> bool { if s.cfg.project.len() == 0 { s.cfg.files.len() > 0 } else { s.cfg.dirty } }
 
-pub fn size_text(mb: u64, lang: bmsql.lang.Lang) -> str { if mb < 1024 { "$mb MB" } else { let d = mb * 10 / 1024; lang.tr("${d / 10}.${d % 10} GB", "${d / 10},${d % 10} GB") } }
 
 pub fn seconds(ms: u64, lang: bmsql.lang.Lang) -> str { lang.tr("${ms / 1000}.${(ms % 1000) / 100} s", "${ms / 1000},${(ms % 1000) / 100} s") }
 
@@ -345,7 +350,7 @@ pub fn State.visible_dbs(s: State) -> Vec<u64> {
         let key = match s.order {
             1 => std.text.lower(l.dbs[i].name)
             2 => std.text.lower(server)
-            3 => { let mb: u64 = 0; if s.facts(i) is .Some(x) { mb = x.mb }; let n = "$mb"; "${"0".repeat(20 - n.len())}$n" }
+            3 => { let kb: u64 = 0; if s.facts(i) is .Some(x) { kb = x.size() }; let n = "$kb"; "${"0".repeat(20 - n.len())}$n" }
             4 => if s.db_status(i) is .Some(e) { e.0.clone() } else { "" }
             _ => ""
         }

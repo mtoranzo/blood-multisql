@@ -17,7 +17,7 @@ test "saves and reads the snippets; without a file there are the initial ones" {
 test "the initial ones only read, and each engine sees its own" {
     for lang in [bmsql.lang.Lang.En, .Es] {
         let all = initial(lang)
-        for e in [bmsql.sql.Engine.SqlServer, .Postgres, .MySql] {
+        for e in [bmsql.sql.Engine.SqlServer, .Postgres, .MySql, .Oracle] {
             let mine = all.for_engine(.Some(e))
             assert mine.len() == 4
             for i in mine {

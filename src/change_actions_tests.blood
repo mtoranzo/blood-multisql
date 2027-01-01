@@ -71,3 +71,34 @@ test "the tab with the least time left is the one that is announced" {
     assert s.elsewhere() == .Some((q, 1))
     assert s.held_by(1).starts_with("Query 1 has changes") && s.held_by(3) == ""
 }
+
+test "what was committed apart, or can't be known, is never told as undone" {
+    let (s, q) = with_query()
+    s.x.queries[q].writes = true
+    for x in [(bmsql.querier.Apart.Something, "check them manually"), (.Unseen, "doesn't let it see")] {
+        for state in [bmsql.transaction.State.RolledBack, .Expired, .Lost] {
+            s.x.queries[q].deal = bmsql.querier.Change { state, count: .Exact(3), apart: x.0 }
+            let t = s.fate_text(s.x.queries[q])
+            assert t.contains(x.1) && !std.text.ascii_lower_str(t).contains("nothing was changed") && !t.contains("as it was")
+        }
+        assert s.undone_text(bmsql.querier.Change { state: .RolledBack, apart: x.0 }).contains(x.1) && s.good_news(s.x.queries[q]) == ""
+        s.x.queries[q].deal = bmsql.querier.Change { state: .RolledBack, apart: x.0 }
+        assert s.good_news(s.x.queries[q]) == "Rolled back"
+        // The one that was waiting, and the user rolled it back.
+        s.x.queries[q].end = .Some(bmsql.querier.Ending { piece: 1, change: .Some(bmsql.querier.Change { state: .Open, apart: x.0 }) })
+        assert (s.notes_of(s.x.queries[q]).len() == 1) == (x.0 == .Something)
+    }
+    s.x.queries[q].deal = bmsql.querier.Change { state: .Open, until: 300 * S, apart: .Something }
+    assert told(s, q, 0).contains("committed apart")
+    s.x.queries[q].deal.apart = .Nothing
+    assert !told(s, q, 0).contains("apart")
+}
+
+test "each engine is named by its rules" {
+    let (s, _) = with_query()
+    let b = bmsql.sql.Barred { word: "TRUNCATE", line: 1, why: .Instant }
+    assert s.barred_text(b, .Oracle).contains("Oracle commits TRUNCATE immediately") && s.barred_text(b, .MySql).contains("MySQL commits TRUNCATE")
+    let other = s.clone()
+    other.lang = .Es
+    for why in [bmsql.sql.Bar.Alone, .Plus, .Variable, .Unsure] { let x = bmsql.sql.Barred { word: "w", line: 1, why }; assert s.barred_text(x, .Oracle) != other.barred_text(x, .Oracle) }
+}

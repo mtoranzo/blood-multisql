@@ -7,7 +7,7 @@ namespace bmsql.changer
 pub struct Asked { pub job: u64, pub engine: bmsql.sql.Engine, pub conn_str: str, pub pieces: Vec<bmsql.sql.Piece>, pub limit: u64, pub manual: bool, pub joins: bool, pub wait_s: u64, pub real: bool = false }
 
 /// An open transaction. `mark` is what only that transaction has, and `session` how another connection finds it.
-pub struct Open { pub state: bmsql.transaction.State, pub mark: str, pub session: str, pub until: u64 = 0, pub count: bmsql.sql.Count = .Nothing, pub risk: str = "", pub structure: bool = false }
+pub struct Open { pub state: bmsql.transaction.State, pub mark: str, pub session: str, pub until: u64 = 0, pub count: bmsql.sql.Count = .Nothing, pub risk: str = "", pub structure: bool = false, pub apart: bmsql.querier.Apart = .Nothing }
 
 /// A connection that can write, with its transaction if one is waiting.
 pub struct Held { pub conn: bmsql.odbc.Conn, pub open: Option<Open> = .None }
@@ -16,7 +16,7 @@ pub struct Held { pub conn: bmsql.odbc.Conn, pub open: Option<Open> = .None }
 @derive(Copy, Eq) enum Sight { Same, Gone, Kept, Broken, Dead }
 
 /// The driver leaves the transactions alone: by default it would put a savepoint of its own before each statement.
-priv fn tuned(conn_str: str, engine: bmsql.sql.Engine) -> str { match engine { .SqlServer => "$conn_str;ConnectRetryCount=0", .Postgres => "$conn_str;Protocol=7.4-0", .MySql => conn_str.replace("MULTI_STATEMENTS=1", "MULTI_STATEMENTS=0") } }
+priv fn tuned(conn_str: str, engine: bmsql.sql.Engine) -> str { match engine { .SqlServer => "$conn_str;ConnectRetryCount=0", .Postgres => "$conn_str;Protocol=7.4-0", .MySql => conn_str.replace("MULTI_STATEMENTS=1", "MULTI_STATEMENTS=0"), .Oracle => conn_str.clone() } }
 
 /// For what the application asks by itself: the user can't cancel it, but it doesn't wait forever.
 priv fn checking(c: bmsql.odbc.Conn) -> bmsql.odbc.Conn { let k = c; k.job = 0; k.until = std.perf.now_ns() + bmsql.querier.CHECK_S * 1_000_000_000; k }
@@ -43,7 +43,21 @@ priv fn start(c: bmsql.odbc.Conn, q: Asked, active: std.sync.Mutex<Vec<bmsql.odb
             let _ = c.run("SAVEPOINT bmsql_mark", active)?
             Open { state: .Running, mark: "", session: c.scalar("SELECT CONNECTION_ID()", active)? }
         }
+        .Oracle => {
+            let mark = c.scalar(bmsql.runner.open_oracle(c, active)?, active)?
+            Open { state: .Running, session: "${c.scalar("SELECT SYS_CONTEXT('USERENV', 'INSTANCE') FROM dual", active)?}.${oracle_parts(mark).0}", apart: if oracle_parts(mark).1.len() == 0 { .Unseen } else { .Nothing }, mark }
+        }
     }
+}
+
+/// The transaction of a mark of Oracle, and how many times its session committed; empty if the user can't see that.
+fn oracle_parts(mark: str) -> (str, str) { let at = mark.find("/") ?? return (mark.clone(), ""); (mark[0..at].clone(), mark[at + 1..mark.len()].clone()) }
+
+/// Looks for a transaction of Oracle by its instance and its three numbers. It is an error for who can't see them.
+fn oracle_over(session: str) -> str {
+    let p = session.split(".")
+    if p.len() != 4 { return "SELECT ' ' FROM dual" }
+    "SELECT CASE WHEN COUNT(*) = 0 THEN 'over' ELSE ' ' END FROM gv$$transaction WHERE inst_id = ${p[0]} AND xidusn = ${p[1]} AND xidslot = ${p[2]} AND xidsqn = ${p[3]}"
 }
 
 const POSTGRES_MARK: str = "SELECT pg_backend_pid() || ' ' || extract(epoch FROM now())"
@@ -53,8 +67,8 @@ priv fn save(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mute
 
 priv fn go_back(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } { let _ = unhurried(c).run(if engine == .SqlServer { "ROLLBACK TRANSACTION bmsql_run" } else { "ROLLBACK TO SAVEPOINT bmsql_run" }, active)? }
 
-/// Whether the connection is still in the transaction it opened.
-priv fn look(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, o: Open, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Sight needs { bmsql.odbc.Api } {
+/// Whether the connection is still in the transaction it opened. In Oracle it also writes down if something was committed apart, which doesn't end it.
+priv fn look(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, mut o: Open, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Sight needs { bmsql.odbc.Api } {
     let k = checking(c)
     match engine {
         .SqlServer => {
@@ -66,6 +80,14 @@ priv fn look(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, o: Open, active: std.
         .Postgres => {
             let x = k.scalar(POSTGRES_MARK, active) catch { bmsql.odbc.Error.Sql { state, .. } => return if state == "25P02" { .Broken } else { .Dead } }
             if x == o.mark { .Same } else { .Kept }
+        }
+        .Oracle => {
+            let (now, commits) = oracle_parts(bmsql.querier.oracle_mark(k, active) catch { bmsql.odbc.Error.Sql { .. } => return .Dead })
+            let (before, had) = oracle_parts(o.mark)
+            // With another one, or with none, nothing tells whether it was committed or rolled back.
+            if now != before { return .Kept }
+            if commits != had && had.len() > 0 && commits.len() > 0 { o.apart = .Something; o.mark = "$now/$commits" }
+            .Same
         }
         // Nothing tells whether it was committed or rolled back.
         .MySql => try { let _ = k.run("RELEASE SAVEPOINT bmsql_mark", active)?; let _ = k.run("SAVEPOINT bmsql_mark", active)?; Sight.Same } catch { bmsql.odbc.Error.Sql { state, .. } => if bmsql.odbc.is_lost(state) { .Dead } else { .Kept } }
@@ -86,6 +108,7 @@ fn is_over(conn_str: str, engine: bmsql.sql.Engine, session: str, active: std.sy
                 .SqlServer => "SELECT CASE WHEN APPLOCK_TEST('public', '$session', 'Exclusive', 'Session') = 1 THEN 'over' ELSE '' END"
                 .Postgres => "SELECT CASE WHEN count(*) = 0 THEN 'over' ELSE '' END FROM pg_stat_activity WHERE pid = $session"
                 .MySql => "SELECT CASE WHEN COUNT(*) = 0 THEN 'over' ELSE '' END FROM information_schema.processlist WHERE id = $session"
+                .Oracle => oracle_over(session)
             }, active)? == "over"
         } catch { bmsql.odbc.Error.Sql { .. } => false }
         if !over { let _ = f.wait_timeout(300_000_000) }
@@ -97,14 +120,50 @@ fn is_over(conn_str: str, engine: bmsql.sql.Engine, session: str, active: std.sy
 /// What a run has returned so far.
 priv struct Sum { results: u64 = 0, bytes: u64 = 0, crowded: bool = false, count: bmsql.sql.Count = .Nothing }
 
-/// Sends a part, reads everything it returns and hands over what is shown.
-priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut sum: Sum, tell: (move bmsql.querier.Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+/// Sends a part. One of Oracle goes with whoever looks after its locks, and with what its blocks said.
+priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, session: str, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, waits: bmsql.runner.Waits, mut sum: Sum, tell: (move bmsql.querier.Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let p = q.pieces[i]
+    if q.engine != .Oracle { deliver(c, q, i, p.sql, [], lang, active, mut sum, tell)?; return }
+    let t = std.perf.now_ns()
+    waits.enter(bmsql.runner.Wait { job: q.job, db: 0, conn_str: q.conn_str.clone(), session: session.clone(), since: t })
+    let wrong: Option<bmsql.odbc.Error> = try { send_oracle(c, q, i, lang, active, mut sum, tell)?; .None } catch { e => .Some(e) }
+    let locked = waits.leave(q.job)
+    let messages = if bmsql.sql.is_block(p.sql) { bmsql.runner.said(checking(c), active) } else { [] }
+    if messages.len() > 0 { tell(bmsql.querier.Part { piece: i, ms: (std.perf.now_ns() - t) / 1_000_000, messages: move messages }) }
+    if move wrong is .Some(e) { match e { .Sql { msg, line, denied, state, code } => fail bmsql.odbc.Error.Sql { msg: if locked { bmsql.runner.locked_text(lang) } else { msg.clone() }, line, denied, state: state.clone(), code } } }
+}
+
+/// What only reads is asked for so that its driver gives it well, as in `bmsql.querier`.
+priv fn send_oracle(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut sum: Sum, tell: (move bmsql.querier.Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let p = q.pieces[i]
+    let real = q.real && bmsql.sql.has_plan(p, .Oracle)
+    let reads = bmsql.sql.refusal(p, .Oracle) is .None
+    let columns = if reads { bmsql.readable.describe(c, p.sql, active) } else { [] }
+    let other = bmsql.readable.rewritten(p.sql, columns)
+    if real { bmsql.planner.start_measuring(c, active)? }
+    try {
+        if other is .Some(sql) {
+            if real { tell(bmsql.querier.Part { piece: i, ms: 0, messages: [bmsql.planner.unshown(lang)], plans: bmsql.planner.measure_apart(c, p, active, lang)? }) }
+            else { try { deliver(c, q, i, sql, columns, lang, active, mut sum, tell)? } catch { bmsql.odbc.Error.Sql { msg, line, denied, state, code } => {
+                if code == bmsql.querier.CANCELED { fail bmsql.odbc.Error.Sql { msg, line, denied, state, code } }
+                deliver(c, q, i, p.sql, [], lang, active, mut sum, tell)?
+            } } }
+        } else {
+            deliver(c, q, i, p.sql, [], lang, active, mut sum, tell)?
+            if real { tell(bmsql.querier.Part { piece: i, ms: 0, plans: bmsql.planner.measured_last(c, p, active, lang)? }) }
+        }
+    } catch { e => { if real { bmsql.planner.stop_measuring(c, active) }; fail e } }
+    if real { bmsql.planner.stop_measuring(c, active) }
+}
+
+/// Reads everything a part returns, and hands over what is shown. `asked` is how it is written for the server.
+priv fn deliver(c: bmsql.odbc.Conn, q: Asked, i: u64, asked: str, columns: Vec<bmsql.readable.Column>, lang: bmsql.lang.Lang, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, mut sum: Sum, tell: (move bmsql.querier.Part) -> ()) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let p = q.pieces[i]
     let t = std.perf.now_ns()
     let reads = bmsql.sql.refusal(p, q.engine) is .None
     let counts: Vec<i64> = []
     let returned: Vec<u64> = []
-    let sql = if q.real { bmsql.sql.measure_sql(p, q.engine) } else { p.sql.clone() }
+    let sql = if q.real { bmsql.sql.measure_sql(p, q.engine) } else { asked.clone() }
     let after: Vec<str> = []
     // Asking for fewer rows would change the plan, so all of them are read. If it fails, `look` turns it off.
     if q.real { if q.engine == .SqlServer { let _ = c.run("SET STATISTICS XML ON", active)?; after.push("SET STATISTICS XML OFF") } }
@@ -120,10 +179,11 @@ priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active
                 after.push("CLOSE bmsql_rows")
                 sql = "FETCH ${q.limit + 1} FROM bmsql_rows"
             }
-            .MySql => {}
+            .MySql | .Oracle => {}
         }
     }
-    let reach = bmsql.odbc.Reach { rows: q.limit, cell: bmsql.querier.MOST_CELL, bytes: std.num.max(bmsql.querier.MOST_BYTES, sum.bytes) - sum.bytes, drain: true }
+    // In Oracle, leaving a result half read undoes nothing. To know the real rows of its plan, all of them are read.
+    let reach = bmsql.odbc.Reach { rows: q.limit, cell: bmsql.querier.MOST_CELL, bytes: std.num.max(bmsql.querier.MOST_BYTES, sum.bytes) - sum.bytes, drain: q.engine != .Oracle || !reads || q.real }
     c.send(sql, active, reach) { move got => {
         let ms = (std.perf.now_ns() - t) / 1_000_000
         match move got {
@@ -133,7 +193,9 @@ priv fn send(c: bmsql.odbc.Conn, q: Asked, i: u64, lang: bmsql.lang.Lang, active
                 if sum.results == bmsql.querier.MOST_RESULTS { sum.crowded = true } else {
                     sum.results += 1
                     for r in x.rows { for v in r { sum.bytes += v.len() + bmsql.odbc.CELL_COST } }
-                    tell(bmsql.querier.Part { piece: i, ms, table: .Some(move x) })
+                    let shown = move x
+                    bmsql.readable.name(mut shown, columns)
+                    tell(bmsql.querier.Part { piece: i, ms, table: .Some(move shown) })
                 }
             }
             .Messages(l) => tell(bmsql.querier.Part { piece: i, ms, messages: move l })
@@ -163,7 +225,7 @@ priv fn rows_text(n: u64, lang: bmsql.lang.Lang) -> str { if n == 1 { lang.tr("1
 
 /// Runs the queries in order, up to the first error, and leaves the transaction committed, undone or waiting for the user.
 /// Returns the connection if it can be used again, or if something is waiting in it.
-pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Option<Held>, lang: bmsql.lang.Lang, tell: (move bmsql.querier.Part) -> (), stopped: () -> bool) -> (bmsql.querier.Ending, Option<Held>) needs { bmsql.odbc.Api } {
+pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, waits: bmsql.runner.Waits, before: Option<Held>, lang: bmsql.lang.Lang, tell: (move bmsql.querier.Part) -> (), stopped: () -> bool) -> (bmsql.querier.Ending, Option<Held>) needs { bmsql.odbc.Api } {
     let t0 = std.perf.now_ns()
     let e = bmsql.querier.Ending {}
     let joined = false
@@ -201,8 +263,13 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
     // The server ended the transaction in a trigger, and what the trigger did afterwards stays.
     let in_trigger = false
     let sight = Sight.Same
+    let session = ""
     e.piece = 0
     try {
+        if q.engine == .Oracle {
+            session = c.scalar(bmsql.runner.ORACLE_SESSION, active)?
+            if q.real { bmsql.planner.may_measure(c, active, lang)? }
+        }
         save(c, q.engine, active)?
         for i in 0..q.pieces.len() {
             let p = q.pieces[i]
@@ -215,10 +282,12 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
             if risk.len() == 0 { risk = bmsql.sql.risk(p, q.engine) }
             for _ in 0..p.times {
                 if stopped() { e.stopped = true; break }
-                send(c, q, i, lang, active, mut sum, tell)?
+                let had = o.mark.clone()
+                send(c, q, i, session, lang, active, waits, mut sum, tell)?
                 // What follows would run on its own, without anyone being able to undo it.
-                sight = look(c, q.engine, o, active)
+                sight = look(c, q.engine, mut o, active)
                 if sight != .Same { break }
+                if o.mark != had { tell(bmsql.querier.Part { piece: i, ms: 0, messages: [lang.tr("Line ${p.line}: something committed changes apart, in a transaction of its own. Rolling back doesn't undo them.", "Línea ${p.line}: algo confirmó cambios aparte, en una transacción propia. Volver atrás no los deshace.")] }) }
             }
             if e.stopped || sight != .Same { break }
             e.piece = i + 1
@@ -237,7 +306,7 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
     if failed && sight == .Same {
         // In PostgreSQL nothing else is accepted after an error until going back.
         if q.engine != .SqlServer { try { go_back(c, q.engine, active)? } catch { bmsql.odbc.Error.Sql { .. } => {} } }
-        sight = look(c, q.engine, o, active)
+        sight = look(c, q.engine, mut o, active)
     }
     // A function may have changed something from a SELECT.
     if !failed && !changed && q.engine == .Postgres && sight == .Same { changed = (checking(c).scalar("SELECT txid_current_if_assigned()", active) catch { bmsql.odbc.Error.Sql { .. } => "" }) != "NULL" }
@@ -254,7 +323,7 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
         .Broken => o.state = o.state.on(.Broke)
         .Same => match act {
             .Forget => { let clean = undo(c); o.state = o.state.on(if clean { .Read } else { .Lost { ended: true } }); keep = clean }
-            .Keep => { o.state = o.state.on(.Kept); if q.engine != .SqlServer { let _ = try { c.run("RELEASE SAVEPOINT bmsql_run", active)? } } }
+            .Keep => { o.state = o.state.on(.Kept); if q.engine != .SqlServer && q.engine != .Oracle { let _ = try { c.run("RELEASE SAVEPOINT bmsql_run", active)? } } }
             .UndoRun => {
                 let went = q.engine != .SqlServer || (try { go_back(c, q.engine, active)?; true } catch { bmsql.odbc.Error.Sql { .. } => false })
                 o.state = o.state.on(if went { .RunUndone } else { .Broke })
@@ -283,7 +352,7 @@ pub fn run(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, before: Opt
     (e, .Some(Held { conn: c }))
 }
 
-fn change_of(o: Open) -> bmsql.querier.Change { bmsql.querier.Change { state: o.state, count: o.count, risk: o.risk.clone(), until: o.until, structure: o.structure } }
+fn change_of(o: Open) -> bmsql.querier.Change { bmsql.querier.Change { state: o.state, count: o.count, risk: o.risk.clone(), until: o.until, structure: o.structure, apart: o.apart } }
 
 priv fn undo(c: bmsql.odbc.Conn) -> bool needs { bmsql.odbc.Api } { try { c.rollback()?; true } catch { bmsql.odbc.Error.Sql { .. } => false } }
 
@@ -297,9 +366,9 @@ priv fn commit(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, o: Open, active: st
         if engine == .Postgres { number = k.scalar("SELECT txid_current()", active)? }
     } catch { bmsql.odbc.Error.Sql { .. } => {} }
     let s = o.state.on(.CommitSent)
-    try { c.commit()?; (s.on(.Committed), "") } catch { bmsql.odbc.Error.Sql { msg, state, .. } => {
-        // PostgreSQL checks some constraints on committing, and can say what became of a transaction.
-        let refused = number.len() > 0 && !bmsql.odbc.is_lost(state) && undo(c) && (k.scalar("SELECT txid_status($number)", active) catch { bmsql.odbc.Error.Sql { .. } => "" }) == "aborted"
+    try { c.commit()?; (s.on(.Committed), "") } catch { bmsql.odbc.Error.Sql { msg, state, code, .. } => {
+        // PostgreSQL checks some constraints on committing, and can say what became of a transaction. Oracle says it in the error itself, ORA-02091.
+        let refused = (engine == .Oracle && code == 2091) || number.len() > 0 && !bmsql.odbc.is_lost(state) && undo(c) && (k.scalar("SELECT txid_status($number)", active) catch { bmsql.odbc.Error.Sql { .. } => "" }) == "aborted"
         (s.on(if refused { .Undone } else { .Lost { ended: false } }), msg)
     } }
 }
@@ -309,7 +378,7 @@ pub fn settle(h: Held, engine: bmsql.sql.Engine, conn_str: str, commits: bool, a
     let c = h.conn
     let .Some(open) = h.open else { return (bmsql.querier.Change { state: .Unknown }, "", .None) }
     let o = open.clone()
-    let sight = if o.state == .Broken { Sight.Same } else { look(c, engine, o, active) }
+    let sight = if o.state == .Broken { Sight.Same } else { look(c, engine, mut o, active) }
     if sight != .Same {
         c.close()
         // Nothing was asked yet: if the server no longer has it, it was undone.
@@ -342,10 +411,10 @@ fn expire(h: Held, engine: bmsql.sql.Engine, conn_str: str, active: std.sync.Mut
 /// Whether what is pending is still there. `None` if it is.
 fn check(h: Held, engine: bmsql.sql.Engine, conn_str: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Option<bmsql.querier.Change> needs { bmsql.odbc.Api } {
     let .Some(open) = h.open else { return .None }
-    let sight = look(h.conn, engine, open, active)
+    let o = open.clone()
+    let sight = look(h.conn, engine, mut o, active)
     if sight == .Same || sight == .Broken { return .None }
     h.conn.close()
-    let o = open.clone()
     o.state = o.state.on(if sight == .Dead { .Lost { ended: is_over(conn_str, engine, o.session, active) } } else { .Escaped })
     .Some(change_of(o))
 }

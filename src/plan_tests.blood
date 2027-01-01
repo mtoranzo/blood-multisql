@@ -111,3 +111,43 @@ test "a very deep plan is cut and says so" {
         assert texts(l[0])[l[0].notes.len() - 1] == "The plan has more steps: only the first 2,000 are shown."
     }
 }
+
+/// Rows of Oracle: `number above|operation|options|object|table|rows|cost|times|given`, and what goes in XML in the second.
+priv fn oracle(l: Vec<str>, xml: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..l.len() {
+        let p = l[i].split("|")
+        let n = p[0].split(" ")
+        out.push(std.text.join([n[0].clone(), n[1].clone(), p[1].clone(), p[2].clone(), "SHOP", p[3].clone(), p[4].clone(), p[5].clone(), p[6].clone(), p[7].clone(), p[8].clone(), if i == 1 { xml.clone() } else { "NULL" }], "\u{1F}"))
+    }
+    std.text.join(out, "\u{1E}")
+}
+
+test "a plan of Oracle is read with its costs, and what has none doesn't hide the rest" {
+    let l = read(oracle(["0 NULL|SELECT STATEMENT|NULL|NULL|NULL|10|100|NULL|NULL", "1 0|COUNT|STOPKEY|NULL|NULL|NULL|NULL|NULL|NULL", "2 1|NESTED LOOPS|NULL|NULL|NULL|10|100|NULL|NULL", "3 2|TABLE ACCESS|FULL|ORDERS|NULL|10|80|NULL|NULL", "4 2|TABLE ACCESS|BY INDEX ROWID|CUSTOMERS|NULL|1|1|NULL|NULL", "5 4|INDEX|UNIQUE SCAN|CUSTOMERS_PK|CUSTOMERS|1|0|NULL|NULL"], "NULL"), .Oracle, false)
+    assert l.len() == 1 && l[0].problem == "" && l[0].sql == "SELECT 1" && l[0].line == 3
+    assert drawn(l[0]) == ["0 Return the result 0% 10", "1 Take the first rows 0% 10", "2 Match row by row 10% 10", "3 Read ORDERS until there are enough rows 80% 10", "3 Bring from CUSTOMERS the rows found 10% 1", "4 Search in CUSTOMERS by its index CUSTOMERS_PK 0% 1"]
+    assert l[0].tables == "ORDERS, CUSTOMERS" && l[0].returned() is .None && l[0].missing.len() == 0
+}
+
+test "the real rows of Oracle count every time that a step ran, and one that didn't run has none" {
+    let l = read(oracle(["0 NULL|SELECT STATEMENT|NULL|NULL|NULL|NULL|50|1|2000", "1 0|NESTED LOOPS|NULL|NULL|NULL|10|50|1|2000", "2 1|TABLE ACCESS|FULL|ORDERS|NULL|10|30|1|2000", "3 1|INDEX|RANGE SCAN|IX|NULL|1|1|2000|2000", "4 1|INDEX|FAST FULL SCAN|IY|T|1|1|0|0"], "NULL"), .Oracle, true)
+    assert drawn(l[0])[2] == "2 Read all of ORDERS 1% 10/2,000" && drawn(l[0])[3].ends_with("2,000/2,000") && drawn(l[0])[3].contains("INDEX RANGE SCAN: IX")
+    assert l[0].returned() == .Some(2000) && l[0].steps[4].real is .None && distance(l[0].steps[2]) == 200.0
+}
+
+test "an adaptive plan of Oracle shows only the steps that it took" {
+    let map = "<other_xml><info type=\"x\"><![CDATA[a > b]]></info><display_map><row op=\"1\" dis=\"1\" par=\"0\" skp=\"0\"/><row op=\"2\" dis=\"1\" par=\"1\" skp=\"1\"/><row op=\"3\" dis=\"1\" par=\"1\" skp=\"1\"/><row op=\"4\" dis=\"2\" par=\"1\" skp=\"0\"/><row op=\"5\" dis=\"2\" par=\"1\" skp=\"1\"/><row op=\"6\" dis=\"3\" par=\"1\" skp=\"0\"/></display_map></other_xml>"
+    let rows: Vec<str> = ["0 NULL|SELECT STATEMENT|NULL|NULL|NULL|5|9|1|5", "1 0|HASH JOIN|NULL|NULL|NULL|5|9|1|5", "2 1|NESTED LOOPS|NULL|NULL|NULL|5|9|1|0", "3 2|STATISTICS COLLECTOR|NULL|NULL|NULL|NULL|NULL|1|5", "4 3|TABLE ACCESS|FULL|A|NULL|5|4|1|5", "5 2|INDEX|UNIQUE SCAN|B_PK|B|1|1|0|0", "6 1|TABLE ACCESS|FULL|B|NULL|5|4|1|5"]
+    assert drawn(read(oracle(rows, map), .Oracle, true)[0]) == ["0 Return the result 0% 5/5", "1 Match with a table in memory 11% 5/5", "2 Read all of A 44% 5/5", "2 Read all of B 44% 5/5"]
+    // Without the map there was nothing to choose.
+    assert read(oracle(rows, "NULL"), .Oracle, true)[0].steps.len() == 7
+}
+
+test "a change of Oracle starts at its table, and the names that the server makes up aren't shown" {
+    let l = read(oracle(["0 NULL|INSERT STATEMENT|NULL|NULL|NULL|5|4|NULL|NULL", "1 0|LOAD TABLE CONVENTIONAL|NULL|T|NULL|NULL|NULL|NULL|NULL", "2 1|VIEW|NULL|from$$_subquery$$_002|NULL|5|4|NULL|NULL", "3 2|SORT|AGGREGATE|NULL|NULL|5|4|NULL|NULL", "4 3|TABLE ACCESS|FULL|SYS_TEMP_0FD9D6601|NULL|5|4|NULL|NULL"], "NULL"), .Oracle, false)
+    assert drawn(l[0]) == ["0 Apply the changes to T 0% 5", "1 VIEW 0% 5", "2 Group 0% 5", "3 Read the rows kept 100% 5"] && l[0].tables == "T"
+    for t in ["", "x", "0\u{1F}NULL", oracle(["1 0|SORT|NULL|NULL|NULL|1|1|NULL|NULL"], "NULL"), oracle(["0 NULL|SELECT STATEMENT|NULL|NULL|NULL|1|1|NULL|NULL"], "NULL"), oracle(["0 NULL|SELECT STATEMENT|NULL|NULL|NULL|1|1|NULL|NULL", "2 9|SORT|NULL|NULL|NULL|1|1|NULL|NULL"], "NULL")] {
+        assert read(t, .Oracle, false)[0].problem == "The plan that the server sent couldn't be read."
+    }
+}

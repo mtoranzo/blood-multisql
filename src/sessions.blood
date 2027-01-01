@@ -11,6 +11,12 @@ const LETTERS: u64 = 1000
 /// `Open` keeps a transaction without doing anything, and `Unseen` is one that the user can't look into.
 @derive(Copy, Eq) pub enum Doing { Waiting, Active, Open, Idle, Unseen }
 
+/// Oracle repeats the numbers in each instance of a cluster: there, `id` also has the one of the instance, in `INSTANCES`.
+pub const INSTANCES: u64 = 1 << 40
+
+/// The number as its server writes it, `sid@instance` in a cluster of Oracle.
+pub fn id_text(id: u64) -> str { if id < INSTANCES { "$id" } else { "${id % INSTANCES}@${id / INSTANCES}" } }
+
 /// `ms` is how long it has been doing that. `by` are the ones that block it, and `own` says that it is of this application.
 pub struct Session { pub id: u64, pub user: str, pub db: str, pub doing: Doing, pub ms: Option<u64> = .None, pub by: Vec<u64> = [], pub own: bool = false, pub sql: str = "" }
 
@@ -80,7 +86,7 @@ pub fn Doing.text(d: Doing, lang: bmsql.lang.Lang) -> str {
 /// "blocked by 63", and "blocks 2" for the one that starts it.
 pub fn blocking_text(x: Session, l: Line, lang: bmsql.lang.Lang) -> str {
     let out: Vec<str> = []
-    if x.by.len() > 0 { let ids: Vec<str> = []; for b in x.by { ids.push("$b") }; let t = std.text.join(ids, ", "); out.push(if ids.len() == 1 { lang.tr("blocked by $t", "la bloquea $t") } else { lang.tr("blocked by $t", "la bloquean $t") }) }
+    if x.by.len() > 0 { let ids: Vec<str> = []; for b in x.by { ids.push(id_text(b)) }; let t = std.text.join(ids, ", "); out.push(if ids.len() == 1 { lang.tr("blocked by $t", "la bloquea $t") } else { lang.tr("blocked by $t", "la bloquean $t") }) }
     if l.blocks > 0 { out.push(lang.tr("blocks ${l.blocks}", "bloquea a ${l.blocks}")) }
     std.text.join(out, ", ")
 }
@@ -122,6 +128,8 @@ fn list_sql(engine: bmsql.sql.Engine, whole: bool) -> str {
         // The driver doesn't give the number of the process: it is of this application if it has its name, its user and its address.
         .Postgres => "SELECT a.pid, a.usename, a.datname, CASE WHEN a.state IS NULL THEN '' WHEN a.state LIKE 'idle in transaction%' THEN 'open' WHEN a.state LIKE 'idle%' THEN 'idle' ELSE 'active' END, floor(extract(epoch FROM clock_timestamp() - CASE WHEN a.state LIKE 'idle in transaction%' THEN a.xact_start WHEN a.state LIKE 'idle%' THEN a.state_change ELSE a.query_start END) * 1000)::bigint, array_to_string(pg_blocking_pids(a.pid), ' '), CASE WHEN a.application_name = me.application_name AND a.usename = me.usename AND a.client_addr IS NOT DISTINCT FROM me.client_addr THEN 1 ELSE 0 END, left(a.query, $LETTERS) FROM pg_stat_activity a, pg_stat_activity me WHERE me.pid = pg_backend_pid() AND a.pid <> me.pid AND a.datid IS NOT NULL AND COALESCE(to_jsonb(a)->>'backend_type', 'client backend') = 'client backend' ORDER BY a.pid LIMIT $MOST"
         .MySql => "SELECT p.id, p.user, p.db, CASE WHEN p.command = 'Sleep' THEN 'idle' ELSE 'active' END, p.time * 1000, '', 0, LEFT(p.info, $LETTERS) FROM information_schema.processlist p WHERE p.id <> CONNECTION_ID() ORDER BY p.id LIMIT $MOST"
+        // The number of the process goes before a `:`. A background process of the server, like the one that writes the log, blocks nobody.
+        .Oracle => "SELECT ${oracle_id("s.inst_id", "s.sid")}, COALESCE(s.username, ' '), COALESCE(s.schemaname, ' '), CASE WHEN s.status = 'ACTIVE' THEN 'active' WHEN s.taddr IS NOT NULL THEN 'open' ELSE 'idle' END, TO_CHAR(s.last_call_et * 1000), CASE WHEN b.sid IS NULL THEN ' ' ELSE ${oracle_id("b.inst_id", "b.sid")} END, CASE WHEN REGEXP_SUBSTR(s.process, '^[0-9]+') = REGEXP_SUBSTR(me.process, '^[0-9]+') AND s.machine = me.machine THEN '1' ELSE '0' END, ' ', s.inst_id || '/' || COALESCE(s.sql_id, s.prev_sql_id), s.inst_id || '/' || s.taddr FROM gv$$session s JOIN gv$$session me ON me.sid = SYS_CONTEXT('USERENV', 'SID') AND me.inst_id = SYS_CONTEXT('USERENV', 'INSTANCE') LEFT JOIN gv$$session b ON s.blocking_session_status = 'VALID' AND b.inst_id = s.blocking_instance AND b.sid = s.blocking_session AND b.type = 'USER' WHERE s.type = 'USER' AND NOT (s.sid = me.sid AND s.inst_id = me.inst_id) AND ROWNUM <= $MOST ORDER BY s.inst_id, s.sid"
     }
 }
 
@@ -139,16 +147,38 @@ fn complete_mysql(mut rows: Vec<Vec<str>>, opened: Vec<Vec<str>>, blocks: Vec<Ve
     }
 }
 
+/// In a cluster, the instance goes with the number.
+priv fn oracle_id(instance: str, sid: str) -> str { "TO_CHAR($sid + CASE WHEN SYS_CONTEXT('USERENV', 'INSTANCE') = 1 AND NOT EXISTS (SELECT 1 FROM gv$$session x WHERE x.inst_id > 1) THEN 0 ELSE $instance * $INSTANCES END)" }
+
+/// What Oracle has in other views, which may not be allowed: since when each transaction is open and what each session runs, by the last two columns of the list.
+const ORACLE_OPEN: str = "SELECT inst_id || '/' || addr, TO_CHAR(GREATEST(ROUND((SYSDATE - start_date) * 86400), 0) * 1000) FROM gv$$transaction"
+const ORACLE_TEXTS: str = "SELECT t.inst_id || '/' || t.sql_id, MAX(t.sql_text) FROM gv$$sqlstats t WHERE (t.inst_id, t.sql_id) IN (SELECT s.inst_id, COALESCE(s.sql_id, s.prev_sql_id) FROM gv$$session s WHERE s.type = 'USER') GROUP BY t.inst_id, t.sql_id"
+
+fn complete_oracle(mut rows: Vec<Vec<str>>, opened: Vec<Vec<str>>, texts: Vec<Vec<str>>) {
+    for i in 0..rows.len() {
+        for x in opened { if x[0] == rows[i][9] && rows[i][3] == "open" { rows[i][4] = x[1].clone() } }
+        for x in texts { if x[0] == rows[i][8] { rows[i][7] = x[1].clone() } }
+    }
+}
+
+/// Seeing the sessions of Oracle needs a permission: without it there is no list, and an empty one would look as if there were none.
+pub fn unseen(lang: bmsql.lang.Lang) -> str { lang.tr("Not available: your user needs permission to read GV$$SESSION to see the sessions.", "No disponible: tu usuario necesita permiso para leer GV$$SESSION para ver las sesiones.") }
+
 const HIDDEN: str = "<insufficient privilege>"
 
 pub fn read(c: bmsql.odbc.Conn, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> Reading needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
     let whole = engine != .SqlServer || c.scalar(ALLOWED, active)? == "1"
-    let rows = bmsql.catalog.rows_of(c, list_sql(engine, whole), active)?
+    let rows = bmsql.catalog.rows_of(c, engine, list_sql(engine, whole), active)?
     let partial = !whole
     if engine == .MySql {
-        let opened = bmsql.catalog.optional(c, MYSQL_OPEN, active)
+        let opened = bmsql.catalog.optional(c, engine, MYSQL_OPEN, active)
         partial = opened is .None
-        complete_mysql(mut rows, opened ?? [], bmsql.catalog.optional(c, MYSQL_BLOCKS, active) ?? [], bmsql.catalog.optional(c, MYSQL_OWN, active) ?? [])
+        complete_mysql(mut rows, opened ?? [], bmsql.catalog.optional(c, engine, MYSQL_BLOCKS, active) ?? [], bmsql.catalog.optional(c, engine, MYSQL_OWN, active) ?? [])
+    }
+    if engine == .Oracle {
+        let texts = bmsql.catalog.optional(c, engine, ORACLE_TEXTS, active)
+        partial = texts is .None
+        complete_oracle(mut rows, bmsql.catalog.optional(c, engine, ORACLE_OPEN, active) ?? [], texts ?? [])
     }
     for i in 0..rows.len() { if rows[i][7] == HIDDEN { rows[i][7] = ""; partial = true } }
     let list = build(rows)

@@ -33,7 +33,7 @@ pub fn template(k: Template, engine: Engine, table: str, columns: Vec<Field>, la
     // In a table where everything is key, that is what can be changed.
     if sets.len() == 0 { for i in 0..written.len() { sets.push("${written[i]} = ${values[i]}") } }
     match k {
-        .Insert => if written.len() == 0 { if engine == .MySql { "INSERT INTO $table () VALUES ();" } else { "INSERT INTO $table DEFAULT VALUES;" } } else { "INSERT INTO $table (\n  ${std.text.join(written, ",\n  ")}\n)\nVALUES (\n  ${std.text.join(values, ",\n  ")}\n);" }
+        .Insert => if written.len() == 0 { if engine == .MySql { "INSERT INTO $table () VALUES ();" } else if engine == .Oracle && names.len() > 0 { "INSERT INTO $table (${names[0]}) VALUES (DEFAULT);" } else { "INSERT INTO $table DEFAULT VALUES;" } } else { "INSERT INTO $table (\n  ${std.text.join(written, ",\n  ")}\n)\nVALUES (\n  ${std.text.join(values, ",\n  ")}\n);" }
         .Update => "UPDATE $table\nSET ${std.text.join(sets, ",\n    ")}\nWHERE $filter;"
         .Delete => "DELETE FROM $table\nWHERE $filter;"
         _ => "SELECT ${if names.len() == 0 { "*" } else { std.text.join(names, ", ") }}\nFROM $table;"

@@ -6,10 +6,16 @@ namespace bmsql.ledger
     pub db: str = ""
     pub version: str = ""
     pub mb: u64 = 0
+    /// 0 in the ones saved by versions up to 0.5, which only have `mb`.
+    pub kb: u64 = 0
+    /// The user can't see how much it takes.
+    pub no_size: bool = false
     pub backup: str = ""
     pub permissions: str = ""
     pub last: str = ""
 }
+
+pub fn Facts.size(f: Facts) -> u64 { if f.kb > 0 { f.kb } else { f.mb * 1024 } }
 
 /// `fingerprint` identifies the SQL: if the script changes, it counts as another one.
 @derive(std.Eq, std.Json) pub struct Done { pub db: str = "", pub fingerprint: str = "", pub date: str = "" }

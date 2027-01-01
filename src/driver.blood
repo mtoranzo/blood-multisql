@@ -1,0 +1,383 @@
+/// Installs the ODBC driver of an engine: what is downloaded, how it is checked and what runs as administrator.
+/// Nothing here is done without the user asking for it, and what is downloaded is never run before checking it.
+namespace bmsql.driver
+
+pub shareable extern service Api {
+    fn open(url: [u16], mut status: i32) -> u64 = "bmsql_download_open"
+    fn read(download: u64, mut out: [u8]) -> i64 = "bmsql_download_read"
+    fn close(download: u64) = "bmsql_download_close"
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "bmsql_sha256"
+    fn signed_by(path: [u16], who: [u16]) -> i32 = "bmsql_signed_by"
+    fn has_runtime() -> i32 = "bmsql_has_runtime"
+    fn elevate(engine: i32, folder: [u16], mut process: u64) -> i32 = "bmsql_elevate"
+    fn wait(process: u64) -> i64 = "bmsql_wait"
+    fn job(mut folder: [u16]) -> i32 = "bmsql_job"
+    fn known_folder(which: i32, mut out: [u16]) -> i32 = "bmsql_known_folder"
+    fn private_folder(path: [u16], open: i32, mut held: u64) -> i32 = "bmsql_private_folder"
+    fn release(held: u64) = "bmsql_release"
+    fn run(program: [u16], line: [u16], folder: [u16]) -> i64 = "bmsql_run"
+    fn browse(url: [u16]) -> i32 = "bmsql_browse"
+}
+
+/// What the installation asks of Windows. It is apart from `Api` so that the tests can do it without touching the PC.
+pub shareable service Windows {
+    /// The download, or 0, and what the server answered; 0 if it didn't.
+    fn open(url: str) -> (u64, i32)
+    fn read(download: u64, mut out: Vec<u8>) -> i64
+    fn close(download: u64)
+    fn sha256(data: Vec<u8>) -> str
+    fn signed_by(path: str, who: str) -> bool
+    /// 1: started, with its process. 0: the user refused. -1: error.
+    fn elevate(engine: i32, folder: str) -> (i32, u64)
+    fn wait(process: u64) -> i64
+    /// Folder that only administrators can write; with `open`, anyone can read it. 1: created, and nobody can replace it until `release`. 0: it was already there. -1: error.
+    fn private_folder(path: str, open: bool) -> (i32, u64)
+    fn release(held: u64)
+    fn run(program: str, line: str, folder: str) -> i64
+    fn installer() -> str
+    fn has_driver(name: str) -> bool
+}
+
+pub layer Windows.Live: Windows needs { Api, bmsql.odbc.Api } {
+    fn open(url: str) -> (u64, i32) { let status: i32 = 0; let d = Api.open(wide(url), mut status); (d, status) }
+    fn read(download: u64, mut out: Vec<u8>) -> i64 { Api.read(download, mut out) }
+    fn close(download: u64) { Api.close(download) }
+    fn sha256(data: Vec<u8>) -> str { let sum = Vec.filled<u8>(32, 0u8); if Api.sha256(data, mut sum) == 1 { hex(sum) } else { "" } }
+    fn signed_by(path: str, who: str) -> bool { Api.signed_by(wide(path), wide(who)) == 1 }
+    fn elevate(engine: i32, folder: str) -> (i32, u64) { let process: u64 = 0; let r = Api.elevate(engine, wide(folder), mut process); (r, process) }
+    fn wait(process: u64) -> i64 { Api.wait(process) }
+    fn private_folder(path: str, open: bool) -> (i32, u64) { let held: u64 = 0; let r = Api.private_folder(wide(path), if open { 1 } else { 0 }, mut held); (r, held) }
+    fn release(held: u64) { Api.release(held) }
+    fn run(program: str, line: str, folder: str) -> i64 { Api.run(wide(program), wide(line), wide(folder)) }
+    fn installer() -> str { "${known_folder(1)}\\msiexec.exe" }
+    fn has_driver(name: str) -> bool { bmsql.odbc.has_driver(name) }
+}
+
+/// A file to download, exactly as it was when this version was made.
+pub struct File { pub name: str, pub url: str, pub size: u64, pub sha256: str }
+
+/// What an engine needs. `signer` is whose signature it must have, if its maker signs it, and `license` the one that has to be accepted.
+pub struct Kit { pub engine: bmsql.sql.Engine, pub files: Vec<File>, pub site: str, pub signer: str = "", pub license: str = "" }
+
+/// Folder that comes inside the files of Oracle. Its driver takes its name from it.
+pub const ORACLE_FOLDER: str = "instantclient_23_26"
+
+/// None for MySQL: it was never tested with a real server.
+pub fn kit(m: bmsql.sql.Engine) -> Option<Kit> {
+    match m {
+        .SqlServer => .Some(Kit {
+            engine: m, site: "microsoft.com", signer: "Microsoft Corporation", license: "https://aka.ms/odbc18eula"
+            files: [File { name: "msodbcsql.msi", url: "https://download.microsoft.com/download/d624e1c6-293b-4d6f-91b8-6e515a5d6a77/amd64/1033/msodbcsql.msi", size: 10_092_544, sha256: "21ef69e4b942f18aced55fa7c3a8d7263004e113a96690bac7509645e1b1a310" }]
+        })
+        // Its maker doesn't sign it. This package brings the Visual C++ library that it needs.
+        .Postgres => .Some(Kit {
+            engine: m, site: "github.com"
+            files: [File { name: "psqlodbc_x64.msi", url: "https://github.com/postgresql-interfaces/psqlodbc/releases/download/REL-18_00_0011/psqlodbc_x64.msi", size: 4_718_592, sha256: "6eadf614c43edfebf7c77bbd10f1b7011792ebca2e06701b555bf43d9fe24096" }]
+        })
+        .Oracle => .Some(Kit {
+            engine: m, site: "oracle.com", license: "https://www.oracle.com/downloads/licenses/instant-client-lic.html"
+            files: [
+                File { name: "instantclient-basic.zip", url: "https://download.oracle.com/otn_software/nt/instantclient/2326400/instantclient-basic-windows.x64-23.26.4.0.0.zip", size: 144_192_755, sha256: "09e9b81cd492f5ce6f671317c23a0e1f5dee5e786258149d216321c3dad3023f" },
+                File { name: "instantclient-odbc.zip", url: "https://download.oracle.com/otn_software/nt/instantclient/2326400/instantclient-odbc-windows.x64-23.26.4.0.0.zip", size: 1_065_630, sha256: "621ed172606c2c1e6af9b5d13f0567e536d0960ea47aadbef8208a0e86d81548" },
+            ]
+        })
+        .MySql => .None
+    }
+}
+
+pub fn Kit.size(k: Kit) -> u64 { let n: u64 = 0; for f in k.files { n += f.size }; n }
+
+/// Page where the maker offers it, to do it by hand.
+pub fn page(m: bmsql.sql.Engine) -> str {
+    match m {
+        .SqlServer => "https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server"
+        .Postgres => "https://github.com/postgresql-interfaces/psqlodbc/releases"
+        .MySql => "https://dev.mysql.com/downloads/connector/odbc/"
+        .Oracle => "https://www.oracle.com/database/technologies/instant-client/winx64-64-downloads.html"
+    }
+}
+
+const RUNTIME_PAGE: str = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
+
+/// How it ended. The process that runs as administrator says it with the number of its `code`.
+@derive(Copy, Eq) pub enum Outcome { Installed, Canceled, Offline, Gone, Altered, Unsaved, Refused, Exists, Busy, Forbidden, Failed, Unseen, NoRuntime }
+
+const CODES: [(Outcome, u8); 7] = [(.Installed, 0u8), (.Altered, 11u8), (.Unsaved, 12u8), (.Exists, 13u8), (.Busy, 14u8), (.Forbidden, 15u8), (.Failed, 16u8)]
+
+pub fn code(x: Outcome) -> u8 { for c in CODES { if c.0 == x { return c.1 } }; 16u8 }
+
+fn outcome(n: i64) -> Outcome { for c in CODES { if c.1.to_i64() == n { return c.0 } }; .Failed }
+
+/// How Windows says that the installation of a package ended. 3010: it is installed, and some file will be replaced on restart.
+fn package_outcome(n: i64) -> Outcome { if n == 0 || n == 3010 || n == 1641 { .Installed } else if n == 1618 { .Busy } else if n == 1625 || n == 1643 { .Forbidden } else { .Failed } }
+
+priv fn wide(t: str) -> Vec<u16> { std.utf16.utf8_to_utf16(t) }
+
+/// The file is the expected one, byte by byte.
+pub fn is_authentic(f: File, data: Vec<u8>) -> bool needs { Windows } { data.len() == f.size && Windows.sha256(data) == f.sha256 }
+
+priv fn hex(d: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in d { let n = b.to_u64(); out.push(digits[n / 16..n / 16 + 1]); out.push(digits[n % 16..n % 16 + 1]) }
+    out
+}
+
+pub fn has_runtime() -> bool needs { Api } { Api.has_runtime() == 1 }
+
+pub fn browse(url: str) -> bool needs { Api } { Api.browse(wide(url)) == 1 }
+
+// ---- What runs as administrator
+
+/// If this process was started to install a driver, installs it and says how it ended.
+pub fn job() -> Option<u8> needs { Api, Windows, std.sys.Fs } {
+    let buf = Vec.filled<u16>(1024, 0)
+    let n = Api.job(mut buf)
+    if n == 0 { return .None }
+    // Only the engine and the folder with the files are taken from outside, and the files are only used if they are the expected ones.
+    if n < 0 || n.to_u64() > bmsql.sql.ENGINES.len() { return .Some(code(.Failed)) }
+    let .Some(k) = kit(bmsql.sql.ENGINES[n.to_u64() - 1]) else { return .Some(code(.Failed)) }
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 { end += 1 }
+    .Some(code(install(k, std.utf16.utf16_to_utf8_lossy(buf[0..end]), known_folder(0))))
+}
+
+priv fn known_folder(which: i32) -> str needs { Api } {
+    let buf = Vec.filled<u16>(1024, 0)
+    let n = Api.known_folder(which, mut buf)
+    if n <= 0 { "" } else { std.utf16.utf16_to_utf8_lossy(buf[0..n.to_u64()]) }
+}
+
+/// Installs the files that are in `from`, using folders inside `programs` that only administrators can write.
+/// Each file is read once and checked in memory, and what runs comes from that memory: changing it in `from` afterwards does nothing.
+pub fn install(k: Kit, from: str, programs: str) -> Outcome needs { Windows, std.sys.Fs } {
+    if programs.len() == 0 { return .Failed }
+    let data: Vec<Vec<u8>> = []
+    for f in k.files {
+        let d = std.sys.Fs.read("$from\\${f.name}") catch { std.sys.IoError { .. } => return .Altered }
+        if !is_authentic(f, d) { return .Altered }
+        data.push(move d)
+    }
+    if k.engine == .Oracle { install_oracle(data, "$programs\\Oracle") } else { install_package(k, data[0], programs) }
+}
+
+priv fn install_package(k: Kit, data: Vec<u8>, programs: str) -> Outcome needs { Windows, std.sys.Fs } {
+    // Another one may have been left by a cut of power.
+    for i in 1..=20u64 {
+        let folder = "$programs\\BloodMultiSQL-driver-$i"
+        let (made, held) = Windows.private_folder(folder, false)
+        if made == 0 { continue }
+        if made < 0 { return .Unsaved }
+        let r = run_package(k, data, folder)
+        Windows.release(held)
+        let _ = try std.sys.Fs.remove_tree(folder)
+        return r
+    }
+    .Unsaved
+}
+
+priv fn run_package(k: Kit, data: Vec<u8>, folder: str) -> Outcome needs { Windows, std.sys.Fs } {
+    let path = "$folder\\${k.files[0].name}"
+    try { std.sys.Fs.write(path, data)? } catch { std.sys.IoError { .. } => return .Unsaved }
+    if k.signer.len() > 0 && !Windows.signed_by(path, k.signer) { return .Altered }
+    let accepted = if k.engine == .SqlServer { " IACCEPTMSODBCSQLLICENSETERMS=YES" } else { "" }
+    package_outcome(Windows.run(Windows.installer(), "msiexec.exe /i \"$path\" /qn /norestart$accepted", folder))
+}
+
+priv fn install_oracle(data: Vec<Vec<u8>>, parent: str) -> Outcome needs { Windows, std.sys.Fs } {
+    let folder = "$parent\\$ORACLE_FOLDER"
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return .Unsaved }
+    let (made, held) = Windows.private_folder(folder, true)
+    // It may be in use, or be of another program: it isn't touched.
+    if made == 0 { return .Exists }
+    if made < 0 { return .Unsaved }
+    let r = fill_oracle(data, folder)
+    if r == .Installed {
+        let _ = Windows.run("$folder\\odbc_install.exe", "odbc_install.exe", folder)
+        // What it answers isn't documented: what counts is whether Windows has the driver.
+        if !Windows.has_driver("Oracle in $ORACLE_FOLDER") { r = .Failed }
+    }
+    Windows.release(held)
+    if r != .Installed { let _ = try std.sys.Fs.remove_tree(folder) }
+    r
+}
+
+/// Puts in `folder` what the files have in theirs, and leaves the rest.
+pub fn fill_oracle(data: Vec<Vec<u8>>, folder: str) -> Outcome needs { std.sys.Fs } {
+    try {
+        for d in data {
+            for e in bmsql.unzip.entries(d)? {
+                if !e.name.starts_with("$ORACLE_FOLDER/") { continue }
+                let name = e.name.replace("$ORACLE_FOLDER/", "").replace("/", "\\")
+                let cut = name.rfind("\\") ?? 0
+                if cut > 0 { std.sys.Fs.make_dir_all("$folder\\${name[0..cut]}")? }
+                std.sys.Fs.write("$folder\\$name", bmsql.unzip.content(d, e)?)?
+            }
+        }
+        .Installed
+    } catch { bmsql.unzip.Error.Broken => .Altered, std.sys.IoError { .. } => .Unsaved }
+}
+
+// ---- What the window waits for
+
+@derive(Copy, Eq) pub enum Step { Downloading, Checking, Permission, Installing, Ended }
+
+/// How the installation number `id` is going. `done` are the bytes downloaded.
+@derive(Copy) pub struct Progress { pub id: u64 = 0, pub step: Step = .Ended, pub done: u64 = 0, pub outcome: Outcome = .Installed }
+
+/// What the window and the thread that installs share. Canceling one cancels the ones before it.
+pub struct Installer {
+    priv order: std.sync.Mutex<Option<(u64, bmsql.sql.Engine)>>
+    priv progress: std.sync.Mutex<Progress>
+    priv canceled: std.sync.Atomic<u64>
+    priv quit_flag: std.sync.Atomic<bool>
+}
+
+pub fn Installer.new() -> Installer { Installer { order: std.sync.Mutex.new<Option<(u64, bmsql.sql.Engine)>>(.None), progress: std.sync.Mutex.new<Progress>(Progress {}), canceled: std.sync.Atomic.new(0u64), quit_flag: std.sync.Atomic.new(false) } }
+
+pub fn Installer.close(move x: Installer) {
+    let Installer { order, progress, .. } = move x
+    let _ = std.sync.Mutex.into_inner(move order)
+    let _ = std.sync.Mutex.into_inner(move progress)
+}
+
+pub fn Installer.ask(x: Installer, id: u64, m: bmsql.sql.Engine) { x.order.with { mut o => o = .Some((id, m)) } }
+
+pub fn Installer.progress(x: Installer) -> Progress { x.progress.with { mut p => p } }
+
+/// It only stops a download. Once Windows was asked for permission, the installation goes on.
+pub fn Installer.cancel(x: Installer, id: u64) { x.canceled.store(id, .SeqCst) }
+
+pub fn Installer.quit(x: Installer) { x.quit_flag.store(true, .SeqCst) }
+
+priv fn Installer.is_canceled(x: Installer, id: u64) -> bool { x.quit_flag.load(.SeqCst) || x.canceled.load(.SeqCst) >= id }
+
+priv fn Installer.tell(x: Installer, now: Progress) { x.progress.with { mut p => p = now } }
+
+/// Folder for the temporary files.
+pub fn temporary() -> str needs { std.sys.Env } { std.sys.Env.var("TEMP") ?? "." }
+
+/// Installs what the window asks for, until the program closes. Each one downloads to a folder of its own inside `temp`.
+pub fn serve(x: Installer, temp: str) needs { Windows, std.sys.Fs } {
+    let f = std.sync.WaitFlag.new()
+    while !x.quit_flag.load(.SeqCst) {
+        let next = x.order.with { mut o => let n = o; o = .None; n }
+        if next is .Some((id, m)) {
+            if kit(m) is .Some(k) {
+                let r = x.obtain(id, k, "$temp\\BloodMultiSQL-driver-${std.perf.now_ns()}")
+                x.tell(Progress { id, step: .Ended, outcome: r })
+            }
+        } else { let _ = f.wait_timeout(30_000_000) }
+    }
+    std.sync.WaitFlag.close(move f)
+}
+
+/// Downloads and checks the files, leaves them in `folder` and installs them as administrator. `folder` is always deleted.
+fn Installer.obtain(x: Installer, id: u64, k: Kit, folder: str) -> Outcome needs { Windows, std.sys.Fs } {
+    let r = x.fetch(id, k, folder)
+    if r == .Installed {
+        x.tell(Progress { id, step: .Permission })
+        let (started, process) = Windows.elevate(place(k.engine), folder)
+        if started == 1 {
+            x.tell(Progress { id, step: .Installing })
+            r = outcome(Windows.wait(process))
+        } else { r = if started == 0 { .Refused } else { .Failed } }
+    }
+    let _ = try std.sys.Fs.remove_tree(folder)
+    r
+}
+
+/// Number of an engine for the process that runs as administrator.
+fn place(m: bmsql.sql.Engine) -> i32 { for i in 0..bmsql.sql.ENGINES.len() { if bmsql.sql.ENGINES[i] == m { return i.to_i32() + 1 } }; 0 }
+
+/// Leaves the files in `folder`, already checked. They stay in memory until then: what isn't authentic doesn't even reach the disk.
+pub fn Installer.fetch(x: Installer, id: u64, k: Kit, folder: str) -> Outcome needs { Windows, std.sys.Fs } {
+    let before: u64 = 0
+    for f in k.files {
+        x.tell(Progress { id, step: .Downloading, done: before })
+        let (d, status) = Windows.open(f.url)
+        if d == 0 { return if x.is_canceled(id) { .Canceled } else if status >= 400 && status < 500 && status != 407 { .Gone } else { .Offline } }
+        let data: Vec<u8> = []
+        let r = x.receive(id, d, f, before, mut data)
+        Windows.close(d)
+        if r != .Installed { return r }
+        x.tell(Progress { id, step: .Checking, done: before + f.size })
+        if !is_authentic(f, data) { return .Altered }
+        try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write("$folder\\${f.name}", data)? } catch { std.sys.IoError { .. } => return .Unsaved }
+        before += f.size
+    }
+    if x.is_canceled(id) { .Canceled } else { .Installed }
+}
+
+const PIECE: u64 = 262_144
+
+priv fn Installer.receive(x: Installer, id: u64, download: u64, f: File, before: u64, mut data: Vec<u8>) -> Outcome needs { Windows } {
+    let buf = Vec.filled<u8>(PIECE, 0u8)
+    loop {
+        if x.is_canceled(id) { return .Canceled }
+        let n = Windows.read(download, mut buf)
+        if n < 0 { return .Offline }
+        // Only the last piece comes with less.
+        let last = n.to_u64() < PIECE
+        if last { buf.truncate(n.to_u64()) }
+        data.append_copy(buf)
+        // It isn't the expected one, and it could have no end.
+        if data.len() > f.size { return .Altered }
+        x.tell(Progress { id, step: .Downloading, done: before + data.len() })
+        if last { return .Installed }
+    }
+}
+
+// ---- Texts
+
+/// Why it wasn't installed.
+pub fn reason(x: Outcome, m: bmsql.sql.Engine, lang: bmsql.lang.Lang) -> str {
+    match x {
+        .Installed | .Canceled => ""
+        .Offline => lang.tr("The driver couldn't be downloaded. Check that this PC has Internet access.", "No se pudo descargar el controlador. Revisá que esta PC tenga Internet.")
+        .Gone => lang.tr("The maker no longer offers that file, so the driver couldn't be downloaded.", "El fabricante ya no ofrece ese archivo, y por eso no se pudo descargar el controlador.")
+        .Altered => lang.tr("What was downloaded isn't the file that the maker published. It was deleted without using it.", "Lo que se descargó no es el archivo que publicó el fabricante. Se borró sin usarlo.")
+        .Unsaved => lang.tr("The files couldn't be saved. Check that there is free space on the disk.", "No se pudieron guardar los archivos. Revisá que haya espacio libre en el disco.")
+        .Refused => lang.tr("Windows didn't get the administrator permission, so nothing was installed.", "Windows no recibió el permiso de administrador, así que no se instaló nada.")
+        .Exists => lang.tr("The folder Oracle\\$ORACLE_FOLDER already exists in Program Files. It wasn't touched, in case another program uses it.", "La carpeta Oracle\\$ORACLE_FOLDER ya existe en Archivos de programa. No se tocó, por si la usa otro programa.")
+        .Busy => lang.tr("Windows is installing something else. Try again when it finishes.", "Windows está instalando otra cosa. Probá de nuevo cuando termine.")
+        .Forbidden => lang.tr("The administrator of this PC doesn't allow installing this driver.", "El administrador de esta PC no permite instalar este controlador.")
+        .Failed => lang.tr("Windows couldn't install the ${m.name()} driver.", "Windows no pudo instalar el controlador de ${m.name()}.")
+        .Unseen => lang.tr("The installation finished, but Windows doesn't show the ${m.name()} driver yet. Restart this PC.", "La instalación terminó, pero Windows todavía no muestra el controlador de ${m.name()}. Reiniciá esta PC.")
+        .NoRuntime => lang.tr("This PC also lacks a Microsoft library that the ${m.name()} driver needs. Install it first.", "A esta PC también le falta una biblioteca de Microsoft que el controlador de ${m.name()} necesita. Instalala primero.")
+    }
+}
+
+/// How to install it by hand. It can be passed on to whoever administers the PC.
+pub fn steps(m: bmsql.sql.Engine, runtime: bool, lang: bmsql.lang.Lang) -> Vec<str> {
+    let out: Vec<str> = []
+    if m == .Oracle && !runtime { out.push(lang.tr("Download and install the Visual C++ library of Microsoft: $RUNTIME_PAGE", "Descargá e instalá la biblioteca Visual C++ de Microsoft: $RUNTIME_PAGE")) }
+    match m {
+        .SqlServer => {
+            out.push(lang.tr("Download \"ODBC Driver 18 for SQL Server\" for Windows (x64): ${page(m)}", "Descargá \"ODBC Driver 18 for SQL Server\" para Windows (x64): ${page(m)}"))
+            out.push(lang.tr("Open the downloaded file as an administrator and follow its steps.", "Abrí el archivo descargado como administrador y seguí sus pasos."))
+        }
+        .Postgres => {
+            out.push(lang.tr("Download psqlodbc_x64.msi from the latest version: ${page(m)}", "Descargá psqlodbc_x64.msi de la última versión: ${page(m)}"))
+            out.push(lang.tr("Open the downloaded file as an administrator and follow its steps.", "Abrí el archivo descargado como administrador y seguí sus pasos."))
+        }
+        .MySql => {
+            out.push(lang.tr("Download the Windows (x86, 64-bit) installer of Connector/ODBC: ${page(m)}", "Descargá el instalador de Connector/ODBC para Windows (x86, 64-bit): ${page(m)}"))
+            out.push(lang.tr("Open the downloaded file as an administrator and follow its steps.", "Abrí el archivo descargado como administrador y seguí sus pasos."))
+        }
+        .Oracle => {
+            out.push(lang.tr("Download \"Basic Package\" and \"ODBC Package\", of the same version: ${page(m)}", "Descargá \"Basic Package\" y \"ODBC Package\", de la misma versión: ${page(m)}"))
+            out.push(lang.tr("Extract both into the same folder, one that won't be moved later, such as C:\\Oracle.", "Extraé los dos en la misma carpeta, una que después no se mueva, como C:\\Oracle."))
+            out.push(lang.tr("Inside it, in the folder instantclient, open odbc_install.exe as an administrator.", "Adentro, en la carpeta instantclient, abrí odbc_install.exe como administrador."))
+        }
+    }
+    out
+}
+
+/// The same steps as text, to send them.
+pub fn steps_text(m: bmsql.sql.Engine, runtime: bool, lang: bmsql.lang.Lang) -> str {
+    let out: Vec<str> = [lang.tr("How to install the ${m.name()} driver that Blood MultiSQL needs:", "Cómo instalar el controlador de ${m.name()} que Blood MultiSQL necesita:")]
+    let l = steps(m, runtime, lang)
+    for i in 0..l.len() { out.push("${i + 1}. ${l[i]}") }
+    std.text.join(out, "\n")
+}

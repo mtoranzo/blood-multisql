@@ -1,0 +1,29 @@
+namespace bmsql.unzip
+
+fn sample() -> Vec<u8> { bmsql.excel.zip([("a/one.txt", "hello hello hello"), ("a/b/two.txt", "")]) }
+
+test "a ZIP gives back what was put in it" {
+    let d = sample()
+    let l = entries(d)?
+    assert l.len() == 2 && l[0].name == "a/one.txt" && l[1].name == "a/b/two.txt"
+    assert content(d, l[0])? == std.bytes.of_str("hello hello hello") && content(d, l[1])?.len() == 0
+}
+
+test "a damaged ZIP is refused, wherever it is cut or changed" {
+    let whole = sample()
+    let refused: u64 = 0
+    for n in 0..whole.len() { if !readable(whole[0..n]) { refused += 1 } }
+    assert refused == whole.len()
+    // The data of the first file, after its header and its name.
+    let d = whole.clone()
+    d[41] = 0xFFu8
+    assert !readable(d)
+}
+
+fn readable(d: [u8]) -> bool { try { for e in entries(d)? { let _ = content(d, e)? }; true } catch { Error.Broken => false } }
+
+test "no name leaves its folder" {
+    assert is_inside("a/b.dll") && is_inside("a..b")
+    for x in ["", "/a", "../a", "a/../../b", "a//b", "a/./b", "C:/a", "a\\b", "..", "a/.."] { assert !is_inside(x) }
+    assert !readable(bmsql.excel.zip([("../out.txt", "x")]))
+}

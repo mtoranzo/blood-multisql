@@ -69,13 +69,15 @@ pub struct Reader {
     priv most: u64
     priv answers: std.sync.Mutex<Vec<Answer>>
     priv quit_flag: std.sync.Atomic<bool>
+    /// Changes in progress on Oracle, which could wait forever for a lock.
+    priv waits: bmsql.runner.Waits
     priv lang: bmsql.lang.Lang
 }
 
 pub fn Reader.new(lang: bmsql.lang.Lang, threads: u64, most: u64) -> Reader {
     let lanes: Vec<std.sync.Mutex<Vec<bmsql.odbc.Active>>> = []
     for _ in 0..threads + 1 { lanes.push(std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])) }
-    Reader { queue: std.sync.Mutex.new(Queue { jobs: [] }), ready: std.sync.Semaphore.new(0), lanes: move lanes, most, answers: std.sync.Mutex.new<Vec<Answer>>([]), quit_flag: std.sync.Atomic.new(false), lang }
+    Reader { queue: std.sync.Mutex.new(Queue { jobs: [] }), ready: std.sync.Semaphore.new(0), lanes: move lanes, most, answers: std.sync.Mutex.new<Vec<Answer>>([]), quit_flag: std.sync.Atomic.new(false), waits: bmsql.runner.Waits.new(), lang }
 }
 
 pub fn Reader.ask(r: Reader, move j: Job) {
@@ -192,16 +194,17 @@ pub fn Queue.tended(mut q: Queue, tab: u64, move held: Option<Held>) -> Option<b
 }
 
 pub fn Reader.close(move r: Reader) {
-    let Reader { queue, lanes, answers, .. } = move r
+    let Reader { queue, lanes, answers, waits, .. } = move r
     let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move answers)
+    bmsql.runner.Waits.close(move waits)
     for l in move lanes { let _ = std.sync.Mutex.into_inner(move l) }
 }
 
 /// Reads until the program closes.
 pub fn serve(r: Reader) needs { bmsql.odbc.Api, std.tasks.Tasks } {
     let n = r.lanes.len() - 1
-    let _ = std.tasks.for_n_bounded(n + 2, n + 2) { i => { if i == n { mind(r, n) } else if i > n { watch(r) } else { work(r, i) }; true } }
+    let _ = std.tasks.for_n_bounded(n + 3, n + 3) { i => { if i == n { mind(r, n) } else if i == n + 1 { watch(r) } else if i > n { watch_locks(r, n) } else { work(r, i) }; true } }
     let left = r.queue.with { mut q => std.mem.take(mut q.held) }
     for h in left { h.conn.close() }
 }
@@ -218,6 +221,11 @@ priv fn watch(r: Reader) needs { bmsql.odbc.Api } {
         let _ = f.wait_timeout(100_000_000)
     }
     std.sync.WaitFlag.close(move f)
+}
+
+/// Cancels the changes of Oracle that wait too long for a lock. Without permission to see them, it says so in the messages of the tab.
+priv fn watch_locks(r: Reader, lane: u64) needs { bmsql.odbc.Api } {
+    r.waits.watch(r.lanes[lane], r.quit_flag, { job => for i in 0..r.lanes.len() { bmsql.odbc.cancel_job(r.lanes[i], job) } }) { w => r.tell(w.job, .Part(bmsql.querier.Part { piece: 0, ms: 0, messages: [bmsql.runner.unseen_text(r.lang)] })) }
 }
 
 /// Looks after the pending transactions, whatever the window and the queries are doing: it rolls them back when their time runs out and says if one was lost.
@@ -265,7 +273,7 @@ priv fn work(r: Reader, lane: u64) needs { bmsql.odbc.Api } {
                     let before: Option<bmsql.changer.Held> = .None
                     if old is .Some(h) { if h.conn_str == j.conn_str && h.writes { before = .Some(bmsql.changer.Held { conn: h.conn, open: h.open.clone() }) } else { h.conn.close() } }
                     let q = bmsql.changer.Asked { job: j.id, engine: j.engine, conn_str: j.conn_str.clone(), pieces: pieces.clone(), limit, manual, joins, wait_s, real }
-                    let (end, conn) = bmsql.changer.run(q, r.lanes[lane], before, r.lang, { move p => r.tell(j.id, .Part(move p)) }) { => r.is_dropped(j.id) }
+                    let (end, conn) = bmsql.changer.run(q, r.lanes[lane], r.waits, before, r.lang, { move p => r.tell(j.id, .Part(move p)) }) { => r.is_dropped(j.id) }
                     if conn is .Some(c) { kept = .Some(Held { tab, conn_str: j.conn_str.clone(), conn: c.conn, engine: j.engine, writes: true, open: c.open.clone(), seen: std.perf.now_ns() }) }
                     said = .Some(.Ended(end.clone()))
                 } else if j.what is .Estimate { pieces } {
@@ -293,7 +301,8 @@ priv fn work(r: Reader, lane: u64) needs { bmsql.odbc.Api } {
 priv fn read(r: Reader, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, j: Job) -> Found needs { bmsql.odbc.Api } {
     let until = std.perf.now_ns() + j.limit_s * 1_000_000_000
     try {
-        let c = bmsql.catalog.open(j.conn_str, j.engine, active, until, j.id)?
+        let much = j.engine == .Oracle && (j.what is .Names || j.what is .Contents)
+        let c = bmsql.catalog.open(if much { bmsql.odbc.in_bulk(j.conn_str) } else { j.conn_str.clone() }, j.engine, active, until, j.id)?
         defer c.close()
         match j.what {
             .Server => .Server(bmsql.catalog.server(c, j.engine, active)?)
@@ -306,5 +315,5 @@ priv fn read(r: Reader, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, j: Job) 
         }
     } catch { bmsql.odbc.Error.Sql { msg, state, code, .. } => .Failed(if bmsql.odbc.is_lock(state, code) {
         r.lang.tr("Another transaction has this locked. When it is committed or rolled back, refresh to read it.", "Otra transacción tiene esto bloqueado. Cuando se confirme o vuelva atrás, actualizá para leerlo.")
-    } else if std.perf.now_ns() >= until { let t = bmsql.runner.limit_text(j.limit_s, r.lang); r.lang.tr("It took more than $t and was canceled.", "Tardó más de $t y se canceló.") } else { bmsql.config.with_hint(r.lang.odbc(msg), j.conn_str, r.lang) }) }
+    } else if j.engine == .Oracle && j.what is .Sessions && (code == 942 || code == 1031) { bmsql.sessions.unseen(r.lang) } else if std.perf.now_ns() >= until { let t = bmsql.runner.limit_text(j.limit_s, r.lang); r.lang.tr("It took more than $t and was canceled.", "Tardó más de $t y se canceló.") } else { bmsql.config.with_hint(r.lang.odbc(msg), j.conn_str, r.lang) }) }
 }

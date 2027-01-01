@@ -205,7 +205,7 @@ priv fn book(all: Vec<Sheet>) -> Vec<u8> {
 }
 
 /// ZIP file with the given names and contents.
-fn zip(parts: Vec<(str, str)>) -> Vec<u8> {
+pub fn zip(parts: Vec<(str, str)>) -> Vec<u8> {
     let out: Vec<u8> = []
     let index: Vec<u8> = []
     for p in parts {

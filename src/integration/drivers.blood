@@ -1,0 +1,46 @@
+/// Downloads and checks the drivers for real, without installing any. It is worth running before publishing a version: the addresses can stop working.
+namespace bmsql.integration.drivers
+
+priv fn check(what: str, ok: bool) -> bool needs { std.sys.Stdio } { std.sys.Stdio.eprintln("  ${if ok { "ok " } else { "BAD " }}  $what"); ok }
+
+priv fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+priv fn run(folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs, bmsql.driver.Windows } {
+    let good = true
+    let x = bmsql.driver.Installer.new()
+    for m in bmsql.sql.ENGINES {
+        let .Some(k) = bmsql.driver.kit(m) else { continue }
+        let t0 = std.perf.now_ns()
+        let to = "$folder\\${m.name()}"
+        let r = x.fetch(1, k, to)
+        good = check("${m.name()}: downloaded and authentic (${bmsql.driver.code(r)}), ${(std.perf.now_ns() - t0) / 1_000_000} ms", r == .Installed) && good
+        if r == .Installed && k.signer.len() > 0 {
+            let path = "$to\\${k.files[0].name}"
+            good = check("${m.name()}: signed by ${k.signer}", bmsql.driver.Windows.signed_by(path, k.signer)) && good
+            good = check("${m.name()}: not signed by another", !bmsql.driver.Windows.signed_by(path, "Oracle Corporation")) && good
+        }
+        if r == .Installed && m == .Oracle {
+            let data: Vec<Vec<u8>> = []
+            for f in k.files { data.push(std.sys.Fs.read("$to\\${f.name}") catch { std.sys.IoError { .. } => [] }) }
+            let t1 = std.perf.now_ns()
+            let out = "$to\\extracted"
+            let _ = try std.sys.Fs.make_dir_all(out)
+            let filled = bmsql.driver.fill_oracle(data, out)
+            good = check("${m.name()}: extracted, ${(std.perf.now_ns() - t1) / 1_000_000} ms", filled == .Installed) && good
+            for n in ["odbc_install.exe", "sqora32.dll", "oci.dll", "oraociei.dll"] { good = check("${m.name()}: has $n", has("$out\\$n")) && good }
+        }
+        let _ = try std.sys.Fs.remove_tree(to)
+    }
+    bmsql.driver.Installer.close(move x)
+    good
+}
+
+/// The folder is deleted at the end.
+pub fn main() -> u8 {
+    provide { std.sys.Host, bmsql.odbc.Api, bmsql.driver.Api, bmsql.driver.Windows.Live } {
+        let folder = "${bmsql.driver.temporary()}\\BloodMultiSQL-drivers-${std.perf.now_ns()}"
+        let good = run(folder)
+        let _ = try std.sys.Fs.remove_tree(folder)
+        if good { 0u8 } else { 1u8 }
+    }
+}

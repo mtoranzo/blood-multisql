@@ -38,12 +38,13 @@ It is written in [BLOOD](https://blood.so) 0.0.28, a language in pre-alpha stage
 - **Retry** only on the databases left unchanged, after an error.
 - **Instant results** per database, status per script, comparison with the validation and report (HTML, PDF or text). Export to Excel, CSV or text.
 - **Differences**: points out the databases that returned something different from the rest, row by row.
-- **Compare structures** of any two databases, or of several with one: which tables, views, procedures, functions and triggers each database lacks, has in excess or has differently, with the SQL of both side by side.
+- **Compare structures** of any two databases, or of several with one: which tables, views, procedures, functions and triggers each database lacks, has in excess or has differently, with the SQL of both side by side. In Oracle, also packages, types, sequences and synonyms.
 - **Completion** in both editors: tables, columns and whole joins by foreign key, with their alias and condition. It doesn't ask the server while you type.
 - **History and snippets**: every query you ran, with its database and result, and pieces of SQL to use again.
 - **Time limit** per script, and a Windows notification when a long run ends.
 - **Projects** (`.bmsql`) with the scripts, the databases and the options, without passwords.
 - **Run history**. It doesn't repeat a script that was already run on a database, unless you ask for it.
+- **Installing the drivers** of SQL Server, PostgreSQL and Oracle, if they are missing: it downloads them from their maker's site, only when you ask for it, and checks that they are the published ones.
 - **English and Spanish**: it follows the display language of Windows. Spanish on a Windows in Spanish, English on any other.
 
 ## Status
@@ -53,21 +54,25 @@ It is written in [BLOOD](https://blood.so) 0.0.28, a language in pre-alpha stage
 | SQL Server | Tested with SQL Server 2022 using a user name and password. Windows authentication and versions before 2016 haven't been tested. |
 | PostgreSQL | Tested with PostgreSQL 16. |
 | MySQL | Written, but not tested against a real server. It only accepts scripts that change data, because MySQL can't roll back schema changes. |
+| Oracle | Tested with Oracle Database 26ai Free using a user name and password. Each schema counts as a database. It only accepts scripts that change data, because Oracle can't roll back changes to the structure. Versions before 26ai, clusters and other ways of connecting haven't been tested. The guide has [what it needs](docs/guide.md#connecting-to-oracle). |
+
+Installing a driver has been tested up to the download and its checks. The last step, with the administrator permission of Windows on a PC without drivers, hasn't.
 
 This is a new project: try it on test databases before using it in production, and read the [limits](docs/guide.md#limits).
 
 ## Performance
 
-| What | SQL Server | PostgreSQL |
-| --- | ---: | ---: |
-| Run a script of 4 statements on 1 database | 0.06 s | 0.06 s |
-| On 30 databases, one by one | 1.12 s | 1.68 s |
-| On 30 databases, 6 at once | 0.47 s | 0.52 s |
-| Query 50,000 rows | 0.17 s | 0.42 s |
+| What | SQL Server | PostgreSQL | Oracle |
+| --- | ---: | ---: | ---: |
+| Run a script of 4 statements on 1 database | 0.07 s | 0.07 s | 0.33 s |
+| On 30 databases, one by one | 1.17 s | 1.50 s | not measured |
+| On 30 databases, 6 at once | 0.47 s | 0.55 s | not measured |
+| Query 50,000 rows | 0.26 s | 0.59 s | 1.38 s |
+| Read and compare two databases of 3,000 objects | 1.30 s | 1.97 s | 4.65 s |
 
-It opens in 0.22 s and is a single file of 5 MB. It uses 156 MB of memory when it has just been opened, 191 MB at the peak of that run, and 207 MB with 50,000 rows on screen. After closing them, 193 MB remain.
+It opens in 0.30 s and is a single file of 5.5 MB. It uses 163 MB of memory when it has just been opened, 195 MB at the peak of running on 30 databases of SQL Server, and 209 MB with 50,000 rows on screen. After closing them, 194 MB remain. Comparing those two databases reaches 233 MB on SQL Server and 315 MB on Oracle.
 
-Medians measured on 2026-12-30 with an AMD Ryzen 7 7445HS, 64 GB and an NVMe disk, on Windows 11. The databases were small and in containers on the same PC, so there is no network delay: with real servers it takes longer. The [guide](docs/guide.md#performance) has all the numbers and how to repeat them.
+Medians measured on 2027-01-01 with version 0.6.0 and an AMD Ryzen 7 7445HS, 64 GB and an NVMe disk, on Windows 11. The databases had little data and were in containers on the same PC, so there is no network delay: with real servers it takes longer. The [guide](docs/guide.md#performance) has all the numbers and how to repeat them.
 
 ## Install
 
@@ -75,7 +80,7 @@ Download `BloodMultiSQL-Setup.exe` from the [latest release](https://github.com/
 
 The installer isn't digitally signed, so Windows may show "Windows protected your PC". Each release includes the SHA-256 of its files so that you can check the download.
 
-You also need the ODBC driver of each engine you use: [ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) or [psqlODBC](https://odbc.postgresql.org/).
+Each engine needs its ODBC driver. If the one of SQL Server, PostgreSQL or Oracle is missing on the PC, the application offers to download it from its maker and install it, with administrator permission. You can also install it yourself: [ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) or [psqlODBC](https://github.com/postgresql-interfaces/psqlodbc/releases). The [guide](docs/guide.md#drivers) explains it.
 
 ## Build
 

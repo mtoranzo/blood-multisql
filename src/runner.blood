@@ -25,7 +25,8 @@ pub enum Event {
     /// `script` and `line` locate an error in the editor; `NONE` if it belongs to no script.
     Message { pub db: u64, pub kind: MessageKind, pub script: u64, pub line: u64, pub text: str }
     Step { pub db: u64, pub script: u64, pub step: Step, pub affected: i64 }
-    Facts { pub db: u64, pub version: str, pub mb: u64, pub backup: str, pub permissions: str }
+    /// `kb` is none if the user can't see the size.
+    Facts { pub db: u64, pub version: str, pub kb: Option<u64>, pub backup: str, pub permissions: str }
     /// In All mode, the rows don't match the validation. Waits for `Channel.answer`.
     Question
     Table { pub db: u64, pub script: u64, pub table: bmsql.odbc.Table }
@@ -39,6 +40,7 @@ pub struct Channel {
     pub lang: bmsql.lang.Lang
     pub events: std.sync.Mutex<Vec<Event>>
     pub active: std.sync.Mutex<Vec<bmsql.odbc.Active>>
+    priv waits: Waits
     pub cancel_flag: std.sync.Atomic<bool>
     pub abort: std.sync.Atomic<bool>
     pub different: std.sync.Atomic<bool>
@@ -51,6 +53,7 @@ pub fn Channel.new(lang: bmsql.lang.Lang) -> Channel {
         lang
         events: std.sync.Mutex.new<Vec<Event>>([])
         active: std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+        waits: Waits.new()
         cancel_flag: std.sync.Atomic.new(false)
         abort: std.sync.Atomic.new(false)
         different: std.sync.Atomic.new(false)
@@ -59,9 +62,10 @@ pub fn Channel.new(lang: bmsql.lang.Lang) -> Channel {
 }
 
 pub fn Channel.close(move c: Channel) {
-    let Channel { events, active, .. } = move c
+    let Channel { events, active, waits, .. } = move c
     let _ = std.sync.Mutex.into_inner(move events)
     let _ = std.sync.Mutex.into_inner(move active)
+    Waits.close(move waits)
 }
 
 priv fn Channel.emit(c: Channel, move e: Event) { c.events.with { mut v => v.push(move e) } }
@@ -70,7 +74,7 @@ pub fn Channel.drain(c: Channel) -> Vec<Event> { c.events.with { mut v => std.me
 
 priv fn Channel.state(c: Channel, db: u64, phase: Phase, details: str) { c.emit(.State { db, phase, details: details.clone() }) }
 
-priv fn Channel.say(c: Channel, db: u64, kind: MessageKind, text: str) { c.emit(.Message { db, kind, script: NONE, line: 0, text: text.clone() }) }
+fn Channel.say(c: Channel, db: u64, kind: MessageKind, text: str) { c.emit(.Message { db, kind, script: NONE, line: 0, text: text.clone() }) }
 
 pub fn Channel.answer(c: Channel, confirm: bool) { c.answer_value.store(if confirm { 1 } else { 2 }, .SeqCst) }
 
@@ -111,6 +115,11 @@ priv fn with_script(e: bmsql.odbc.Error, name: str, line: u64, lang: bmsql.lang.
     }
 }
 
+/// The line of an error of Oracle, which the driver doesn't give, and the reason if it was canceled because of a lock.
+priv fn located(e: bmsql.odbc.Error, sql: str, locked: bool, lang: bmsql.lang.Lang) -> bmsql.odbc.Error {
+    match e { .Sql { msg, denied, state, code, .. } => .Sql { msg: if locked { locked_text(lang) } else { msg.clone() }, line: bmsql.sql.oracle_line(sql, msg), denied, state: state.clone(), code } }
+}
+
 /// Opens the transaction with the lock limits: someone else's lock fails after 30 s instead of hanging the run.
 /// Returns the query that identifies the transaction, to find out whether a script closed it on its own.
 priv fn open(c: Channel, m: bmsql.sql.Engine, conn: bmsql.odbc.Conn) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
@@ -128,6 +137,7 @@ priv fn open(c: Channel, m: bmsql.sql.Engine, conn: bmsql.odbc.Conn) -> str need
         }
         .Postgres => { let _ = conn.run("SET lock_timeout = '30s'", c.active)?; M_POSTGRES.clone() }
         .MySql => { let _ = conn.run("SAVEPOINT bmsql_mark", c.active)?; M_MYSQL.clone() }
+        .Oracle => open_oracle(conn, c.active)?
     }
 }
 
@@ -142,11 +152,12 @@ priv fn insist(c: Channel, conn: bmsql.odbc.Conn, sql: str) -> str needs { bmsql
 
 /// Tells whether a script committed the transaction on its own. In SQL Server, the temporary table is born inside the transaction:
 /// it survives a COMMIT and disappears with a ROLLBACK. Postgres doesn't allow closing the transaction from inside.
-/// In MySQL only a routine can do it, and there is no way to know which of the two it did.
+/// In MySQL only a routine can do it, and there is no way to know which of the two it did. Neither is there in Oracle, where a hidden change of structure commits too.
 priv fn committed_itself(c: Channel, d: Target, conn: bmsql.odbc.Conn, query: str, initial: str, sql: str) -> bool needs { bmsql.odbc.Api } {
     match d.engine {
         .Postgres => false
         .MySql => bmsql.sql.calls_routines(sql, .MySql) && insist(c, conn, query) != initial
+        .Oracle => { let now = insist(c, conn, query); now.len() > 0 && now != initial }
         .SqlServer => {
             let now = insist(c, conn, query)
             if now.len() == 0 || now == initial { return false }
@@ -172,6 +183,8 @@ priv fn watch(c: Channel, finished: std.sync.Atomic<bool>) needs { bmsql.odbc.Ap
 priv fn run_scripts(c: Channel, p: Request, d: Target, conn: bmsql.odbc.Conn) -> u64 needs { bmsql.odbc.Api } fails { Failure } {
     let query = open(c, d.engine, conn) catch { e => fail Failure.Sql { msg: reason(e), script: NONE, line: 0 } }
     let initial = conn.scalar(query, c.active) catch { e => fail Failure.Sql { msg: reason(e), script: NONE, line: 0 } }
+    let oracle = d.engine == .Oracle
+    let session = if oracle { conn.scalar(ORACLE_SESSION, c.active) catch { e => fail Failure.Sql { msg: reason(e), script: NONE, line: 0 } } } else { "" }
     let ran: u64 = 0
     for gi in 0..p.scripts.len() {
         let g = p.scripts[gi].clone()
@@ -190,19 +203,27 @@ priv fn run_scripts(c: Channel, p: Request, d: Target, conn: bmsql.odbc.Conn) ->
         let tables: u64 = 0
         // Only the script has a time limit: the queries that check the transaction must always finish.
         let timed = conn
+        timed.job = d.db + 1
+        // The blocks of Oracle don't say how many rows they changed.
+        let silent = false
         if p.limit_s > 0 { timed.until = std.perf.now_ns() + p.limit_s * 1_000_000_000 }
         for l in bmsql.sql.batches(g.sql, d.engine) {
             for _ in 0..l.times {
                 if c.should_stop() { fail Failure.Cut }
                 let late = c.lang.tr("${g.name}: it exceeded the time limit of ${limit_text(p.limit_s, c.lang)} per script", "${g.name}: superó el tiempo máximo de ${limit_text(p.limit_s, c.lang)} por script")
                 if timed.until != 0 && std.perf.now_ns() >= timed.until { fail Failure.Sql { msg: late, script: gi, line: l.line } }
+                if oracle { c.waits.enter(Wait { job: timed.job, db: d.db, conn_str: d.conn_str.clone(), session: session.clone(), since: std.perf.now_ns() }) }
                 let s = timed.run(l.sql, c.active) catch { e => {
+                    let locked = oracle && c.waits.leave(timed.job)
+                    if oracle { for m in said(conn, c.active) { c.emit(.Message { db: d.db, kind: .Output, script: gi, line: 0, text: m.clone() }) }; e = located(e, l.sql, locked, c.lang) }
                     let (msg, line) = with_script(e, g.name, l.line, c.lang)
                     if timed.until != 0 && std.perf.now_ns() >= timed.until { msg = late; line = l.line }
                     if committed_itself(c, d, conn, query, initial, l.sql) { fail Failure.Closed { msg, script: gi, line } }
                     fail Failure.Sql { msg, script: gi, line }
                 } }
-                affected += s.affected
+                if oracle { let _ = c.waits.leave(timed.job) }
+                let block = oracle && bmsql.sql.is_block(l.sql)
+                if block { silent = true; s.messages.append_move(said(conn, c.active)) } else { affected += s.affected }
                 for m in s.messages { c.emit(.Message { db: d.db, kind: .Output, script: gi, line: 0, text: m.clone() }) }
                 for t in s.tables { tables += 1; rows += t.rows.len(); c.emit(.Table { db: d.db, script: gi, table: t.clone() }) }
                 let closed = c.lang.tr("${g.name}, line ${l.line}: the batch closed the transaction", "${g.name}, línea ${l.line}: el lote cerró la transacción")
@@ -219,8 +240,9 @@ priv fn run_scripts(c: Channel, p: Request, d: Target, conn: bmsql.odbc.Conn) ->
         }
         c.emit(.Step { db: d.db, script: gi, step: .Good, affected })
         if p.mode != .Validate && gi < d.previous.len() { if d.previous[gi] >= 0 && d.previous[gi] != affected { c.different.store(true, .SeqCst) } }
-        let what = if affected > 0 || (tables == 0 && bmsql.sql.changes_rows(g.sql, d.engine)) { "$affected ${if affected == 1 { c.lang.tr("row affected", "fila afectada") } else { c.lang.tr("rows affected", "filas afectadas") }}" }
+        let what = if affected > 0 || (tables == 0 && !silent && bmsql.sql.changes_rows(g.sql, d.engine)) { "$affected ${if affected == 1 { c.lang.tr("row affected", "fila afectada") } else { c.lang.tr("rows affected", "filas afectadas") }}" }
             else if tables > 0 { "$rows ${if rows == 1 { c.lang.tr("row", "fila") } else { c.lang.tr("rows", "filas") }}" } else { c.lang.tr("command completed", "comando completado") }
+        if silent { what = c.lang.tr("$what. Oracle doesn't say how many rows the PL/SQL blocks changed", "$what. Oracle no dice cuántas filas cambiaron los bloques PL/SQL") }
         c.emit(.Message { db: d.db, kind: .Info, script: gi, line: 0, text: "${g.name}: $what" })
     }
     ran
@@ -281,19 +303,21 @@ pub fn ago(hours: str, lang: bmsql.lang.Lang) -> str {
 }
 
 /// What an engine answers as its version, as people call it.
-pub fn version_name(m: bmsql.sql.Engine, v: str) -> str { match m { .SqlServer => version_sql(v), .Postgres => "PostgreSQL $v", .MySql => "MySQL $v" } }
+pub fn version_name(m: bmsql.sql.Engine, v: str) -> str { match m { .SqlServer => version_sql(v), .Postgres => "PostgreSQL $v", .MySql => "MySQL $v", .Oracle => "Oracle $v" } }
 
 /// Asks for: version, size in MB, whether the structure and the data can be changed, and whether it only allows reading.
 pub fn facts_sql(m: bmsql.sql.Engine) -> str {
     match m {
-        .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')), (SELECT SUM(CONVERT(bigint, size)) / 128 FROM sys.database_files), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UPDATE'), CASE WHEN DATABASEPROPERTYEX(DB_NAME(), 'Updateability') = 'READ_ONLY' THEN 1 ELSE 0 END"
-        .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1), pg_database_size(current_database()) / 1048576, CASE WHEN has_schema_privilege(coalesce(current_schema(), 'public'), 'CREATE') THEN 1 ELSE 0 END, 1, CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END"
-        .MySql => "SELECT VERSION(), (SELECT CAST(COALESCE(SUM(data_length + index_length), 0) / 1048576 AS UNSIGNED) FROM information_schema.tables WHERE table_schema = DATABASE()), 1, 1, @@read_only"
+        .SqlServer => "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')), (SELECT SUM(CONVERT(bigint, size)) * 8 FROM sys.database_files), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UPDATE'), CASE WHEN DATABASEPROPERTYEX(DB_NAME(), 'Updateability') = 'READ_ONLY' THEN 1 ELSE 0 END"
+        .Postgres => "SELECT split_part(current_setting('server_version'), ' ', 1), pg_database_size(current_database()) / 1024, CASE WHEN has_schema_privilege(coalesce(current_schema(), 'public'), 'CREATE') THEN 1 ELSE 0 END, 1, CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END"
+        .MySql => "SELECT VERSION(), (SELECT CAST(COALESCE(SUM(data_length + index_length), 0) / 1024 AS UNSIGNED) FROM information_schema.tables WHERE table_schema = DATABASE()), 1, 1, @@read_only"
+        // Its size goes apart, because it needs another permission. Without `UPDATE ANY TABLE`, what is allowed in someone else's schema depends on each table.
+        .Oracle => "SELECT ($ORACLE_VERSION), NULL, 0, CASE WHEN SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') = SYS_CONTEXT('USERENV', 'SESSION_USER') OR EXISTS (SELECT 1 FROM session_privs WHERE privilege = 'UPDATE ANY TABLE') THEN 1 ELSE 0 END, CASE WHEN SYS_CONTEXT('USERENV', 'DATABASE_ROLE') IN ('PRIMARY', 'SNAPSHOT STANDBY') THEN 0 ELSE 1 END FROM dual"
     }
 }
 
 /// The permissions in the answer to `facts_sql`.
-pub fn permissions_code(m: bmsql.sql.Engine, f: Vec<str>) -> str { if f[4] == "1" { "read" } else if m == .MySql { "unknown" } else if f[2] == "1" { "schema" } else if f[3] == "1" { "write" } else { "read" } }
+pub fn permissions_code(m: bmsql.sql.Engine, f: Vec<str>) -> str { if f[4] == "1" { "read" } else if m == .MySql || (m == .Oracle && f[3] != "1") { "unknown" } else if f[2] == "1" { "schema" } else if f[3] == "1" { "write" } else { "read" } }
 
 priv fn version_sql(v: str) -> str {
     let cut = v.find(".") ?? v.len()
@@ -312,14 +336,14 @@ priv fn check(c: Channel, d: Target) -> bool needs { bmsql.odbc.Api } {
         let f = s.tables[0].rows[0].clone()
         let version = version_name(d.engine, f[0])
         let permissions = permissions_code(d.engine, f)
-        let backup = c.lang.tr("not reported by the engine", "no lo informa el motor")
+        let backup = c.lang.tr("not available", "no disponible")
         // Without permission on msdb it's unknown, and that is no reason to stop.
         if d.engine == .SqlServer { backup = try { ago(conn.scalar("SELECT DATEDIFF(hour, MAX(backup_finish_date), GETDATE()) FROM msdb.dbo.backupset WHERE database_name = DB_NAME() AND type = 'D'", c.active)?, c.lang) } catch { bmsql.odbc.Error.Sql { .. } => c.lang.tr("no permission to see it", "sin permiso para verlo") } }
         if d.engine == .MySql {
             let n = conn.scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND engine <> 'InnoDB'", c.active)?
             if n != "0" { fail bmsql.odbc.Error.Sql { msg: c.lang.tr("It has $n tables that aren't InnoDB and can't be rolled back.", "Tiene $n tablas que no son InnoDB y no pueden volver atrás."), line: 0, denied: false, state: "", code: 0 } }
         }
-        c.emit(.Facts { db: d.db, version, mb: number(f[1]), backup, permissions })
+        c.emit(.Facts { db: d.db, version, kb: if d.engine == .Oracle { oracle_size(c, conn) } else { .Some(number(f[1])) }, backup, permissions })
         c.state(d.db, .Connected, "")
         true
     } catch { bmsql.odbc.Error.Sql { msg, .. } => {
@@ -356,12 +380,16 @@ priv fn roll_back(c: Channel, mode: Mode, db: u64, conn: bmsql.odbc.Conn, res: O
 
 /// Runs a complete request and reports the end with `Event.Finished`.
 pub fn run(c: Channel, p: Request) needs { bmsql.odbc.Api, std.tasks.Tasks } {
-    if p.limit_s == 0 { carry_out(c, p); return }
+    let oracle = false
+    for d in p.targets { if d.engine == .Oracle { oracle = true } }
+    if p.limit_s == 0 && !oracle { carry_out(c, p); return }
     let finished = std.sync.Atomic.new(false)
     scope {
         let t = fork { watch(c, finished) }
+        let u = fork { if oracle { c.waits.watch(c.active, finished, { job => bmsql.odbc.cancel_job(c.active, job) }) { w => c.say(w.db, .Info, unseen_text(c.lang)) } } }
         carry_out(c, p)
         finished.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move u)
         std.tasks.Task.join_ok(move t)
     }
 }
@@ -395,9 +423,10 @@ priv fn carry_out(c: Channel, p: Request) needs { bmsql.odbc.Api, std.tasks.Task
         }
         // Last check with everything pending: shrinks the window in which a crash would leave databases different.
         if go_on {
-            for a in opened {
+            for i in 0..opened.len() {
+                let a = opened[i]
                 if a.conn is .Some(conn) {
-                    let _ = conn.scalar("SELECT 1", c.active) catch { bmsql.odbc.Error.Sql { msg, .. } => {
+                    let _ = conn.scalar(if p.targets[i].engine == .Oracle { "SELECT 1 FROM dual" } else { "SELECT 1" }, c.active) catch { bmsql.odbc.Error.Sql { msg, .. } => {
                         go_on = false
                         if !c.should_stop() {
                             c.say(a.db, .Error, c.lang.tr("The connection was lost before committing: $msg", "Se perdió la conexión antes de confirmar: $msg"))

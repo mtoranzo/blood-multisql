@@ -1,0 +1,164 @@
+namespace bmsql.driver
+
+/// Windows for the tests: the folders are ordinary ones, nothing is run and nothing is downloaded. The checksum is real.
+/// `run` is how the programs end, `signed` whether the files have their signature, `driver` whether it is there afterwards and `web` what each address has.
+layer Windows.Test(run: i64, signed: bool, driver: bool, web: Vec<(str, str)>): Windows needs { std.sys.Fs } {
+    fn open(url: str) -> (u64, i32) { for i in 0..web.len() { if web[i].0 == url { return (i + 1, 200) } }; (0u64, if url.contains("gone") { 404 } else { 0 }) }
+    fn read(download: u64, mut out: Vec<u8>) -> i64 { let d = std.bytes.of_str(web[download - 1].1); for i in 0..d.len() { out[i] = d[i] }; d.len().to_i64() }
+    fn close(download: u64) {}
+    fn sha256(data: Vec<u8>) -> str { sum(data) }
+    fn signed_by(path: str, who: str) -> bool { signed && who == "Microsoft Corporation" }
+    fn elevate(engine: i32, folder: str) -> (i32, u64) { (if driver { 1 } else { 0 }, 1u64) }
+    fn wait(process: u64) -> i64 { run }
+    fn private_folder(path: str, open: bool) -> (i32, u64) { if has(path) { return (0, 0u64) }; let _ = try std.sys.Fs.make_dir_all(path); (1, 1u64) }
+    fn release(held: u64) {}
+    fn run(program: str, line: str, folder: str) -> i64 { let _ = try std.sys.Fs.write("C:\\ran.txt", std.bytes.of_str("$program|$line|$folder")); run }
+    fn installer() -> str { "C:\\Windows\\System32\\msiexec.exe" }
+    fn has_driver(name: str) -> bool { driver && name == "Oracle in instantclient_23_26" }
+}
+
+fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+fn ran() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("C:\\ran.txt") catch { _ => "" } }
+
+fn sum(d: [u8]) -> str { hex(std.crypto.sha256(d)) }
+
+fn file(name: str, url: str, data: Vec<u8>) -> File { File { name: name.clone(), url: url.clone(), size: data.len(), sha256: sum(data) } }
+
+fn put(path: str, data: Vec<u8>) needs { std.sys.Fs } { let _ = try std.sys.Fs.make_dir_all("C:\\t"); let _ = try std.sys.Fs.write("C:\\t\\$path", data) }
+
+fn oracle() -> (Kit, Vec<u8>, Vec<u8>) {
+    let a = bmsql.excel.zip([("META-INF/MANIFEST.MF", "m"), ("instantclient_23_26/oci.dll", "oci"), ("instantclient_23_26/vc14/a.dll", "a")])
+    let b = bmsql.excel.zip([("META-INF/MANIFEST.MF", "m"), ("instantclient_23_26/odbc_install.exe", "exe")])
+    (Kit { engine: .Oracle, site: "", files: [file("a.zip", "", a), file("b.zip", "", b)] }, a, b)
+}
+
+const PLACE: str = "C:\\P\\Oracle\\instantclient_23_26"
+
+test "the sources are complete, and only for the engines that are installed" {
+    for m in bmsql.sql.ENGINES {
+        assert page(m).starts_with("https://") && steps(m, true, .En).len() >= 2
+        let .Some(k) = kit(m) else { assert m == .MySql; continue }
+        assert k.engine == m && (k.license.len() == 0 || k.license.starts_with("https://"))
+        for f in k.files { assert f.url.starts_with("https://") && f.sha256.len() == 64 && f.sha256 == std.text.lower(f.sha256) && f.size > 0 && f.name.len() > 0 }
+    }
+    assert kit(.SqlServer) is .Some(k) && k.signer == "Microsoft Corporation"
+    assert steps(.Oracle, false, .En).len() == steps(.Oracle, true, .En).len() + 1
+}
+
+test "Oracle: both files go in the same folder, and only what belongs there" {
+    provide { std.sys.MemFs, Windows.Test(0, false, true, []) } {
+        let (k, a, b) = oracle()
+        put("a.zip", a)
+        put("b.zip", b)
+        assert install(k, "C:\\t", "C:\\P") == .Installed
+        assert std.sys.Fs.read_text("$PLACE\\oci.dll")? == "oci" && has("$PLACE\\vc14\\a.dll") && !has("C:\\P\\Oracle\\META-INF") && !has("$PLACE\\META-INF")
+        assert ran() == "$PLACE\\odbc_install.exe|odbc_install.exe|$PLACE"
+    }
+}
+
+test "Oracle: a folder that was already there isn't touched" {
+    provide { std.sys.MemFs, Windows.Test(0, false, true, []) } {
+        let (k, a, b) = oracle()
+        put("a.zip", a)
+        put("b.zip", b)
+        std.sys.Fs.make_dir_all(PLACE)?
+        std.sys.Fs.write("$PLACE\\oci.dll", std.bytes.of_str("mine"))?
+        assert install(k, "C:\\t", "C:\\P") == .Exists
+        assert std.sys.Fs.read_text("$PLACE\\oci.dll")? == "mine" && !has("$PLACE\\odbc_install.exe") && ran() == ""
+    }
+}
+
+test "Oracle: if Windows doesn't have the driver at the end, nothing is left" {
+    provide { std.sys.MemFs, Windows.Test(0, false, false, []) } {
+        let (k, a, b) = oracle()
+        put("a.zip", a)
+        put("b.zip", b)
+        assert install(k, "C:\\t", "C:\\P") == .Failed && !has(PLACE)
+    }
+}
+
+test "a file that isn't the expected one is never used" {
+    provide { std.sys.MemFs, Windows.Test(0, true, true, []) } {
+        let (k, a, b) = oracle()
+        put("a.zip", a)
+        // It is missing, it is cut, it has a changed byte and it is the other one.
+        assert install(k, "C:\\t", "C:\\P") == .Altered
+        let cut = b.clone()
+        cut.truncate(b.len() - 1)
+        put("b.zip", cut)
+        assert install(k, "C:\\t", "C:\\P") == .Altered
+        let changed = b.clone()
+        changed[50] = changed[50] ^ 1u8
+        put("b.zip", changed)
+        assert install(k, "C:\\t", "C:\\P") == .Altered
+        put("b.zip", a)
+        assert install(k, "C:\\t", "C:\\P") == .Altered
+        assert ran() == "" && !has("C:\\P")
+    }
+}
+
+test "a package runs from a folder of its own, which is deleted" {
+    let data = std.bytes.of_str("msi")
+    let k = Kit { engine: .SqlServer, site: "", signer: "Microsoft Corporation", files: [file("m.msi", "", data)] }
+    provide { std.sys.MemFs, Windows.Test(3010, true, true, []) } {
+        put("m.msi", data)
+        std.sys.Fs.make_dir_all("C:\\P\\BloodMultiSQL-driver-1")?
+        assert install(k, "C:\\t", "C:\\P") == .Installed
+        assert ran() == "C:\\Windows\\System32\\msiexec.exe|msiexec.exe /i \"C:\\P\\BloodMultiSQL-driver-2\\m.msi\" /qn /norestart IACCEPTMSODBCSQLLICENSETERMS=YES|C:\\P\\BloodMultiSQL-driver-2"
+        assert !has("C:\\P\\BloodMultiSQL-driver-2") && has("C:\\P\\BloodMultiSQL-driver-1")
+    }
+    // The checksum matches, but it isn't signed by whoever should.
+    provide { std.sys.MemFs, Windows.Test(0, false, true, []) } {
+        put("m.msi", data)
+        assert install(k, "C:\\t", "C:\\P") == .Altered && ran() == "" && !has("C:\\P\\BloodMultiSQL-driver-1")
+    }
+    provide { std.sys.MemFs, Windows.Test(1618, true, true, []) } { put("m.msi", data); assert install(k, "C:\\t", "C:\\P") == .Busy }
+    provide { std.sys.MemFs, Windows.Test(1603, true, true, []) } { put("m.msi", data); assert install(k, "C:\\t", "C:\\P") == .Failed }
+}
+
+test "how it ended survives the way between the two processes" {
+    for x in [Outcome.Installed, .Altered, .Unsaved, .Exists, .Busy, .Forbidden, .Failed] { assert outcome(code(x).to_i64()) == x }
+    // A process that ends badly on its own never says that it is installed.
+    for n in [-1i64, 1, 2, 101, 0xC0000005] { assert outcome(n) == .Failed }
+}
+
+test "what is downloaded is checked before it is saved, and the folder is always deleted" {
+    let data = std.bytes.of_str("msi")
+    let good = Kit { engine: .Postgres, site: "", files: [file("m.msi", "https://here", data)] }
+    provide { std.sys.MemFs, Windows.Test(0, true, true, [("https://here", "msi"), ("https://other", "MSI"), ("https://long", "msi and more")]) } {
+        let x = Installer.new()
+        assert x.fetch(1, good, "C:\\d") == .Installed && has("C:\\d\\m.msi")
+        assert x.obtain(2, good, "C:\\d") == .Installed && !has("C:\\d") && x.progress().step == .Installing
+        for (url, expected) in [("https://other", Outcome.Altered), ("https://long", .Altered), ("https://gone", .Gone), ("https://off", .Offline)] {
+            let k = good.clone()
+            k.files[0].url = url.clone()
+            assert x.obtain(3, k, "C:\\d") == expected && !has("C:\\d")
+        }
+        x.cancel(4)
+        assert x.obtain(4, good, "C:\\d") == .Canceled && !has("C:\\d") && x.obtain(5, good, "C:\\d") == .Installed
+        Installer.close(move x)
+    }
+    provide { std.sys.MemFs, Windows.Test(0, true, false, [("https://here", "msi")]) } {
+        let x = Installer.new()
+        assert x.obtain(1, good, "C:\\d") == .Refused && !has("C:\\d")
+        Installer.close(move x)
+    }
+}
+
+test "Windows gives the checksum, and a folder that nobody replaces while it is used" {
+    provide { std.sys.Host, bmsql.odbc.Api, Api, Windows.Live } {
+        assert Windows.sha256(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let t = std.r#test.TempDir.with_prefix("bmsql ñ")?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a")?
+        let (made, held) = Windows.private_folder(path, true)
+        assert made == 1 && Windows.private_folder(path, true).0 == 0 && Windows.private_folder(t.join("b\\c")?, true).0 == -1
+        let moved = try { std.sys.Fs.rename(path, t.join("z")?)?; true } catch { std.sys.IoError { .. } => false }
+        Windows.release(held)
+        let _ = try std.sys.Fs.remove_tree(path)
+        assert !moved && !has(path)
+        // Not signed, and not a file.
+        std.sys.Fs.write(t.join("x.msi")?, std.bytes.of_str("x"))?
+        assert !Windows.signed_by(t.join("x.msi")?, "Microsoft Corporation") && !Windows.signed_by(t.join("no.msi")?, "Microsoft Corporation")
+    }
+}

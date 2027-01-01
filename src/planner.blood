@@ -12,8 +12,8 @@ priv enum Off { NotOn }
 
 pub fn too_large(lang: bmsql.lang.Lang) -> str { lang.tr("The plan is too large to be shown.", "El plan es demasiado grande para mostrarlo.") }
 
-/// Whether a result is the plan that was asked for, and not one of the query.
-pub fn is_plan(t: bmsql.odbc.Table, engine: bmsql.sql.Engine) -> bool { t.columns.len() == 1 && t.rows.len() > 0 && t.columns[0] == (if engine == .SqlServer { "Microsoft SQL Server 2005 XML Showplan" } else { "QUERY PLAN" }) }
+/// Whether a result is the plan that was asked for, and not one of the query. Oracle never gives it by itself.
+pub fn is_plan(t: bmsql.odbc.Table, engine: bmsql.sql.Engine) -> bool { engine != .Oracle && t.columns.len() == 1 && t.rows.len() > 0 && t.columns[0] == (if engine == .SqlServer { "Microsoft SQL Server 2005 XML Showplan" } else { "QUERY PLAN" }) }
 
 /// Reads the plan of a statement that ran.
 pub fn measured(t: bmsql.odbc.Table, engine: bmsql.sql.Engine, p: bmsql.sql.Piece, lang: bmsql.lang.Lang) -> Vec<bmsql.plan.Plan> {
@@ -26,6 +26,95 @@ pub fn explained(msg: str, lang: bmsql.lang.Lang) -> str {
     if msg.contains("SHOWPLAN") { lang.tr("Your user can't see plans in this database: it needs the SHOWPLAN permission.", "Tu usuario no puede ver planes en esta base: necesita el permiso SHOWPLAN.") } else { lang.odbc(msg) }
 }
 
+// ---- Oracle
+
+/// Steps of a plan, in the order of the server. The names in it can have any letter except these two that separate them.
+/// `last_starts` and `last_output_rows` are only of a query that ran. The table of an index isn't in the plan.
+fn oracle_steps(from: str, real: bool) -> str {
+    let measured = if real { "p.last_starts, p.last_output_rows" } else { "NULL, NULL" }
+    "SELECT p.id, p.parent_id, p.operation, p.options, p.object_owner, p.object_name, CASE WHEN p.operation LIKE '%INDEX%' THEN (SELECT MAX(i.table_name) FROM all_indexes i WHERE i.owner = p.object_owner AND i.index_name = p.object_name) END, p.cardinality, p.cost, $measured, p.other_xml FROM $from ORDER BY p.id"
+}
+
+/// The rows of a plan as `bmsql.plan.unpack` reads them.
+fn oracle_text(rows: Vec<Vec<str>>) -> str {
+    let l: Vec<str> = []
+    for r in rows { l.push(std.text.join(r, "\u{1F}")) }
+    std.text.join(l, "\u{1E}")
+}
+
+/// The estimated plan is written in a table that each session sees apart, and rolling back empties it. A PLAN_TABLE of the user, which others could see, isn't used.
+priv fn ask_oracle(c: bmsql.odbc.Conn, p: bmsql.sql.Piece, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let _ = c.run(bmsql.sql.estimate_sql(p, .Oracle), active)?
+    let s = c.run_whole(oracle_steps("sys.plan_table$$ p", false), active, STEPS_READ)?
+    c.rollback()?
+    if s.tables.len() > 0 { oracle_text(s.tables[0].rows) } else { "" }
+}
+
+/// Rows of a plan that are read: past the steps that are shown, only to know that there were more.
+const STEPS_READ: u64 = 2 * bmsql.plan.MOST_STEPS
+
+/// The rows that each step gave are in views that not everyone can read. It is looked at before running anything, and says which ones are missing.
+fn may_measure(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: bmsql.lang.Lang) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let missing: Vec<str> = []
+    for x in ["V$$SESSION", "V$$SQL_PLAN_STATISTICS_ALL"] {
+        try { let _ = c.scalar("SELECT COUNT(*) FROM ${x.clone()} WHERE 1 = 0", active)? } catch { bmsql.odbc.Error.Sql { msg, line, denied, state, code } => {
+            // ORA-00942 is both what doesn't exist and what can't be seen, and ORA-01031 what can be seen but not read.
+            if code != 942 && code != 1031 { fail bmsql.odbc.Error.Sql { msg, line, denied, state, code } }
+            missing.push(x.clone())
+        } }
+    }
+    if missing.len() > 0 { fail bmsql.odbc.Error.Sql { msg: unmeasured(missing, lang), line: 0, denied: false, state: "", code: 0 } }
+}
+
+fn unmeasured(missing: Vec<str>, lang: bmsql.lang.Lang) -> str { let l = std.text.join(missing, lang.tr(" and ", " y ")); lang.tr("Not run. To see the real rows, your user needs permission to read $l. The estimated plan doesn't need it.", "No se ejecutó. Para ver las filas reales, tu usuario necesita permiso para leer $l. El plan estimado no lo necesita.") }
+
+/// Counts the rows of each step of what runs next.
+fn start_measuring(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } { let _ = c.run("ALTER SESSION SET STATISTICS_LEVEL = ALL", active)? }
+
+/// If it can't be turned off, what follows only takes a little longer.
+fn stop_measuring(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } { let k = c; k.job = 0; let _ = try { k.run("ALTER SESSION SET STATISTICS_LEVEL = TYPICAL", active)? } }
+
+const LAST: str = "SELECT prev_sql_id || '/' || prev_child_number FROM v$$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')"
+
+/// The plan, with its real rows, of the last statement of the connection: nothing can go between the two.
+fn measured_last(c: bmsql.odbc.Conn, p: bmsql.sql.Piece, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: bmsql.lang.Lang) -> Vec<bmsql.plan.Plan> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } { let last = c.scalar(LAST, active)?; measured_plan(c, p, last, active, lang)? }
+
+/// `ran` is the number of a statement and the one of its plan.
+priv fn measured_plan(c: bmsql.odbc.Conn, p: bmsql.sql.Piece, ran: str, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: bmsql.lang.Lang) -> Vec<bmsql.plan.Plan> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let k = ran.split("/")
+    let gone = lang.tr("The server no longer had the plan of this query.", "El servidor ya no tenía el plan de esta consulta.")
+    if k.len() != 2 { return [bmsql.plan.failed(p.sql, p.line, gone)] }
+    let from = "v$$sql_plan_statistics_all p WHERE p.sql_id = ${bmsql.catalog.literal(.Oracle, k[0])} AND p.child_number = ${std.num.parse_u64(k[1]) ?? 0}"
+    let s = c.run_whole(oracle_steps(from, true), active, STEPS_READ)?
+    if s.tables.len() == 0 || s.tables[0].rows.len() == 0 { return [bmsql.plan.failed(p.sql, p.line, gone)] }
+    bmsql.plan.unpack(oracle_text(s.tables[0].rows), .Oracle, true, p.sql, p.line, lang)
+}
+
+/// Runs a query inside the server, reads all its rows there and returns which one it was. It is for those whose values the driver doesn't know how to give.
+const RUN_APART: str = "WITH FUNCTION ran RETURN VARCHAR2 IS c INTEGER; n INTEGER; r VARCHAR2(100); BEGIN c := DBMS_SQL.OPEN_CURSOR;
+ BEGIN DBMS_SQL.PARSE(c, @SQL, DBMS_SQL.NATIVE); n := DBMS_SQL.EXECUTE(c); WHILE DBMS_SQL.FETCH_ROWS(c) > 0 LOOP NULL; END LOOP; EXCEPTION WHEN OTHERS THEN DBMS_SQL.CLOSE_CURSOR(c); RAISE; END;
+ EXECUTE IMMEDIATE @LAST INTO r; DBMS_SQL.CLOSE_CURSOR(c); RETURN r; END; SELECT ran() FROM dual"
+
+/// It must be known that it only reads: to parse a CREATE is to run it.
+fn measure_apart(c: bmsql.odbc.Conn, p: bmsql.sql.Piece, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: bmsql.lang.Lang) -> Vec<bmsql.plan.Plan> needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    let ran = c.scalar(RUN_APART.replace("@LAST", bmsql.catalog.literal(.Oracle, LAST)).replace("@SQL", bmsql.catalog.literal(.Oracle, p.sql)), active)?
+    measured_plan(c, p, ran, active, lang)?
+}
+
+pub fn unshown(lang: bmsql.lang.Lang) -> str { lang.tr("The query ran whole, but its rows aren't shown together with its plan: some of its columns have to be converted to be read, and then the plan would be another one. Run it with F5 to see them.", "La consulta se ejecutó completa, pero sus filas no se muestran junto con su plan: algunas columnas se tienen que convertir para leerlas, y entonces el plan sería otro. Ejecutala con F5 para verlas.") }
+
+// ---- The rest
+
+/// Opens the connection of the estimates. The one of Oracle has to write its plans, so it can't be one that only reads: what it writes is rolled back.
+priv fn open(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, until: u64) -> bmsql.odbc.Conn needs { bmsql.odbc.Api } fails { bmsql.odbc.Error } {
+    if q.engine != .Oracle { return bmsql.catalog.open(q.conn_str, q.engine, active, until, q.job)? }
+    let c = bmsql.odbc.Conn.open(q.conn_str)?
+    c.until = until
+    c.job = q.job
+    c.begin() catch { e => { c.close(); fail e } }
+    c
+}
+
 /// Turns the plans on, and makes sure of it with a query that touches nothing.
 priv fn turn_on(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) needs { bmsql.odbc.Api } fails { bmsql.odbc.Error, Off } {
     let _ = c.run("SET SHOWPLAN_XML ON", active)?
@@ -34,6 +123,7 @@ priv fn turn_on(c: bmsql.odbc.Conn, active: std.sync.Mutex<Vec<bmsql.odbc.Active
 
 /// The answer of the server for a piece.
 priv fn ask(c: bmsql.odbc.Conn, p: bmsql.sql.Piece, engine: bmsql.sql.Engine, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>) -> str needs { bmsql.odbc.Api } fails { bmsql.odbc.Error, Off } {
+    if engine == .Oracle { return ask_oracle(c, p, active)? }
     let sql = p.sql.clone()
     if engine == .SqlServer { turn_on(c, active)? } else { sql = bmsql.sql.estimate_sql(p, engine) }
     let s = c.run_whole(sql, active, 1)?
@@ -48,7 +138,7 @@ pub fn estimate(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: 
     let until = t0 + q.limit_s * 1_000_000_000
     let e = bmsql.querier.Ending {}
     let late = { let t = bmsql.runner.limit_text(q.limit_s, lang); lang.tr("It took more than $t and was canceled.", "Tardó más de $t y se canceló.") }
-    let c = bmsql.catalog.open(q.conn_str, q.engine, active, until, q.job) catch { bmsql.odbc.Error.Sql { msg, .. } => {
+    let c = open(q, active, until) catch { bmsql.odbc.Error.Sql { msg, .. } => {
         e.stopped = stopped()
         e.error = if std.perf.now_ns() >= until { late } else { bmsql.config.with_hint(lang.odbc(msg), q.conn_str, lang) }
         return e
@@ -72,7 +162,7 @@ pub fn estimate(q: Asked, active: std.sync.Mutex<Vec<bmsql.odbc.Active>>, lang: 
                     if bmsql.odbc.is_lost(state) { e.error = lang.odbc(msg); break }
                     let why = if bmsql.odbc.is_lock(state, code) { lang.tr("Another transaction has this locked. Try again when it ends.", "Otra transacción tiene esto bloqueado. Probá de nuevo cuando termine.") } else { explained(msg, lang) }
                     list.push(bmsql.plan.failed(p.sql, bmsql.sql.error_line(p, msg, line), why))
-                    // In PostgreSQL, after an error the transaction accepts nothing else.
+                    // In PostgreSQL, after an error the transaction accepts nothing else. In Oracle it may have written part of the plan.
                     let _ = try c.rollback()
                 }
                 Off.NotOn => { e.error = lang.tr("The server didn't turn the plans on, so the query wasn't sent.", "El servidor no activó los planes, así que la consulta no se envió."); break }

@@ -1,7 +1,7 @@
 /// What is sent to know the plan of a query. An estimated plan must never run anything, and `EXPLAIN` followed by several statements would run all but the first one.
 namespace bmsql.sql
 
-/// Statements that have a plan in PostgreSQL and MySQL.
+/// Statements that have a plan, except in SQL Server.
 const PLANNED: [str; 9] = ["SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]
 
 /// It is one statement, and of those that have a plan.
@@ -9,6 +9,8 @@ pub fn has_plan(p: Piece, engine: Engine) -> bool {
     if engine == .SqlServer { return true }
     let ps = words(p.sql, p.line, engine)
     let i: u64 = 0
+    // A function inside a query of Oracle has its own `;`.
+    if engine == .Oracle { while word(ps, i) == "(" { i += 1 }; return one_of(word(ps, i), ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"]) && oracle_batches(p.sql).len() == 1 }
     while word(ps, i) == "(" { i += 1 }
     one_of(word(ps, i), PLANNED) && cuts(p.sql, engine).len() == 1
 }
@@ -23,6 +25,7 @@ pub fn handles_plans(p: Piece, engine: Engine) -> bool {
 /// The statement that estimates a plan, for the engines that have one. In PostgreSQL the server also refuses a text with more than one statement,
 /// because it opens a cursor for it, and the plan is left in a setting that ends with the transaction. It stays on the same line, so that the errors say theirs.
 pub fn estimate_sql(p: Piece, engine: Engine) -> str {
+    if engine == .Oracle { return "EXPLAIN PLAN INTO sys.plan_table$$ FOR ${p.sql}" }
     if engine != .Postgres { return "EXPLAIN FORMAT=JSON ${p.sql}" }
     let n: u64 = 0
     while p.sql.contains("bmsql$n") { n += 1 }

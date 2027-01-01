@@ -1,11 +1,20 @@
 /// Measures runs and queries against the servers in `tests/docker-compose.yml`, with the same functions as the window. Not part of the application.
-/// `tests/measure.ps1` runs it. `prepare` creates the databases `measure_01` to `measure_30` on both servers, `run` measures, and `drop` removes them.
+/// `tests/measure.ps1` runs it. `prepare` creates the databases `measure_01` to `measure_30` and two large ones on SQL Server and PostgreSQL, and the schemas `BM_1` to `BM_3` on Oracle; `run` measures, and `drop` removes them.
 namespace bmsql.measure
 
 const DATABASES: u64 = 30
 /// The first round isn't counted: it is the one that fills the memory of the servers.
 const ROUNDS: u64 = 10
 const PARALLEL: u64 = 6
+/// In Oracle a database is a schema, and the tests only use these. The last two are the large ones as well.
+const SCHEMAS: u64 = 3
+
+const ENGINES: [bmsql.sql.Engine; 3] = [.SqlServer, .Postgres, .Oracle]
+
+/// Tables of a large database. Each one has 10 columns, a primary key, a condition, an index and a foreign key to the previous one.
+const TABLES: u64 = 2000
+/// Views, and procedures of about 100 lines.
+const CODES: u64 = 500
 
 /// Four statements that leave the database as it was, except for the amounts.
 const SCRIPT: str = "UPDATE orders SET amount = amount + 1 WHERE customer_id <= 50;\nINSERT INTO notes (order_id, note) SELECT id, 'checked' FROM orders WHERE customer_id = 1;\nDELETE FROM notes WHERE note = 'checked';\nSELECT status, COUNT(*) AS orders, SUM(amount) AS total FROM orders GROUP BY status;"
@@ -16,9 +25,16 @@ priv fn name(i: u64) -> str { if i < 9 { "measure_0${i + 1}" } else { "measure_$
 
 /// The servers as the application would have them saved.
 priv fn server(engine: bmsql.sql.Engine) -> bmsql.config.Server {
-    if engine == .SqlServer { bmsql.config.Server { id: 9001, engine, host: "127.0.0.1", port: "14333", user: "sa", trust: true } }
+    if engine == .Oracle { bmsql.config.Server { id: 9003, engine, host: "127.0.0.1", port: "15219", user: "SYSTEM", service: "FREEPDB1" } }
+    else if engine == .SqlServer { bmsql.config.Server { id: 9001, engine, host: "127.0.0.1", port: "14333", user: "sa", trust: true } }
     else { bmsql.config.Server { id: 9002, engine, host: "127.0.0.1", port: "54329", user: "postgres", trust: true } }
 }
+
+priv fn at(engine: bmsql.sql.Engine, db: str, password: str) -> str needs { bmsql.odbc.Api } { server(engine).conn_str(db, password, if engine == .Oracle { bmsql.odbc.driver_oracle() } else { "" }) }
+
+/// The database where the runs are, and the large one.
+priv fn place(engine: bmsql.sql.Engine, i: u64) -> str { if engine == .Oracle { "BM_${i + 1}" } else { name(i) } }
+priv fn large(engine: bmsql.sql.Engine, i: u64) -> str { if engine == .Oracle { "BM_${i + 2}" } else { "measure_large_${i + 1}" } }
 
 /// Outside a transaction, because a database can't be created inside one.
 priv fn send(conn_str: str, statements: Vec<str>) needs { bmsql.odbc.Api } fails { Error } {
@@ -36,17 +52,61 @@ priv fn send(conn_str: str, statements: Vec<str>) needs { bmsql.odbc.Api } fails
 priv fn drop_all(engine: bmsql.sql.Engine, password: str) needs { bmsql.odbc.Api } fails { Error } {
     let s = server(engine)
     let l: Vec<str> = []
-    for i in 0..DATABASES { l.push(if engine == .SqlServer { "IF DB_ID('${name(i)}') IS NOT NULL BEGIN ALTER DATABASE ${name(i)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ${name(i)} END" } else { "DROP DATABASE IF EXISTS ${name(i)} WITH (FORCE)" }) }
-    send(s.conn_str(s.initial_db(), password, ""), l)?
+    if engine == .Oracle {
+        for i in 0..SCHEMAS { l.push("BEGIN EXECUTE IMMEDIATE 'DROP USER BM_${i + 1} CASCADE'; EXCEPTION WHEN OTHERS THEN IF SQLCODE <> -1918 THEN RAISE; END IF; END;") }
+    } else {
+        let all: Vec<str> = [large(engine, 0), large(engine, 1)]
+        for i in 0..DATABASES { all.push(name(i)) }
+        for n in all { l.push(if engine == .SqlServer { "IF DB_ID('$n') IS NOT NULL BEGIN ALTER DATABASE $n SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $n END" } else { "DROP DATABASE IF EXISTS $n WITH (FORCE)" }) }
+    }
+    send(at(engine, s.initial_db(), password), l)?
+}
+
+/// Creates the objects of a large database, in the opposite order in the second one, which has a single different column.
+priv fn enlarge(engine: bmsql.sql.Engine, i: u64, password: str) needs { bmsql.odbc.Api } fails { Error } {
+    let back = i == 1
+    // `#` is the number of the object, and `%` the one of the table before.
+    let columns = match engine {
+        .Oracle => "id NUMBER(10) NOT NULL CONSTRAINT pk_# PRIMARY KEY, customer_id NUMBER(10) NOT NULL, code VARCHAR2(20) DEFAULT ''x'' NOT NULL, name VARCHAR2(80 CHAR), amount NUMBER(12,2) DEFAULT 0 NOT NULL, created DATE, status CHAR(1), note VARCHAR2(200), sent DATE, weight NUMBER, CONSTRAINT ck_# CHECK (status IN (''A'', ''B'')))"
+        .SqlServer => "id int NOT NULL CONSTRAINT pk_# PRIMARY KEY, customer_id int NOT NULL, code varchar(20) NOT NULL DEFAULT ''x'', name nvarchar(80), amount decimal(12,2) NOT NULL DEFAULT 0, created datetime2(0), status char(1), note varchar(200), sent datetime2(0), weight float, CONSTRAINT ck_# CHECK (status IN (''A'', ''B'')))"
+        _ => "id int NOT NULL CONSTRAINT pk_# PRIMARY KEY, customer_id int NOT NULL, code varchar(20) NOT NULL DEFAULT ''x'', name varchar(80), amount numeric(12,2) NOT NULL DEFAULT 0, created timestamp(0), status char(1), note varchar(200), sent timestamp(0), weight float8, CONSTRAINT ck_# CHECK (status IN (''A'', ''B'')))"
+    }
+    let table = "CREATE TABLE detail_# ($columns${if engine == .Oracle { " SEGMENT CREATION DEFERRED" } else { "" }}"
+    let index = "CREATE INDEX ix_# ON detail_# (customer_id, name)"
+    let key = "ALTER TABLE detail_# ADD CONSTRAINT fk_# FOREIGN KEY (customer_id) REFERENCES detail_% (id)"
+    let view = "CREATE VIEW recent_# AS SELECT id, name, amount FROM detail_# WHERE amount > #"
+    let work = match engine {
+        .Oracle => "CREATE PROCEDURE work_#(p NUMBER) IS n NUMBER; BEGIN${"~  SELECT COUNT(*) INTO n FROM dual WHERE 1 = p;".repeat(100)}~END;"
+        .SqlServer => "CREATE PROCEDURE work_# @p int AS${"~  SELECT COUNT(*) AS n FROM sys.objects WHERE 1 = @p;".repeat(100)}"
+        _ => "CREATE PROCEDURE work_#(p int) LANGUAGE plpgsql AS ''DECLARE n int; BEGIN${"~  SELECT COUNT(*) INTO n FROM pg_class WHERE 1 = p;".repeat(100)}~END''"
+    }
+    let l: Vec<str> = []
+    for x in [(table, TABLES, false), (index, TABLES, false), (key, TABLES, true), (view, CODES, false), (work, CODES, false)] {
+        // Without a text longer than what Oracle takes in one piece.
+        let sql = x.0.replace("~", match engine { .Oracle => "' || CHR(10) || '", .SqlServer => "' + CHAR(10) + '", _ => "' || chr(10) || '" })
+        let from = if x.2 { 2 } else { 1 }
+        let number = if back { "${x.1 + from} - i" } else { "i" }
+        l.push(match engine {
+            .Oracle => "DECLARE t CLOB := '$sql'; BEGIN FOR i IN $from..${x.1} LOOP EXECUTE IMMEDIATE REPLACE(REPLACE(t, '#', $number), '%', $number - 1); END LOOP; END;"
+            .SqlServer => "SET NOCOUNT ON; DECLARE @t nvarchar(max) = CONVERT(nvarchar(max), '') + '$sql', @i int = $from, @q nvarchar(max); WHILE @i <= ${x.1} BEGIN SET @q = REPLACE(REPLACE(@t, '#', ${number.replace("i", "@i")}), '%', ${number.replace("i", "@i")} - 1); EXEC (@q); SET @i += 1 END"
+            _ => "DO $$$$ DECLARE t text := '$sql'; BEGIN FOR i IN $from..${x.1} LOOP EXECUTE replace(replace(t, '#', ($number)::text), '%', ($number - 1)::text); END LOOP; END $$$$"
+        })
+    }
+    if back { l.push(if engine == .Oracle { "ALTER TABLE detail_7 MODIFY note VARCHAR2(201)" } else if engine == .SqlServer { "ALTER TABLE detail_7 ALTER COLUMN note varchar(201)" } else { "ALTER TABLE detail_7 ALTER COLUMN note TYPE varchar(201)" }) }
+    send(at(engine, large(engine, i), password), l)?
 }
 
 /// 10,000 orders in each database, and 100,000 more in the first one for the queries.
 priv fn prepare(engine: bmsql.sql.Engine, password: str) needs { bmsql.odbc.Api } fails { Error } {
     drop_all(engine, password)?
     let s = server(engine)
-    for i in 0..DATABASES {
-        send(s.conn_str(s.initial_db(), password, ""), ["CREATE DATABASE ${name(i)}"])?
-        let l: Vec<str> = if engine == .SqlServer { [
+    for i in 0..if engine == .Oracle { SCHEMAS } else { DATABASES } {
+        send(at(engine, s.initial_db(), password), if engine == .Oracle { ["CREATE USER BM_${i + 1} NO AUTHENTICATION DEFAULT TABLESPACE SYSAUX", "GRANT CREATE TABLE, UNLIMITED TABLESPACE TO BM_${i + 1}"] } else { ["CREATE DATABASE ${name(i)}"] })?
+        let l: Vec<str> = if engine == .Oracle { [
+            "CREATE TABLE orders (id NUMBER(10) NOT NULL PRIMARY KEY, customer_id NUMBER(10) NOT NULL, created DATE NOT NULL, status VARCHAR2(20) NOT NULL, amount NUMBER(12,2) NOT NULL, note NVARCHAR2(80))"
+            "CREATE TABLE notes (id NUMBER(10) GENERATED ALWAYS AS IDENTITY PRIMARY KEY, order_id NUMBER(10) NOT NULL, note VARCHAR2(20) NOT NULL)"
+            fill("orders", 10_000, engine)
+        ] } else if engine == .SqlServer { [
             "CREATE TABLE orders (id int NOT NULL PRIMARY KEY, customer_id int NOT NULL, created datetime2(0) NOT NULL, status varchar(20) NOT NULL, amount decimal(12,2) NOT NULL, note nvarchar(80) NULL)"
             "CREATE TABLE notes (id int IDENTITY PRIMARY KEY, order_id int NOT NULL, note varchar(20) NOT NULL)"
             fill("orders", 10_000, engine)
@@ -56,15 +116,22 @@ priv fn prepare(engine: bmsql.sql.Engine, password: str) needs { bmsql.odbc.Api 
             fill("orders", 10_000, engine)
         ] }
         if i == 0 {
-            l.push(if engine == .SqlServer { "SELECT * INTO all_orders FROM orders WHERE 1 = 0" } else { "CREATE TABLE all_orders AS SELECT * FROM orders WHERE false" })
+            l.push(if engine == .SqlServer { "SELECT * INTO all_orders FROM orders WHERE 1 = 0" } else if engine == .Oracle { "CREATE TABLE all_orders AS SELECT * FROM orders WHERE 1 = 0" } else { "CREATE TABLE all_orders AS SELECT * FROM orders WHERE false" })
             l.push(fill("all_orders", 100_000, engine))
         }
-        send(s.conn_str(name(i), password, ""), l)?
+        send(at(engine, place(engine, i), password), l)?
+    }
+    for i in 0..2u64 {
+        if engine != .Oracle { send(at(engine, s.initial_db(), password), ["CREATE DATABASE ${large(engine, i)}"])? }
+        enlarge(engine, i, password)?
+        // As the servers have them after a while.
+        send(at(engine, large(engine, i), password), [match engine { .Oracle => "BEGIN DBMS_STATS.GATHER_SCHEMA_STATS('${large(engine, i)}'); END;", .SqlServer => "EXEC sp_updatestats", _ => "ANALYZE" }])?
     }
 }
 
 priv fn fill(table: str, rows: u64, engine: bmsql.sql.Engine) -> str {
-    if engine == .SqlServer { "INSERT INTO $table SELECT n, n % 500 + 1, DATEADD(minute, -n, '2026-06-01'), CHOOSE(n % 3 + 1, 'open', 'paid', 'sent'), n % 977 + 0.5, CONCAT('Delivery note of order ', n) FROM (SELECT TOP $rows CONVERT(int, ROW_NUMBER() OVER (ORDER BY (SELECT 1))) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q" }
+    if engine == .Oracle { "INSERT INTO $table SELECT LEVEL, MOD(LEVEL, 500) + 1, DATE '2026-06-01' - LEVEL / 1440, DECODE(MOD(LEVEL, 3), 0, 'open', 1, 'paid', 'sent'), MOD(LEVEL, 977) + 0.5, 'Delivery note of order ' || LEVEL FROM dual CONNECT BY LEVEL <= $rows" }
+    else if engine == .SqlServer { "INSERT INTO $table SELECT n, n % 500 + 1, DATEADD(minute, -n, '2026-06-01'), CHOOSE(n % 3 + 1, 'open', 'paid', 'sent'), n % 977 + 0.5, CONCAT('Delivery note of order ', n) FROM (SELECT TOP $rows CONVERT(int, ROW_NUMBER() OVER (ORDER BY (SELECT 1))) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q" }
     else { "INSERT INTO $table SELECT n, n % 500 + 1, timestamp '2026-06-01' - n * interval '1 minute', (ARRAY['open', 'paid', 'sent'])[n % 3 + 1], n % 977 + 0.5, 'Delivery note of order ' || n FROM generate_series(1, $rows) n" }
 }
 
@@ -77,18 +144,18 @@ priv fn tell(engine: bmsql.sql.Engine, what: str, databases: u64, parallel: u64,
 
 /// Validates or runs, and checks that every database ended as it should: a run that fails is quick.
 priv fn run(engine: bmsql.sql.Engine, password: str, mode: bmsql.runner.Mode, databases: u64, parallel: u64) -> u64 needs { bmsql.odbc.Api, std.tasks.Tasks } fails { Error } {
-    let s = server(engine)
     let targets: Vec<bmsql.runner.Target> = []
-    for i in 0..databases { targets.push(bmsql.runner.Target { db: i, engine, conn_str: s.conn_str(name(i), password, "") }) }
+    for i in 0..databases { targets.push(bmsql.runner.Target { db: i, engine, conn_str: at(engine, place(engine, i), password) }) }
     let request = bmsql.runner.Request { mode, targets: move targets, scripts: [bmsql.runner.Script { name: "measure.sql", sql: SCRIPT.clone(), only: .None }], parallel }
     let channel = bmsql.runner.Channel.new(.En)
-    let t = std.perf.now_ns()
     bmsql.runner.run(channel, request)
-    let ns = std.perf.now_ns() - t
+    // What the window waits for. On Oracle, `run` returns up to half a second later, when whoever looks at the locks stops.
+    let ns: u64 = 0
     let good: u64 = 0
     let error = ""
     for e in channel.drain() {
         if e is .State { phase, .. } { if phase == (if mode == .Validate { bmsql.runner.Phase.Valid } else { bmsql.runner.Phase.Committed }) { good += 1 } }
+        if e is .Finished { ms, .. } { ns = ms * 1_000_000 }
         if e is .Message { kind, text, .. } { if kind == .Error { error = text.clone() } }
     }
     bmsql.runner.Channel.close(move channel)
@@ -100,7 +167,7 @@ priv fn run(engine: bmsql.sql.Engine, password: str, mode: bmsql.runner.Mode, da
 priv fn ask(engine: bmsql.sql.Engine, password: str, limit: u64, before: Option<bmsql.odbc.Conn>) -> (u64, Option<bmsql.odbc.Conn>) needs { bmsql.odbc.Api } fails { Error } {
     let sql = "SELECT * FROM all_orders"
     let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
-    let q = bmsql.querier.Asked { job: 1, engine, conn_str: server(engine).conn_str(name(0), password, ""), pieces: bmsql.sql.pieces(sql, engine), limit }
+    let q = bmsql.querier.Asked { job: 1, engine, conn_str: at(engine, place(engine, 0), password), pieces: bmsql.sql.pieces(sql, engine), limit }
     let rows: u64 = 0
     let t = std.perf.now_ns()
     let (end, conn) = bmsql.querier.run(q, active, before, .En, { move p => if p.table is .Some(x) { rows += x.rows.len() } }) { => false }
@@ -110,13 +177,48 @@ priv fn ask(engine: bmsql.sql.Engine, password: str, limit: u64, before: Option<
     (ns, conn)
 }
 
+/// Opens a large database in the explorer, reads its names for the editor, and compares it with the other one. Everything as the application does it, connecting each time.
+priv fn read_large(engine: bmsql.sql.Engine, password: str, counts: bool) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    let places: Vec<str> = [at(engine, large(engine, 0), password), at(engine, large(engine, 1), password)]
+    let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
+    let ns: Vec<u64> = []
+    let error: str = try {
+        let t = std.perf.now_ns()
+        let c = bmsql.odbc.Conn.open(if engine == .Oracle { bmsql.odbc.in_bulk(places[0]) } else { places[0].clone() })?
+        defer c.close()
+        let objects = bmsql.catalog.contents(c, engine, active)?.entries.len()
+        ns.push(std.perf.now_ns() - t)
+        t = std.perf.now_ns()
+        let columns = bmsql.catalog.structure(c, engine, active)?.tables.len()
+        ns.push(std.perf.now_ns() - t)
+        if objects < TABLES + CODES * 2 || columns < TABLES + CODES { "$objects objects, $columns with columns" } else { "" }
+    } catch { bmsql.odbc.Error.Sql { msg, .. } => msg }
+    let read = std.sync.Mutex.new<Vec<(u64, bmsql.definition.Structure)>>([])
+    let t = std.perf.now_ns()
+    let _ = std.tasks.for_n_bounded(2, 8) { i => {
+        let s: bmsql.definition.Structure = try { bmsql.definition.read(places[i], engine, active)? } catch { bmsql.odbc.Error.Sql { .. } => bmsql.definition.Structure {} }
+        read.with { mut v => v.push((i, move s)) }
+        true
+    } }
+    let v = std.sync.Mutex.into_inner(move read)
+    ns.push(std.perf.now_ns() - t)
+    let first = if v[0].0 == 0 { 0 } else { 1 }
+    t = std.perf.now_ns()
+    let o = bmsql.compare.compare(v[first].1.objects, v[1 - first].1.objects, engine, bmsql.sql.Ignore {})
+    ns.push(std.perf.now_ns() - t)
+    let _ = std.sync.Mutex.into_inner(move active)
+    if error.len() > 0 { fail .Failed("${engine.name()}, large: $error") }
+    if o.pairs.len() != 1 || o.equal < TABLES + CODES * 2 - 1 { fail .Failed("${engine.name()}, large: ${o.pairs.len()} differences and ${o.equal} equal") }
+    if counts { for x in [("large, its objects", ns[0]), ("large, names for the editor", ns[1]), ("large, reading two", ns[2]), ("large, comparing them", ns[3])] { tell(engine, x.0, 1, 1, x.1) } }
+}
+
 priv fn version(engine: bmsql.sql.Engine, password: str) needs { bmsql.odbc.Api, std.sys.Stdio } fails { Error } {
     let active = std.sync.Mutex.new<Vec<bmsql.odbc.Active>>([])
     let s = server(engine)
     let v: str = try {
-        let c = bmsql.odbc.Conn.open(s.conn_str(s.initial_db(), password, ""))?
+        let c = bmsql.odbc.Conn.open(at(engine, s.initial_db(), password))?
         defer c.close()
-        c.scalar(if engine == .SqlServer { "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion'))" } else { "SHOW server_version" }, active)?
+        c.scalar(if engine == .Oracle { "SELECT MAX(version_full) FROM product_component_version" } else if engine == .SqlServer { "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion'))" } else { "SHOW server_version" }, active)?
     } catch { bmsql.odbc.Error.Sql { .. } => "" }
     let _ = std.sync.Mutex.into_inner(move active)
     if v.len() == 0 { fail .Failed("${engine.name()} doesn't answer") }
@@ -125,12 +227,13 @@ priv fn version(engine: bmsql.sql.Engine, password: str) needs { bmsql.odbc.Api,
 
 priv fn measure(password: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio } fails { Error } {
     // Each round goes in the opposite order to the previous one, so that what changes along the way doesn't favor anyone.
-    let ways: [(u64, u64); 3] = [(1, 1), (DATABASES, 1), (DATABASES, PARALLEL)]
+    let ways: [(u64, u64); 5] = [(1, 1), (SCHEMAS, 1), (SCHEMAS, SCHEMAS), (DATABASES, 1), (DATABASES, PARALLEL)]
     for round in 0..ROUNDS + 1 {
-        for e in 0..2u64 {
-            let engine: bmsql.sql.Engine = if (e + round) % 2 == 0 { .SqlServer } else { .Postgres }
-            for k in 0..3u64 {
-                let (databases, parallel) = ways[if round % 2 == 0 { k } else { 2 - k }]
+        for e in 0..3u64 {
+            let engine = ENGINES[if round % 2 == 0 { e } else { 2 - e }]
+            for k in 0..5u64 {
+                let (databases, parallel) = ways[if round % 2 == 0 { k } else { 4 - k }]
+                if engine == .Oracle && databases > SCHEMAS { continue }
                 let validated = run(engine, password, .Validate, databases, parallel)?
                 let ran = run(engine, password, .All, databases, parallel)?
                 if round > 0 { tell(engine, "validate", databases, parallel, validated); tell(engine, "run", databases, parallel, ran) }
@@ -140,6 +243,7 @@ priv fn measure(password: str) needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.
             let (many, c) = ask(engine, password, bmsql.window.MOST_ROWS, b)?
             if c is .Some(x) { x.close() }
             if round > 0 { tell(engine, "100 rows, connecting", 1, 1, first); tell(engine, "100 rows", 1, 1, few); tell(engine, "50,000 rows", 1, 1, many) }
+            read_large(engine, password, round > 0)?
         }
     }
 }
@@ -150,10 +254,12 @@ priv fn start() -> u8 needs { bmsql.odbc.Api, std.tasks.Tasks, std.sys.Stdio, st
     let password = std.sys.Env.var("BMSQL_PWD") ?? ""
     try {
         match what {
-            "prepare" => { prepare(.SqlServer, password)?; prepare(.Postgres, password)? }
-            "run" => { version(.SqlServer, password)?; version(.Postgres, password)?; measure(password)? }
-            "drop" => { drop_all(.SqlServer, password)?; drop_all(.Postgres, password)? }
-            _ => fail Error.Failed("prepare, run or drop")
+            "prepare" => for e in ENGINES { prepare(e, password)? }
+            "run" => { for e in ENGINES { version(e, password)? }; measure(password)? }
+            // Only the large ones, to look for what is slow.
+            "large" => for e in ENGINES { for i in 0..3u64 { read_large(e, password, i > 0)? } }
+            "drop" => for e in ENGINES { drop_all(e, password)? }
+            _ => fail Error.Failed("prepare, run, large or drop")
         }
         0
     } catch { Error.Failed(m) => { std.sys.Stdio.eprintln("FAILED $m"); 1 } }

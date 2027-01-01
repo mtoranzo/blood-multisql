@@ -1,0 +1,157 @@
+namespace bmsql.sql
+
+/// Each statement between `|`, with the line where it starts.
+priv fn cut(s: str) -> str { let l: Vec<str> = []; for b in batches(s, .Oracle) { l.push("${b.line}:${b.sql}") }; std.text.join(l, "|") }
+priv fn blocked(s: str) -> str { let l: Vec<str> = []; for n in analyze(s, .Oracle, .En).blockers { l.push("${n.line} ${n.text}") }; std.text.join(l, "|") }
+priv fn warned(s: str) -> u64 { analyze(s, .Oracle, .En).warnings.len() }
+
+test "Oracle: a plain statement loses its ; and a block keeps it" {
+    assert cut("INSERT INTO t VALUES (1);\n\nUPDATE t SET a = 2 WHERE b = 1;") == "1:INSERT INTO t VALUES (1)|3:UPDATE t SET a = 2 WHERE b = 1"
+    assert cut("BEGIN\n  p;\nEND;\nSELECT 1 FROM dual") == "1:BEGIN\n  p;\nEND;|4:SELECT 1 FROM dual"
+    assert cut("SELECT 1 FROM dual") == "1:SELECT 1 FROM dual"
+    assert cut("") == "" && cut("  \n-- nothing\n/* here */\n;\n/\n") == ""
+}
+
+test "Oracle: a / alone on its line separates, and runs nothing again" {
+    assert cut("SELECT 1 FROM dual\n/\nSELECT 2 FROM dual;\n / \r\nBEGIN p; END;\r\n/\r\nSELECT 3 / 1 FROM dual") == "1:SELECT 1 FROM dual|3:SELECT 2 FROM dual|5:BEGIN p; END;|7:SELECT 3 / 1 FROM dual"
+    assert cut("SELECT 'a\n/\nb' FROM dual /*\n/\n*/;") == "1:SELECT 'a\n/\nb' FROM dual /*\n/\n*/"
+}
+
+test "Oracle: blocks inside blocks, with their IF, LOOP and CASE" {
+    for b in [
+        "BEGIN BEGIN p; END; BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; END; END;"
+        "DECLARE x NUMBER; BEGIN IF x = 1 THEN p; ELSIF x = 2 THEN p; ELSE p; END IF; END;"
+        "BEGIN FOR r IN (SELECT 1 a FROM dual) LOOP WHILE TRUE LOOP EXIT; END LOOP; END LOOP; END;"
+        "BEGIN CASE x WHEN 1 THEN p; ELSE q; END CASE; y := CASE WHEN a = 1 THEN 1 ELSE 2 END; END;"
+        "BEGIN WHILE x = CASE WHEN a = 1 THEN 1 END LOOP p; END LOOP; END;"
+        "BEGIN UPDATE t SET a = CASE b WHEN 1 THEN CASE WHEN c = 1 THEN 1 END END WHERE d = 1; END;"
+        "<<outer>> DECLARE x NUMBER; BEGIN <<inner>> LOOP EXIT inner; END LOOP inner; END outer;"
+        "DECLARE PROCEDURE a(x NUMBER DEFAULT 1); FUNCTION f RETURN NUMBER IS y NUMBER; BEGIN RETURN 1; END f; PROCEDURE a(x NUMBER) AS BEGIN NULL; END; BEGIN a; END;"
+        "DECLARE CURSOR c IS SELECT 1 a FROM dual; TYPE t IS RECORD (a NUMBER); SUBTYPE s IS NUMBER; v \"BEGIN\".\"END\"%TYPE; BEGIN NULL; END;"
+        "DECLARE PROCEDURE a IS PROCEDURE b IS BEGIN NULL; END b; BEGIN b; END a; BEGIN a; END;"
+        "DECLARE l list; BEGIN l.DELETE; r.case := 1; r.end := 2; END;"
+        "/* BEGIN */ BEGIN -- END;\n p('END;'); q(q'[it's; END;]'); END;"
+    ] { assert cut("$b\nSELECT 1 FROM dual;") == "1:$b|${2 + count_lines(b, 0, b.len())}:SELECT 1 FROM dual" }
+}
+
+test "Oracle: texts, names and comments don't separate" {
+    assert cut("SELECT q'[a;'b]', nq'{;'}', Q'!;'!', q'ñ;'ñ', N'x;', 'it''s;' FROM \"a;b\"; SELECT 2 FROM dual") == "1:SELECT q'[a;'b]', nq'{;'}', Q'!;'!', q'ñ;'ñ', N'x;', 'it''s;' FROM \"a;b\"|1:SELECT 2 FROM dual"
+    // Comments don't nest, and a hint is a comment that arrives.
+    assert cut("SELECT /*+ FULL(t) */ 1 FROM t /* a /* b */; SELECT 2 FROM dual -- c;\n;") == "1:SELECT /*+ FULL(t) */ 1 FROM t /* a /* b */|1:SELECT 2 FROM dual -- c;"
+    assert cut("SELECT seq'x;y' FROM t") == "1:SELECT seq'x;y' FROM t"
+    for t in ["SELECT 'open", "SELECT q'[open", "SELECT q'", "/* open", "BEGIN p;", "SELECT \"open", "<<x", "q", "&", "@"] { let _ = analyze(t, .Oracle, .En) }
+}
+
+test "Oracle: the functions of a query" {
+    let q = "WITH FUNCTION f(a NUMBER) RETURN NUMBER IS BEGIN RETURN CASE WHEN a = 1 THEN 1 ELSE 2 END; END; FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END g; x AS (SELECT 1 a FROM dual) SELECT f(a) FROM x"
+    assert cut("$q;\nSELECT 2 FROM dual;") == "1:$q|2:SELECT 2 FROM dual"
+    assert cut("WITH function AS (SELECT 1 a FROM dual) SELECT * FROM function; SELECT 2 FROM dual") == "1:WITH function AS (SELECT 1 a FROM dual) SELECT * FROM function|1:SELECT 2 FROM dual"
+}
+
+test "Oracle: code that is created only ends at a /" {
+    let s = "CREATE OR REPLACE EDITIONABLE PROCEDURE p IS BEGIN NULL; COMMIT; END;\n/\nCREATE TABLE function (a INT);\nSELECT 1 FROM dual"
+    assert batches(s, .Oracle).len() == 3
+    assert blocked(s).split("|").len() == 2
+}
+
+test "Oracle: what is committed immediately is blocked, once per statement" {
+    for x in ["CREATE TABLE t (a INT)", "ALTER TABLE t ADD b INT", "DROP TABLE t", "TRUNCATE TABLE t", "GRANT SELECT ON t TO u", "REVOKE SELECT ON t FROM u", "RENAME a TO b", "COMMENT ON TABLE t IS 'x'", "PURGE RECYCLEBIN", "ANALYZE TABLE t COMPUTE STATISTICS", "FLASHBACK TABLE t TO BEFORE DROP", "ALTER SYSTEM SWITCH LOGFILE"] {
+        let b = blocked("-- first\n$x;")
+        assert b.starts_with("2 Oracle can't roll back ${x[0..x.find(" ") ?? 0]}") && !b.contains("|")
+    }
+    assert blocked("INSERT INTO t VALUES (1); DELETE FROM t WHERE a = 1; MERGE INTO t USING u ON (t.a = u.a) WHEN MATCHED THEN UPDATE SET b = 1; CALL p(1); LOCK TABLE t IN EXCLUSIVE MODE; SAVEPOINT a; ROLLBACK TO a; ROLLBACK WORK TO SAVEPOINT a; SET CONSTRAINTS ALL DEFERRED; (SELECT 1 FROM dual); EXPLAIN PLAN FOR SELECT 1 FROM dual; ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD'") == ""
+    assert blocked("ALTER SESSION SET CONTAINER = other").contains("another database") && warned("ALTER SESSION SET CURRENT_SCHEMA = other") == 1
+    assert blocked("WHATEVER 1").len() > 0 && blocked("ALTER SESSION ENABLE PARALLEL DML").len() > 0 && blocked("SET ROLE x").len() > 0
+}
+
+test "Oracle: whatever handles the transaction is blocked, also inside a block" {
+    for x in ["COMMIT", "ROLLBACK", "ROLLBACK WORK", "SET TRANSACTION READ ONLY", "BEGIN COMMIT; END;", "BEGIN IF a THEN ROLLBACK; END IF; END;", "BEGIN DBMS_TRANSACTION.COMMIT; END;", "DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN NULL; END;"] { assert blocked(x).len() > 0 && !blocked(x).contains("|") }
+    assert blocked("BEGIN p('COMMIT'); -- COMMIT\n ROLLBACK TO a; x.commit; END;") == ""
+    assert blocked("BEGIN\n  p;\n  COMMIT;\nEND;").starts_with("3 COMMIT")
+}
+
+test "Oracle: the SQL inside EXECUTE IMMEDIATE is looked at, and what isn't seen is pointed out" {
+    assert blocked("BEGIN\n  EXECUTE IMMEDIATE 'DROP TABLE t';\nEND;").starts_with("2 Oracle can't roll back DROP")
+    assert blocked("BEGIN EXECUTE IMMEDIATE q'[TRUNCATE TABLE ]' || name; END;").contains("TRUNCATE")
+    assert blocked("BEGIN EXECUTE IMMEDIATE 'BEGIN COMMIT; END;'; END;").contains("COMMIT")
+    assert blocked("BEGIN DBMS_UTILITY.EXEC_DDL_STATEMENT('x'); END;").contains("EXEC_DDL_STATEMENT")
+    let fine = "BEGIN EXECUTE IMMEDIATE 'UPDATE t SET a = ''DROP'' WHERE b = :1' USING 1; END;"
+    assert blocked(fine) == "" && warned(fine) == 0
+    assert blocked("BEGIN EXECUTE IMMEDIATE x; EXECUTE IMMEDIATE 'COM' || 'MIT'; END;") == "" && warned("BEGIN EXECUTE IMMEDIATE x; EXECUTE IMMEDIATE 'COM' || 'MIT'; END;") == 2
+    // The WHERE may be in what is joined.
+    assert warned("BEGIN EXECUTE IMMEDIATE 'DELETE FROM ' || t || ' WHERE a = 1'; END;") == 0
+}
+
+test "Oracle: the commands of SQL*Plus take their line and are blocked" {
+    let s = "SET ECHO OFF\nSPOOL a.txt\nPROMPT it's; here\n@other.sql\nEXEC p;\nWHENEVER SQLERROR -\n  EXIT 1\nDESC t\nREM x\nSELECT 1 FROM dual;\nEXIT"
+    let l = blocked(s).split("|")
+    assert l.len() == 9 && l[0].starts_with("1 SET ") && l[3].starts_with("4 @ ") && l[5].starts_with("6 WHENEVER") && l[6].starts_with("8 DESC") && l[8].starts_with("11 EXIT")
+    assert cut("SELECT a FROM t ORDER BY a\nDESC;") == "1:SELECT a FROM t ORDER BY a\nDESC"
+    assert blocked("SELECT * FROM t\nWHERE a = &value AND b = &&other") == "2 &value is a variable of SQL*Plus, and here nothing replaces it. Write its value.|2 &&other is a variable of SQL*Plus, and here nothing replaces it. Write its value."
+    // In a text it may be one of them, or just a text.
+    assert blocked("SELECT 'R&D', 'a & b' FROM dual -- &c") == "" && warned("SELECT 'R&D', 'a & b' FROM dual -- &c") == 1
+}
+
+test "Oracle: warns about UPDATE and DELETE without WHERE, also in a block" {
+    assert warned("DELETE FROM t; UPDATE t SET a = 1; DELETE t") == 3
+    assert warned("BEGIN IF a THEN DELETE FROM t; END IF; l.DELETE; SELECT 1 INTO x FROM t FOR UPDATE; END;") == 1
+    assert warned("BEGIN UPDATE t SET a = 1 WHERE CURRENT OF c; END;") == 0
+    assert warned("MERGE INTO t USING u ON (t.a = u.a) WHEN MATCHED THEN UPDATE SET b = 1 DELETE WHERE b = 2") == 0
+}
+
+test "Oracle: the line of an error" {
+    let b = "-- x\nBEGIN\n  p;\nEND;"
+    assert oracle_line(b, "ORA-06550: line 3, column 3:\nPLS-00201: identifier 'P' must be declared") == 3
+    assert oracle_line(b, "ORA-06550: línea 3, columna 3:\nPLS-00201") == 3
+    assert oracle_line(b, "ORA-01403: no data found\nORA-06512: at \"S.P2\", line 40\nORA-06512: at line 3\n") == 3
+    assert oracle_line(b, "ORA-01403 · ORA-06512: en \"S.P\", línea 40 ORA-06512: en línea 3") == 3
+    // Without a line, where the statement starts.
+    assert oracle_line(b, "ORA-00060: deadlock") == 2 && oracle_line("-- a\n\nSELECT x\nFROM t", "ORA-00904: \"X\": invalid identifier") == 3
+}
+
+test "Oracle: what changes something" {
+    assert changes("BEGIN p; END;", .Oracle) && changes("UPDATE t SET a = 1", .Oracle) && !changes("SELECT 'UPDATE' FROM dual", .Oracle)
+    assert has_blocks("SELECT 1 FROM dual; CALL p()") && !has_blocks("INSERT INTO t VALUES (1)")
+}
+
+test "Oracle: each query keeps its place, also when they share a line" {
+    let s = "SELECT 1 FROM dual; SELECT 2 FROM dual;\n\nWITH FUNCTION f RETURN INT IS BEGIN RETURN 1; END; SELECT f() FROM dual"
+    let ps = pieces(s, .Oracle)
+    assert ps.len() == 3 && ps[0].line == 1 && ps[1].line == 1 && ps[2].line == 3
+    assert s[ps[1].start..ps[1].end].contains("SELECT 2") && !s[ps[1].start..ps[1].end].contains("SELECT 1") && ps[2].sql.ends_with("FROM dual")
+}
+
+test "Oracle: only what reads is sent" {
+    let bad = ""
+    for s in ["SELECT * FROM t", "WITH a AS (SELECT 1 n FROM dual) SELECT * FROM a", "(SELECT 1 FROM dual) UNION (SELECT 2 FROM dual)", "SELECT 'DELETE', \"UPDATE\" FROM t -- COMMIT", "SELECT numbers.CURRVAL FROM dual", "SELECT update_date, t.delete FROM t",
+        "WITH FUNCTION f RETURN INT IS x INT; BEGIN SELECT 1 INTO x FROM dual; RETURN x; END; SELECT f() FROM dual"] { if refused(s, .Oracle) != "" { bad.push("\n$s -> ${refused(s, .Oracle)}") } }
+    for s in ["DELETE FROM t", "BEGIN p; END;", "DECLARE x INT; BEGIN NULL; END;", "CALL p()", "COMMIT", "SET TRANSACTION READ WRITE", "ALTER SESSION SET x = 1", "EXPLAIN PLAN FOR SELECT 1 FROM dual", "/* SELECT */ MERGE INTO t USING u ON (1 = 1) WHEN MATCHED THEN DELETE", "LOCK TABLE t IN EXCLUSIVE MODE",
+        "SELECT numbers.NEXTVAL FROM dual", "WITH FUNCTION f RETURN INT IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN RETURN 1; END; SELECT f() FROM dual", "WITH FUNCTION f RETURN INT IS BEGIN DELETE FROM t; RETURN 1; END; SELECT f() FROM dual", "WITH FUNCTION f RETURN INT IS BEGIN EXECUTE IMMEDIATE 'x'; RETURN 1; END; SELECT f() FROM dual"] { if refused(s, .Oracle) == "" { bad.push("\n$s") } }
+    assert bad == ""
+}
+
+test "Oracle: an error is placed where the query names what it complains about" {
+    let s = "SELECT 1 FROM dual;\n\nSELECT *\nFROM missing"
+    let p = pieces(s, .Oracle)[1].clone()
+    assert error_line(p, "ORA-00942: table or view \"BM_1\".\"MISSING\" does not exist\nHelp: \"x\"", 0) == 4
+    assert error_line(p, "ORA-00942: table or view does not exist", 0) == 3
+}
+
+test "Oracle: a table where everything is automatic can also be inserted into" {
+    assert template(.Insert, .Oracle, table_name(.Oracle, "", "T"), [Field { name: "ID", kind: "NUMBER", key: true, automatic: true }], .En) == "INSERT INTO T (ID) VALUES (DEFAULT);"
+    assert template(.Select, .Oracle, table_name(.Oracle, "", "Order Lines"), [Field { name: "Note", kind: "CLOB" }, Field { name: "ID", kind: "NUMBER" }], .En) == "SELECT \"Note\", ID\nFROM \"Order Lines\";"
+}
+
+test "Oracle: what confuses its driver is written in another way that means the same" {
+    assert for_driver("SELECT 'a  b' x -- it's\n, 'c' FROM dual /* don't\n\"it's\" */") == "SELECT 'a  b' x -- it s\n, 'c' FROM dual /* don t\n\"it s\" */"
+    assert for_driver("SELECT q'[it's  ñ]', nq'!a'b!', Q'{}', N'x', \"it's\", 'it''s -- y' FROM faq") == "SELECT 'it''s  ñ', n'a''b', '', N'x', \"it's\", 'it''s -- y' FROM faq"
+    for t in ["", "q", "q'", "q'[a", "'", "--", "/*'", "SELECT 1 FROM dual"] { let x = for_driver(t); assert x.len() == t.len() }
+}
+
+priv fn bare_schema(s: str) -> str { without_schema(s, "BM_1", ["ORDERS"]) }
+
+test "the name of the schema is removed only where it is one" {
+    for x in [("BM_1.t", "t"), ("bm_1.t + \"BM_1\".\"T\"", "t + \"T\""), ("\"BM_1\".\"ISEQ\".nextval", "\"ISEQ\".nextval"), ("x.BM_1.t", "x.BM_1.t"), ("BM_10.t", "BM_10.t"), ("\"bm_1\".t", "\"bm_1\".t"), ("'BM_1.t' -- BM_1.t", "'BM_1.t' -- BM_1.t"), ("BM_1 + 1", "BM_1 + 1"), ("a@BM_1.net", "a@BM_1.net")] { assert bare_schema(x.0) == x.1 }
+    // Its own name can be written in several ways.
+    assert bare_schema("TRIGGER BM_1.t1\nON BM_1.\"ORDERS\"") == "TRIGGER t1\nON ORDERS" && bare_schema("on orders") == "on ORDERS" && bare_schema("x.orders") == "x.orders"
+}
