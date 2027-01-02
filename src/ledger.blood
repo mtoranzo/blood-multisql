@@ -1,5 +1,5 @@
 /// What the program remembers about each database: its details and which scripts were already committed there.
-/// It is in %APPDATA%\BloodMultiSQL\ledger.json. A database is recognized by address, port and name.
+/// It is in ledger.json, in the folder of the settings. A database is recognized by address, port and name.
 namespace bmsql.ledger
 
 @derive(std.Eq, std.Json) pub struct Facts {

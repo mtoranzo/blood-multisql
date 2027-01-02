@@ -1,0 +1,106 @@
+/// Where everything is saved: a folder next to the program, so that it can be carried, or shared by a program such as OneDrive, with its settings.
+namespace bmsql.home
+
+/// Name of the folder, next to the program.
+pub const FOLDER: str = "BloodMultiSQL-Data"
+
+/// What happened when looking for the folder.
+///   Ready: it was there, or it is a new one. Given: `BMSQL_CONFIG` says which. Copied: it was just filled with the settings of Windows' folder.
+///   Unwritable, Uncopied: Windows' folder is used, as in earlier versions. Incomplete: its settings aren't there, but other files are.
+@derive(Copy, Eq) pub enum Origin { Ready, Given, Copied, Unwritable, Uncopied, Incomplete }
+
+/// `beside` is the folder next to the program, even if it isn't the one that is used.
+pub struct Home { pub dir: str, pub runs: str, pub origin: Origin = .Ready, pub beside: str = "", pub old: str = "" }
+
+/// Files that are copied, besides the runs. The settings go last: when they are there, the copy is complete.
+const OTHERS: [str; 3] = ["ledger.json", "queries.json", "snippets.json"]
+
+/// It says which PC is copying. The programs that synchronize leave the .tmp files aside, but if it arrives to another one, it isn't its copy.
+const COPYING: str = "copying.tmp"
+
+pub fn find(program: str, lang: bmsql.lang.Lang) -> Home needs { std.sys.Env, std.sys.Fs, bmsql.credentials.Api } {
+    // Tests use it to leave the real settings alone.
+    if std.sys.Env.var("BMSQL_CONFIG") is .Some(c) { return Home { dir: c.clone(), runs: "$c\\runs", origin: .Given } }
+    let old = "${std.sys.Env.var("APPDATA") ?? "."}\\BloodMultiSQL"
+    let old_runs = "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\BloodMultiSQL\\runs"
+    // The folder of a drive already ends with its bar.
+    let beside = "${if program.ends_with("\\") { program[0..program.len() - 1].clone() } else { program.clone() }}\\$FOLDER"
+    let here = Home { dir: beside.clone(), runs: "$beside\\runs", beside: beside.clone(), old: old.clone() }
+    let windows = Home { dir: old.clone(), runs: old_runs.clone(), origin: .Unwritable, beside: beside.clone(), old: old.clone() }
+    let pc = std.sys.Env.var("COMPUTERNAME") ?? "?"
+    if program.len() == 0 { return windows }
+    let settled = is_there("$beside\\config.json")
+    let mine = !settled && copying(beside) == pc
+    if !settled && !mine {
+        let started = is_there("$beside\\runs")
+        for f in OTHERS { if is_there("$beside\\$f") { started = true } }
+        if started { here.origin = .Incomplete; return here }
+    }
+    if !writable(beside) { return windows }
+    if settled { return here }
+    match fill(beside, old, old_runs, pc, lang) {
+        .Some(copied) => { if copied { here.origin = .Copied }; here }
+        .None => { windows.origin = .Uncopied; windows }
+    }
+}
+
+/// If it can't be known, it is there: nothing is written over it.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } }
+
+/// PC that was copying the settings and didn't finish, or nothing.
+priv fn copying(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir\\$COPYING") catch { _ => "" } }
+
+/// Tries it for real: the permissions of a folder don't tell about a disk that is read-only.
+priv fn writable(dir: str) -> bool needs { std.sys.Fs } {
+    let path = "$dir\\writing.tmp"
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, std.bytes.of_str(""))?; std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Fills a new folder with what the earlier versions saved, which stays where it was. Returns whether there was something; None if it couldn't be copied whole.
+priv fn fill(dir: str, old: str, old_runs: str, pc: str, lang: bmsql.lang.Lang) -> Option<bool> needs { std.sys.Fs, bmsql.credentials.Api } {
+    let found = false
+    let named = false
+    let c = bmsql.config.blank(lang)
+    let done = try {
+        std.sys.Fs.write_atomic("$dir\\$COPYING", std.bytes.of_str(pc))?
+        if std.sys.Fs.exists(old_runs)? { found = true; copy_folder(old_runs, "$dir\\runs")? }
+        for f in OTHERS { if std.sys.Fs.exists("$old\\$f")? { found = true; let _ = std.sys.Fs.copy_file("$old\\$f", "$dir\\$f")? } }
+        let damaged = false
+        if std.sys.Fs.exists("$old\\config.json")? {
+            found = true
+            // A damaged file is copied as it is: it is reported when it is opened.
+            try { c = bmsql.config.load(old, lang)? } catch { bmsql.config.Error.Failed { .. } => damaged = true }
+        }
+        if damaged { let _ = std.sys.Fs.copy_file("$old\\config.json", "$dir\\config.json")?; true } else if !found { true } else {
+            if c.id.len() == 0 { name(mut c, true); named = true }
+            try { bmsql.config.save(dir, c, lang)?; true } catch { bmsql.config.Error.Failed { .. } => false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if done { let _ = try std.sys.Fs.remove("$dir\\$COPYING"); return .Some(found) }
+    // The next time it starts again, with another `id`.
+    if named { for s in c.servers { bmsql.credentials.delete(c.id, s.id) } }
+    .None
+}
+
+priv fn copy_folder(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for x in std.sys.Fs.list(from)? { if x.kind == .File { let _ = std.sys.Fs.copy_file("$from\\${x.name}", "$to\\${x.name}")? } }
+}
+
+/// Gives the settings their `id`. With `adopt`, they are the ones of Windows' folder, and the passwords that earlier versions saved are theirs.
+pub fn name(mut c: bmsql.config.Config, adopt: bool) needs { bmsql.credentials.Api } {
+    c.id = bmsql.vault.new_id()
+    if !adopt || c.id.len() == 0 { return }
+    for s in c.servers { if !s.windows { let _ = bmsql.credentials.adopt(c.id, s.id, s.tie()) } }
+}
+
+/// What the user has to know about where things are saved. Empty if there is nothing to say.
+pub fn Home.news(h: Home, lang: bmsql.lang.Lang) -> str {
+    match h.origin {
+        .Ready | .Given => ""
+        .Copied => lang.tr("The settings and the histories were copied to ${h.dir}, next to the application. From now on everything is saved there. What was in ${h.old} wasn't touched, and is no longer used.", "La configuración y los historiales se copiaron a ${h.dir}, junto a la aplicación. Desde ahora todo se guarda ahí. Lo que había en ${h.old} no se tocó, y ya no se usa.")
+        .Unwritable => lang.tr("The application can't write in ${h.beside}, so it saves everything in ${h.dir}, only for this PC. To take your settings to other PCs, move the application to a folder of yours.", "La aplicación no puede escribir en ${h.beside}, así que guarda todo en ${h.dir}, solo para esta PC. Para llevar tu configuración a otras PC, mové la aplicación a una carpeta tuya.")
+        .Uncopied => lang.tr("The settings couldn't be copied to ${h.beside}. The application goes on with the ones in ${h.dir}, and tries again the next time it opens. Check that there is free space on the disk.", "No se pudo copiar la configuración a ${h.beside}. La aplicación sigue con la de ${h.dir}, y vuelve a probar la próxima vez que se abra. Revisá que haya espacio libre en el disco.")
+        .Incomplete => lang.tr("${h.dir} has no config.json, although it has other files: it may not have finished synchronizing. Close the application and open it when it does. Meanwhile, nothing is saved there. If that file was lost, move the folder somewhere else to start again.", "En ${h.dir} falta config.json, aunque hay otros archivos: puede que no haya terminado de sincronizarse. Cerrá la aplicación y abrila cuando termine. Mientras tanto, ahí no se guarda nada. Si ese archivo se perdió, mové la carpeta a otro lugar para empezar de nuevo.")
+    }
+}

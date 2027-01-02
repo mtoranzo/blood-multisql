@@ -41,6 +41,9 @@ pub struct Desk {
     pub saved: std.sync.Mutex<Vec<Saved>>
     pub looks: std.sync.Mutex<Vec<Glance>>
     pub seen: std.sync.Mutex<Vec<Seen>>
+    /// Key to calculate, with its salt and its rounds, and the one that was calculated. The master password never goes through here.
+    pub keying: std.sync.Mutex<Option<(u64, str, u64)>>
+    pub keys: std.sync.Mutex<Option<(u64, Vec<u8>)>>
     pub installer: bmsql.driver.Installer
     pub quit_flag: std.sync.Atomic<bool>
 }
@@ -60,13 +63,15 @@ pub fn Desk.new(lang: bmsql.lang.Lang) -> Desk needs { std.tasks.Tasks } {
         saved: std.sync.Mutex.new<Vec<Saved>>([])
         looks: std.sync.Mutex.new<Vec<Glance>>([])
         seen: std.sync.Mutex.new<Vec<Seen>>([])
+        keying: std.sync.Mutex.new<Option<(u64, str, u64)>>(.None)
+        keys: std.sync.Mutex.new<Option<(u64, Vec<u8>)>>(.None)
         installer: bmsql.driver.Installer.new()
         quit_flag: std.sync.Atomic.new(false)
     }
 }
 
 pub fn Desk.close(move m: Desk) {
-    let Desk { channel, reader, queries, orders, lookups, active, listings, readings, saved, looks, seen, installer, .. } = move m
+    let Desk { channel, reader, queries, orders, lookups, active, listings, readings, saved, looks, seen, keying, keys, installer, .. } = move m
     bmsql.driver.Installer.close(move installer)
     bmsql.runner.Channel.close(move channel)
     bmsql.reader.Reader.close(move reader)
@@ -79,6 +84,8 @@ pub fn Desk.close(move m: Desk) {
     let _ = std.sync.Mutex.into_inner(move saved)
     let _ = std.sync.Mutex.into_inner(move looks)
     let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move keying)
+    let _ = std.sync.Mutex.into_inner(move keys)
 }
 
 pub fn Desk.ask(m: Desk, move o: Order) {
@@ -142,10 +149,15 @@ pub fn serve(m: Desk, lookups: bool) needs { bmsql.odbc.Api, std.tasks.Tasks, st
     std.sync.WaitFlag.close(move f)
 }
 
-/// Looks whether files are there, until the program closes. It has its own threads: a computer that doesn't answer holds one for many seconds.
-pub fn serve_looks(m: Desk) needs { std.sys.Fs } {
+/// Calculates the key of the master password that was just typed.
+pub fn Desk.ask_key(m: Desk, id: u64, salt: str, rounds: u64) { m.keying.with { mut v => v = .Some((id, salt.clone(), rounds)) } }
+
+/// Looks whether files are there, and calculates the key of the master password, until the program closes. It has its own threads: a computer that doesn't answer holds one for many seconds.
+pub fn serve_looks(m: Desk) needs { std.sys.Fs, bmsql.credentials.Api } {
     let f = std.sync.WaitFlag.new()
     while !m.quit_flag.load(.SeqCst) {
+        let wanted = m.keying.with { mut v => std.mem.take(mut v) }
+        if wanted is .Some((id, salt, rounds)) { let key = bmsql.vault.derive(salt, rounds); m.keys.with { mut v => v = .Some((id, key.clone())) } }
         let next: Option<Glance> = m.looks.with { mut v => if v.len() == 0 { .None } else { try { .Some(v.remove(0)?) } catch { std.NotFound => .None } } }
         if next is .Some(g) {
             let looks: Vec<(str, bmsql.recent.Look)> = []

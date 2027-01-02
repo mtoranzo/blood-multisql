@@ -46,6 +46,12 @@ int64_t bmsql_paste(uint16_t *out, size_t cap) {
     return n;
 }
 
+// Full path of this program.
+int32_t bmsql_program(uint16_t *out, size_t cap) {
+    DWORD n = GetModuleFileNameW(NULL, (wchar_t *)out, (DWORD)cap);
+    return n > 0 && n < cap ? (int32_t)n : -1;
+}
+
 int32_t bmsql_dark(void) {
     // BMSQL_THEME forces "light" or "dark".
     wchar_t theme[16];

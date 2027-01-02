@@ -6,7 +6,7 @@
 
 La aplicación tiene tres espacios, en las pestañas de arriba: **Explorar**, **Ejecutar en varias bases** y **Comparar estructuras**. Podés cambiar de espacio cuando quieras sin perder nada.
 
-Empezá por agregar tus servidores, con **Agregar…** en Explorar. Windows pide la contraseña y la guarda en su Administrador de credenciales. **Probar conexión** revisa los datos antes de guardar. Elegí el **ambiente** de cada servidor: Producción, Prueba o Desarrollo. El **alias** es opcional, y aparece en gris al lado del nombre.
+Empezá por agregar tus servidores, con **Agregar…** en Explorar. Windows pide la contraseña y la guarda en su Administrador de credenciales, o [cifrada con tu contraseña maestra](#contraseña-maestra). **Probar conexión** revisa los datos antes de guardar. Elegí el **ambiente** de cada servidor: Producción, Prueba o Desarrollo. El **alias** es opcional, y aparece en gris al lado del nombre.
 
 ### Conectarse a Oracle
 
@@ -308,15 +308,45 @@ La aplicación usa español si Windows está en español, e inglés en cualquier
 
 ## Dónde guarda
 
-`%APPDATA%\BloodMultiSQL\config.json`: servidores, listas, scripts elegidos, dónde están los archivos recientes y el texto de las consultas abiertas, sin contraseñas ni resultados.
+En la carpeta `BloodMultiSQL-Data`, al lado de `BloodMultiSQL.exe`. Si lo instalaste, es `%LOCALAPPDATA%\Programs\Blood MultiSQL\BloodMultiSQL-Data`. Actualizar y desinstalar la conservan.
 
-`%APPDATA%\BloodMultiSQL\ledger.json`: datos de cada base y scripts ya ejecutados.
+| Archivo | Qué tiene |
+| --- | --- |
+| `config.json` | Servidores, listas, scripts elegidos, dónde están los archivos recientes y el texto de las consultas abiertas, sin resultados. También las contraseñas de los servidores, cifradas, si elegiste una [contraseña maestra](#contraseña-maestra) |
+| `ledger.json` | Datos de cada base y scripts ya ejecutados |
+| `queries.json` | El historial de las consultas, con su SQL, que puede tener datos sensibles. No tiene las filas que devolvieron |
+| `snippets.json` | Los fragmentos |
+| `runs` | El historial de las ejecuciones en varias bases. Incluye el SQL y los mensajes, que pueden tener datos sensibles. Las filas de los SELECT no se guardan. No se borra solo |
 
-`%APPDATA%\BloodMultiSQL\queries.json`: el historial de las consultas, con su SQL, que puede tener datos sensibles. No tiene las filas que devolvieron.
+La primera vez, la aplicación copia lo que las versiones anteriores guardaban en `%APPDATA%\BloodMultiSQL` y `%LOCALAPPDATA%\BloodMultiSQL`, y las contraseñas de esta PC. Lo que había ahí no se toca ni se vuelve a usar.
 
-`%APPDATA%\BloodMultiSQL\snippets.json`: los fragmentos.
+Si no puede escribir al lado del `.exe`, como en `Program Files`, usa esas carpetas de Windows y lo avisa cada vez que se abre.
 
-`%LOCALAPPDATA%\BloodMultiSQL\runs`: el historial de las ejecuciones en varias bases. Incluye el SQL y los mensajes, que pueden tener datos sensibles. Las filas de los SELECT no se guardan. No se borra solo.
+### Usarlo en varias PC
+
+Tené la carpeta de la aplicación, con el `.exe` y `BloodMultiSQL-Data`, en OneDrive, Google Drive o un servicio parecido, y abrila desde ahí en cada PC. Si lo instalaste, copiá `BloodMultiSQL.exe` y `BloodMultiSQL-Data` a esa carpeta, y usá esa copia de ahí en adelante.
+
+- **Cerrala en una PC, y dejá que termine de sincronizar antes de abrirla en la otra.** Si las dos la tienen abierta, vale lo último que se guarde. Eso incluye el registro de los [scripts ya ejecutados](#scripts-ya-ejecutados): puede faltar lo que ejecutó la otra, y no te avisaría antes de ejecutarlo de nuevo.
+- Si `config.json` todavía no llegó, la aplicación lo avisa y no guarda nada. Cerrala y abrila de nuevo más tarde.
+- Los archivos `.sql` no están en la carpeta: se guarda su ruta completa. Si uno no está en esta PC, la aplicación lo avisa, y su script o su pestaña quedan en su lugar.
+- Cada PC necesita los [controladores](#controladores) de sus motores.
+- **El servicio recibe todo lo de la tabla de arriba**: las direcciones y los usuarios de los servidores, y el SQL de las consultas abiertas y de los historiales. Nada de eso va cifrado. Solo las contraseñas.
+
+### Contraseña maestra
+
+Sin ella, las contraseñas de los servidores están solo en esta PC, en el Administrador de credenciales de Windows, y las escribís de nuevo en cada una. Con ella se guardan cifradas en `config.json`, y en cada PC nueva escribís solo la contraseña maestra, una vez.
+
+La aplicación la ofrece cuando guardás la primera contraseña de un servidor, o cuando trae tu configuración de una versión anterior. Si la dejás para después, está en **Listas y servidores**, el engranaje de **Ejecutar en varias bases**, con **Contraseña maestra**.
+
+- Necesita al menos 12 caracteres. Elegí una larga, por ejemplo varias palabras: quien consiga el archivo puede probar sin límite.
+- No se guarda en ningún lado. Cada PC guarda en el Administrador de credenciales la clave que sale de ella, para tu usuario de Windows.
+- **Cambiarla…** cifra todas las contraseñas de nuevo. Las otras PC van a pedir la nueva. No pide la actual, así que también es la salida si la olvidaste y una PC todavía la recuerda.
+- **La olvidé**, en una PC que no la recuerda, borra las contraseñas guardadas de los servidores después de confirmar, para empezar de nuevo. No se pierde nada más.
+- Si en el archivo se altera la dirección, el puerto, el usuario o la confianza en el certificado de un servidor, su contraseña no se usa, y la aplicación avisa que falta. Revisá los datos del servidor antes de escribirla de nuevo. El resto del archivo, como los ambientes y las listas, no tiene esa protección.
+
+Cambiar la contraseña maestra no protege las copias del archivo que alguien ya tenga, ni las versiones anteriores que conservan OneDrive o Google Drive. Si creés que alguien lo consiguió, cambiá las contraseñas de los servidores.
+
+Se probó copiando la carpeta de un lugar a otro en la misma PC, con un SQL Server local. Falta probarlo con OneDrive o Google Drive, y en dos PC de verdad.
 
 ## Rendimiento
 
@@ -401,7 +431,7 @@ Para repetirla, con los contenedores y la contraseña de las [pruebas](#pruebas)
 powershell -ExecutionPolicy Bypass -File tests\measure.ps1
 ```
 
-Tarda una media hora, y abre y cierra la ventana muchas veces. Crea las bases `measure_01` a `measure_30`, `measure_large_1` y `measure_large_2` en los contenedores, en Oracle los esquemas `BM_1` a `BM_3`, y tres contraseñas en el Administrador de credenciales (`BloodMultiSQL/9001` a `9003`), y borra todo al final. **Si esas bases o esquemas ya existen, los elimina.** Los resultados quedan en `bin\measure`.
+Tarda una media hora, y abre y cierra la ventana muchas veces. Crea las bases `measure_01` a `measure_30`, `measure_large_1` y `measure_large_2` en los contenedores, en Oracle los esquemas `BM_1` a `BM_3`, y tres contraseñas en el Administrador de credenciales (`BloodMultiSQL/measure/9001` a `9003`), y borra todo al final. **Si esas bases o esquemas ya existen, los elimina.** Los resultados quedan en `bin\measure`.
 
 ## Pruebas
 
@@ -435,4 +465,4 @@ Los controladores que instala la aplicación tienen su propia prueba, que los de
 .\bin\drivers.exe | Out-Host
 ```
 
-`BMSQL_CONFIG` cambia la carpeta de configuración, `BMSQL_LANG` fuerza el idioma (`en` o `es`) y `BMSQL_THEME` el tema (`light` o `dark`). `BMSQL_DRIVERS=missing` esconde los controladores instalados, y mientras esté puesta no se instala ninguno.
+`BMSQL_CONFIG` cambia la carpeta de datos, `BMSQL_LANG` fuerza el idioma (`en` o `es`) y `BMSQL_THEME` el tema (`light` o `dark`). `BMSQL_DRIVERS=missing` esconde los controladores instalados, y mientras esté puesta no se instala ninguno.

@@ -162,6 +162,7 @@ priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32
         .Lists => lists(s, t, mut v, w, std.num.min(440.0, height - 200.0))
         .Server => server(s, t, mut v, std.num.min(560.0, limit))
         .Driver => driver_dialog(s, t, mut v, std.num.min(620.0, limit))
+        .Master => master_dialog(s, t, mut v, std.num.min(560.0, limit))
         .Confirm => confirm(s, t, mut v, std.num.min(620.0, limit))
         .Preview => dialog_box(mut v, s, t, "d_preview", t.lang.tr("Preview: ${s.cfg.lists[s.cfg.list].dbs[s.preview_db].name}", "Vista previa: ${s.cfg.lists[s.cfg.list].dbs[s.preview_db].name}"), w, { mut v =>
             paragraph(mut v, t.ink, "p", preview_text(t.lang), u)
@@ -194,8 +195,9 @@ priv fn dialogs(s: State, t: Theme, mut v: ui.View<Msg>, width: f32, height: f32
                 (t.lang.tr("Lists and servers", "Listas y servidores"), "${s.dir}\\config.json"),
                 (t.lang.tr("Database details and scripts already run", "Datos de cada base y scripts ya ejecutados"), "${s.dir}\\ledger.json"),
                 (t.lang.tr("Runs: date, SQL, messages and status per database", "Ejecuciones: fecha, SQL, mensajes y estado por base"), s.history_dir.clone()),
+                (t.lang.tr("Query history and snippets", "Historial de consultas y fragmentos"), "${s.dir}\\queries.json, snippets.json"),
                 (t.lang.tr("SELECT rows", "Filas de los SELECT"), t.lang.tr("In memory only, unless you export them: they may hold sensitive data", "Solo en memoria, salvo que las exportes: pueden tener datos sensibles")),
-                (t.lang.tr("Passwords", "Contraseñas"), t.lang.tr("Windows Credential Manager", "Administrador de credenciales de Windows")),
+                (t.lang.tr("Passwords", "Contraseñas"), if s.cfg.vault.exists() { t.lang.tr("In the same file as the servers, encrypted with your master password", "En el mismo archivo que los servidores, cifradas con tu contraseña maestra") } else { t.lang.tr("Only on this PC, in Windows Credential Manager", "Solo en esta PC, en el Administrador de credenciales de Windows") }),
             ]
             for i in 0..rows.len() {
                 v.row_at("f", i, ui.Box { gap: 12.0 }) { mut v =>
@@ -493,6 +495,7 @@ priv fn lists(s: State, t: Theme, mut v: ui.View<Msg>, w: f32, height: f32) {
         }
         problem(mut v, t, s.form_error, u)
     }) { mut v =>
+        button(mut v, t, "master", t.lang.tr("Master password", "Contraseña maestra"), "lock", .Flat, !s.read_only, .Secret(.Show))
         v.space()
         button(mut v, t, "use", t.lang.tr("Use this list", "Usar esta lista"), "", .Primary, true, .ListUse)
         button(mut v, t, "close", t.lang.tr("Close", "Cerrar"), "", .Plain, true, .Close)
@@ -542,7 +545,7 @@ priv fn server(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
             labeled(mut v, t, "alias", t.lang.tr("Alias (optional)", "Alias (opcional)"), c) { mut v => field(mut v, s, t, C_ALIAS, t.lang.tr("Alias", "Alias"), t.lang.tr("For example, Customers", "Por ejemplo, Clientes"), .Fill) }
         }
         option(mut v, t, "cert", if sql { t.lang.tr("Trust the certificate even if it can't be verified", "Confiar en el certificado aunque no se pueda verificar") } else { t.lang.tr("Allow unencrypted connection", "Permitir conexión sin cifrar") }, mark(s.form.trust), true, .ServerTrust)
-        if !s.form.windows { paragraph(mut v, t.dim, "note", t.lang.tr("When you save, Windows asks for the password and stores it in Credential Manager.", "Al guardar, Windows pide la contraseña y la guarda en su Administrador de credenciales."), u) }
+        if !s.form.windows { paragraph(mut v, t.dim, "note", if s.cfg.vault.exists() { t.lang.tr("When you save, Windows asks for the password. It is saved encrypted with your master password.", "Al guardar, Windows pide la contraseña. Se guarda cifrada con tu contraseña maestra.") } else { t.lang.tr("When you save, Windows asks for the password and stores it in Credential Manager.", "Al guardar, Windows pide la contraseña y la guarda en su Administrador de credenciales.") }, u) }
         if s.driver.missing || s.driver.arrived { driver_offer(mut v, s, t, u) }
         if s.form.engine == .MySql && !s.driver.missing { paragraph(mut v, t.warn, "mysql", t.lang.tr("Only scripts that change data are accepted, because MySQL can't roll back schema changes. This engine hasn't been tested against a real server yet.", "Solo se aceptan scripts que cambian datos, porque MySQL no puede volver atrás los cambios de estructura. Este motor todavía no se probó contra un servidor real."), u) }
         if s.form.engine == .Oracle && !s.driver.missing { paragraph(mut v, t.warn, "oracle", t.lang.tr("Its schemas are listed as databases. Only scripts that change data are accepted, because Oracle can't roll back schema changes.", "Sus esquemas se ven como bases. Solo se aceptan scripts que cambian datos, porque Oracle no puede volver atrás los cambios de estructura."), u) }

@@ -57,8 +57,10 @@ public static class Bench {
     public static double Busy(int ms) { long i, k, u, i2, k2, u2; GetSystemTimes(out i, out k, out u); Thread.Sleep(ms); GetSystemTimes(out i2, out k2, out u2); return 100.0 * (1.0 - (double)(i2 - i) / ((k2 - k) + (u2 - u))); }
 
     public static bool Has(string t) { IntPtr c; if (!CredReadW(t, 1, 0, out c)) return false; CredFree(c); return true; }
-    public static void Save(string t, string user, string password) {
-        var c = new Cred { type = 1, target = t, user = user, persist = 1, size = password.Length * 2, blob = Marshal.StringToCoTaskMemUni(password) };
+    // The comment tells whose password it is, as the application writes it.
+    public static void Save(string t, string user, string password, string login) {
+        var mark = BitConverter.ToString(System.Security.Cryptography.SHA256.Create().ComputeHash(System.Text.Encoding.UTF8.GetBytes(login))).Replace("-", "").ToLower();
+        var c = new Cred { type = 1, target = t, comment = mark, user = user, persist = 1, size = password.Length * 2, blob = Marshal.StringToCoTaskMemUni(password) };
         try { if (!CredWriteW(ref c, 0)) throw new Exception("Credential Manager: error " + Marshal.GetLastWin32Error()); } finally { Marshal.ZeroFreeCoTaskMemUnicode(c.blob); }
     }
 }
@@ -124,7 +126,7 @@ function Write-Settings($folder, $full, $large) {
     $dbs = @(1..30 | ForEach-Object { @{ server = 9001; name = 'measure_{0:00}' -f $_; include = $true } })
     $server = 9001; $first = 'measure_01'
     if ($large) { $server = $large.id; $first = $large.first; $dbs = @($large.dbs | ForEach-Object { @{ server = $server; name = $_; include = $true } }) }
-    $c = @{ version = 2; next_id = 9010; servers = $servers; lists = @(@{ name = 'Main list'; dbs = $dbs }); list = 0; files = @(); parallel = 6; row_limit = 0 }
+    $c = @{ version = 2; id = 'measure'; next_id = 9010; servers = $servers; lists = @(@{ name = 'Main list'; dbs = $dbs }); list = 0; files = @(); parallel = 6; row_limit = 0 }
     if ($full) {
         [IO.File]::WriteAllText("$folder\amounts.sql", "UPDATE orders SET amount = amount + 1 WHERE customer_id <= 50;`nINSERT INTO notes (order_id, note) SELECT id, 'checked' FROM orders WHERE customer_id = 1;`nDELETE FROM notes WHERE note = 'checked';`nSELECT status, COUNT(*) AS orders, SUM(amount) AS total FROM orders GROUP BY status;")
         $c.files = @(@{ path = "$folder\amounts.sql"; include = $true; only = 0 })
@@ -210,7 +212,7 @@ function Measure-Large($e, $n) {
 
 if (Get-Process blood, clang, lld-link -ErrorAction SilentlyContinue) { throw 'Something is compiling: wait until it ends.' }
 $password = (@(Get-Content (Join-Path $PSScriptRoot '.env')) -match '^BMSQL_PWD=')[0].Substring(10)
-$creds = @('BloodMultiSQL/9001', 'BloodMultiSQL/9002', 'BloodMultiSQL/9003')
+$creds = @('BloodMultiSQL/measure/9001', 'BloodMultiSQL/measure/9002', 'BloodMultiSQL/measure/9003')
 foreach ($c in $creds) { if ([Bench]::Has($c)) { throw "There is already a password named $c in Credential Manager. Delete it to measure." } }
 "The window of the application is going to open and close about $($starts + $copies + $sessions * 3 + 4) times, for about half an hour. It doesn't use your mouse or your keyboard, but it may come to the front. For good numbers, don't use the PC meanwhile."
 $before = @{}; foreach ($k in 'BMSQL_CONFIG', 'BMSQL_LANG', 'BMSQL_THEME', 'BMSQL_PWD') { $before[$k] = [Environment]::GetEnvironmentVariable($k) }
@@ -218,7 +220,7 @@ $before = @{}; foreach ($k in 'BMSQL_CONFIG', 'BMSQL_LANG', 'BMSQL_THEME', 'BMSQ
 try {
     $env:BMSQL_LANG = 'en'; $env:BMSQL_THEME = 'light'
     $env:BMSQL_PWD = $password
-    [Bench]::Save($creds[0], 'sa', $password); [Bench]::Save($creds[1], 'postgres', $password); [Bench]::Save($creds[2], 'SYSTEM', $password)
+    [Bench]::Save($creds[0], 'sa', $password, 'SQL Server|127.0.0.1|14333|false|sa|true'); [Bench]::Save($creds[1], 'postgres', $password, 'PostgreSQL|127.0.0.1|54329|false|postgres|true'); [Bench]::Save($creds[2], 'SYSTEM', $password, 'Oracle|127.0.0.1|15219/freepdb1|false|SYSTEM|true')
     'Creating the databases'; [void](Invoke-Measure 'prepare')
     Measure-Openings
     Wait-Calm 'running and querying'

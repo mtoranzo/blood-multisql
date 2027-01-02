@@ -1,4 +1,4 @@
-/// Servers, lists and chosen scripts. Saved in %APPDATA%\BloodMultiSQL\config.json, without passwords.
+/// Servers, lists and chosen scripts. Saved in config.json, in the folder that `bmsql.home` says. The passwords are only there encrypted: see `bmsql.vault`.
 namespace bmsql.config
 
 @derive(std.Eq, std.Json) pub struct Server {
@@ -17,6 +17,8 @@ namespace bmsql.config
     pub alias: str = ""
     /// Service of an Oracle server. It has its own field because the address and the port aren't enough: a machine can have several services, and each one is another server.
     pub service: str = ""
+    /// Its password, encrypted. Empty if there is none, or if it is only in Credential Manager.
+    pub sealed: str = ""
 }
 
 @derive(Copy, std.Eq, std.Json) pub enum Environment { Production, Test, Development }
@@ -57,6 +59,10 @@ pub fn File.engine(a: File) -> Option<bmsql.sql.Engine> { match a.only { 1 => .S
 @derive(std.Eq, std.Json) pub struct Config {
     /// Up to version 1 the environment was in the list and not in the server.
     pub version: u64 = 1
+    /// Random and different in each folder of settings. Earlier versions didn't have it.
+    pub id: str = ""
+    /// How the passwords are encrypted, if the user chose a master password.
+    pub vault: bmsql.vault.Vault = bmsql.vault.Vault {}
     pub next_id: u64 = 1
     pub servers: Vec<Server> = []
     pub lists: Vec<List> = []
@@ -117,17 +123,6 @@ pub fn Config.environment(c: Config, l: List) -> Option<Environment> {
     let out: Option<Environment> = .None
     for b in l.dbs { if c.server(b.server) is .Some(s) { out = .Some(most_delicate(s.environment, out ?? s.environment)) } }
     out
-}
-
-/// `BMSQL_CONFIG` changes the folder; tests use it to leave the real settings alone.
-pub fn folder() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BMSQL_CONFIG") is .Some(c) { return c.clone() }
-    "${std.sys.Env.var("APPDATA") ?? "."}\\BloodMultiSQL"
-}
-
-pub fn history_folder() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BMSQL_CONFIG") is .Some(c) { return "$c\\runs" }
-    "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\BloodMultiSQL\\runs"
 }
 
 /// Versions up to 0.2 stored the settings with names in Spanish.
@@ -238,6 +233,12 @@ pub fn Server.initial_db(s: Server) -> str { match s.engine { .SqlServer => "mas
 
 /// Who a password belongs to.
 pub fn Server.login(s: Server) -> str { "${s.engine.name()}|${s.host}|${s.place()}|${s.windows}|${s.user}" }
+
+/// What its password is tied to: whose it is, and whether the certificate is checked. Without the last one, whoever alters the file could read it on its way.
+pub fn Server.tie(s: Server) -> str { "${s.login()}|${s.trust}" }
+
+/// What its encrypted password is tied to. Whoever alters the file can't take it to another address, nor to another server.
+pub fn Server.bound(s: Server, folder: str) -> str { "$folder|${s.id}|${s.tie()}" }
 
 /// The port, with the service if it is of Oracle.
 priv fn Server.place(s: Server) -> str { if s.engine == .Oracle { "${s.port}/${std.text.lower(s.service)}" } else { s.port.clone() } }

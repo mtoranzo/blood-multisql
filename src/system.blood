@@ -8,6 +8,7 @@ pub extern service Api {
     fn paste(mut out: [u16]) -> i64 = "bmsql_paste"
     fn dark() -> i32 = "bmsql_dark"
     fn spanish() -> i32 = "bmsql_spanish"
+    fn program(mut out: [u16]) -> i32 = "bmsql_program"
     fn watch_menu_key() = "bmsql_menu_key"
     fn notify(title: [u16], text: [u16]) -> i32 = "bmsql_notify"
 }
@@ -72,6 +73,14 @@ pub fn paste() -> str needs { Api } {
 
 /// Windows is in dark mode.
 pub fn dark() -> bool needs { Api } { Api.dark() != 0 }
+
+/// Folder where this program is. Empty if Windows doesn't say it.
+pub fn program_folder() -> str needs { Api } {
+    let buf = Vec.filled<u16>(4096, 0)
+    let n = Api.program(mut buf)
+    if n <= 0 { return "" }
+    bmsql.recent.folder(std.utf16.utf16_to_utf8_lossy(buf[0..n.to_u64()]))
+}
 
 /// The menu key arrives as F10, which `ui` does tell apart.
 pub fn watch_menu_key() needs { Api } { Api.watch_menu_key() }

@@ -6,7 +6,7 @@
 
 The application has three spaces, in the tabs at the top: **Explore**, **Run on many databases** and **Compare structures**. You can change space at any time without losing anything.
 
-Start by adding your servers, with **Add…** in Explore. Windows asks for the password and stores it in Credential Manager. **Test connection** checks the details before saving. Choose the **environment** of each server: Production, Test or Development. The **alias** is optional, and appears in gray next to the name.
+Start by adding your servers, with **Add…** in Explore. Windows asks for the password and stores it in Credential Manager, or [encrypted with your master password](#master-password). **Test connection** checks the details before saving. Choose the **environment** of each server: Production, Test or Development. The **alias** is optional, and appears in gray next to the name.
 
 ### Connecting to Oracle
 
@@ -309,15 +309,45 @@ The application is in Spanish when Windows is in Spanish, and in English otherwi
 
 ## Where data is stored
 
-`%APPDATA%\BloodMultiSQL\config.json`: servers, lists, chosen scripts, where the recent files are and the text of the open queries, without passwords or results.
+In the `BloodMultiSQL-Data` folder, next to `BloodMultiSQL.exe`. If you installed it, that is `%LOCALAPPDATA%\Programs\Blood MultiSQL\BloodMultiSQL-Data`. Updating and uninstalling keep it.
 
-`%APPDATA%\BloodMultiSQL\ledger.json`: details of each database and scripts already run.
+| File | What it has |
+| --- | --- |
+| `config.json` | Servers, lists, chosen scripts, where the recent files are and the text of the open queries, without results. Also the passwords of the servers, encrypted, if you chose a [master password](#master-password) |
+| `ledger.json` | Details of each database and scripts already run |
+| `queries.json` | The history of the queries, with their SQL, which may hold sensitive data. It doesn't have the rows they returned |
+| `snippets.json` | The snippets |
+| `runs` | The history of the runs on many databases. It includes the SQL and the messages, which may hold sensitive data. SELECT rows aren't saved. It is never deleted automatically |
 
-`%APPDATA%\BloodMultiSQL\queries.json`: the history of the queries, with their SQL, which may hold sensitive data. It doesn't have the rows they returned.
+The first time, the application copies what earlier versions saved in `%APPDATA%\BloodMultiSQL` and `%LOCALAPPDATA%\BloodMultiSQL`, and this PC's passwords. What was there isn't touched or used again.
 
-`%APPDATA%\BloodMultiSQL\snippets.json`: the snippets.
+If it can't write next to the `.exe`, as in `Program Files`, it uses those folders of Windows and says so each time it opens.
 
-`%LOCALAPPDATA%\BloodMultiSQL\runs`: the history of the runs on many databases. It includes the SQL and the messages, which may hold sensitive data. SELECT rows aren't saved. It is never deleted automatically.
+### Using it on several PCs
+
+Keep the folder of the application, with the `.exe` and `BloodMultiSQL-Data`, in OneDrive, Google Drive or a similar service, and open it from there on each PC. If you installed it, copy `BloodMultiSQL.exe` and `BloodMultiSQL-Data` to that folder, and use that copy from then on.
+
+- **Close it on one PC, and let it finish synchronizing before opening it on the other.** If both have it open, the last one that saves wins. That also applies to the record of the [scripts already run](#scripts-already-run): what the other one ran may be missing from it, and you wouldn't be warned before running it again.
+- If `config.json` hasn't arrived yet, the application says so and saves nothing. Close it and open it again later.
+- The `.sql` files aren't in the folder: their full paths are saved. If one isn't on this PC, the application says so, and its script or its tab stays in place.
+- Each PC needs the [drivers](#drivers) of its engines.
+- **The service gets everything in the table above**: the addresses and users of the servers, and the SQL of the open queries and of the histories. None of that is encrypted. Only the passwords are.
+
+### Master password
+
+Without it, the passwords of the servers are only on this PC, in Windows Credential Manager, and you type them again on each one. With it, they are saved encrypted in `config.json`, and on each new PC you only type the master password, once.
+
+The application offers it when you save the first password of a server, or when it brings your settings from an earlier version. If you leave it for later, it is in **Lists and servers**, the gear in **Run on many databases**, with **Master password**.
+
+- It needs at least 12 characters. Choose a long one, such as several words: whoever gets the file can try without limit.
+- It isn't saved anywhere. Each PC keeps in Credential Manager the key that comes from it, for your Windows user.
+- **Change it…** encrypts all the passwords again. The other PCs will ask for the new one. It doesn't ask for the current one, so it is also the way out if you forgot it and a PC still remembers it.
+- **I forgot it**, on a PC that doesn't remember it, deletes the saved passwords of the servers after confirming, so that you can start again. Nothing else is lost.
+- If the address, the port, the user or the trust in the certificate of a server is altered in the file, its password isn't used, and the application says that it is missing. Check the details of the server before typing it again. The rest of the file, such as the environments and the lists, has no such protection.
+
+Changing the master password doesn't protect the copies of the file that someone already has, nor the earlier versions that OneDrive or Google Drive keep. If you think that someone got it, change the passwords of the servers.
+
+It was tested by copying the folder from one place to another on the same PC, with a local SQL Server. It hasn't been tested with OneDrive or Google Drive, or on two real PCs.
 
 ## Performance
 
@@ -402,7 +432,7 @@ To repeat it, with the containers and the password of the [tests](#tests):
 powershell -ExecutionPolicy Bypass -File tests\measure.ps1
 ```
 
-It takes about half an hour, and opens and closes the window many times. It creates the databases `measure_01` to `measure_30`, `measure_large_1` and `measure_large_2` in the containers, in Oracle the schemas `BM_1` to `BM_3`, and three passwords in Credential Manager (`BloodMultiSQL/9001` to `9003`), and removes them at the end. **If those databases or schemas already exist, it drops them.** The results are left in `bin\measure`.
+It takes about half an hour, and opens and closes the window many times. It creates the databases `measure_01` to `measure_30`, `measure_large_1` and `measure_large_2` in the containers, in Oracle the schemas `BM_1` to `BM_3`, and three passwords in Credential Manager (`BloodMultiSQL/measure/9001` to `9003`), and removes them at the end. **If those databases or schemas already exist, it drops them.** The results are left in `bin\measure`.
 
 ## Tests
 
@@ -436,4 +466,4 @@ The drivers that the application installs have their own test, which downloads a
 .\bin\drivers.exe | Out-Host
 ```
 
-`BMSQL_CONFIG` changes the settings folder, `BMSQL_LANG` forces the language (`en` or `es`) and `BMSQL_THEME` the theme (`light` or `dark`). `BMSQL_DRIVERS=missing` hides the installed drivers, and while it is set none is installed.
+`BMSQL_CONFIG` changes the data folder, `BMSQL_LANG` forces the language (`en` or `es`) and `BMSQL_THEME` the theme (`light` or `dark`). `BMSQL_DRIVERS=missing` hides the installed drivers, and while it is set none is installed.

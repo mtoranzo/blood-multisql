@@ -37,10 +37,11 @@ From the root, in PowerShell. `blood.cmd` prepares the C++ environment and enter
 
 **Security**
 
-- Passwords live only in Windows Credential Manager. Never in files, projects, logs, reports, commits or test output. `tests/.env` is never printed or committed.
+- Passwords live only in Windows Credential Manager or, encrypted with the user's master password, in the settings file next to the application. The master password is never saved: each PC keeps only the key derived from it, in Credential Manager. Never in plain text in a file, and never in projects, logs, reports, commits or test output. `tests/.env` is never printed or committed.
 - This repository is public: no real servers, databases, customers or users, not even in screenshots. Use names like `sql-server-1` and `customers`.
 - Test only against the containers in `tests`. Never against the user's databases, unless they ask for it and say which one.
-- The credentials are named `BloodMultiSQL/<server id>`, and the user's real ones start at 1. Tests use ids from 9001 on and delete them afterwards.
+- The credentials are named `BloodMultiSQL/<folder id>/<server id>`, and the key of the master password `BloodMultiSQL/<folder id>/key`. Up to 0.6.0 they were `BloodMultiSQL/<server id>`. Tests use server ids from 9001 on and delete theirs afterwards, never the user's.
+- Without `BMSQL_CONFIG`, the application copies the user's settings from `%APPDATA%\BloodMultiSQL`. Tests that start it that way point `APPDATA` and `LOCALAPPDATA` to made-up folders.
 
 **Language**
 

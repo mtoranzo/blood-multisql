@@ -1,0 +1,97 @@
+namespace bmsql.home
+
+priv fn env(pairs: Vec<(str, str)>) -> std.sys.EnvMap { std.sys.EnvMap.from(pairs) catch { std.Malformed { .. } => std.sys.EnvMap.empty() } }
+
+priv fn pc(name: str) -> std.sys.EnvMap { env([("APPDATA", "C:\\$name\\Roaming"), ("LOCALAPPDATA", "C:\\$name\\Local"), ("COMPUTERNAME", name.clone())]) }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.make_dir_all(bmsql.recent.folder(path)); let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) }
+
+priv fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "(none)" } }
+
+const OLD: str = "{\"version\":2,\"next_id\":9003,\"servers\":[{\"id\":9001,\"name\":\"a\",\"host\":\"h\",\"user\":\"sa\",\"trust\":true},{\"id\":9002,\"name\":\"w\",\"host\":\"w\",\"windows\":true}],\"lists\":[{\"name\":\"Mine\",\"dbs\":[]}]}"
+
+/// What an earlier version left on the PC `A`.
+priv fn old_settings() needs { std.sys.Fs } {
+    put("C:\\A\\Roaming\\BloodMultiSQL\\config.json", OLD)
+    for f in OTHERS { put("C:\\A\\Roaming\\BloodMultiSQL\\$f", "old $f") }
+    put("C:\\A\\Local\\BloodMultiSQL\\runs\\1.json", "run")
+    bmsql.credentials.put_old(9001, "made up")
+    bmsql.credentials.put_old(9002, "of another one")
+}
+
+priv fn load(dir: str) -> bmsql.config.Config needs { std.sys.Fs } { try { bmsql.config.load(dir, .En)? } catch { bmsql.config.Error.Failed { .. } => bmsql.config.Config { version: 99 } } }
+
+test "a new folder goes next to the program, and BMSQL_CONFIG goes before it" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        provide { std.sys.Env.Fixed(pc("A")) } {
+            let h = find("D:\\Apps\\Blood", .En)
+            assert h.dir == "D:\\Apps\\Blood\\BloodMultiSQL-Data" && h.runs == "${h.dir}\\runs" && h.origin == .Ready && h.news(.En) == "" && !has("${h.dir}\\$COPYING")
+            assert find("D:\\", .En).dir == "D:\\BloodMultiSQL-Data"
+        }
+        provide { std.sys.Env.Fixed(env([("BMSQL_CONFIG", "C:\\x"), ("APPDATA", "C:\\A\\Roaming")])) } {
+            let h = find("D:\\Other", .En)
+            assert h.dir == "C:\\x" && h.runs == "C:\\x\\runs" && h.origin == .Given && !has("D:\\Other")
+        }
+    }
+}
+
+test "the settings of an earlier version are copied once, with their passwords, and stay where they were" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test, std.sys.Env.Fixed(pc("A")) } {
+        old_settings()
+        let h = find("D:\\App", .En)
+        assert h.origin == .Copied && h.news(.En).contains(h.dir) && text("${h.dir}\\runs\\1.json") == "run" && !has("${h.dir}\\$COPYING")
+        for f in OTHERS { assert text("${h.dir}\\$f") == "old $f" }
+        let c = load(h.dir)
+        assert c.id.len() == 32 && c.servers.len() == 2 && c.lists[0].name == "Mine" && !c.vault.exists()
+        assert bmsql.credentials.read(c.id, 9001, c.servers[0].tie()) == .Some("made up") && bmsql.credentials.read(c.id, 9002, c.servers[1].tie()) is .None
+        assert text("C:\\A\\Roaming\\BloodMultiSQL\\config.json") == OLD && bmsql.credentials.kept().len() == 3
+        // From then on the old ones aren't read, whatever they say.
+        put("C:\\A\\Roaming\\BloodMultiSQL\\config.json", "{}")
+        put("C:\\A\\Roaming\\BloodMultiSQL\\ledger.json", "newer")
+        assert find("D:\\App", .En).origin == .Ready && load(h.dir) == c && text("${h.dir}\\ledger.json") == "old ledger.json"
+        // Another folder of the same PC is another one.
+        put("C:\\A\\Roaming\\BloodMultiSQL\\config.json", OLD)
+        assert load(find("D:\\App2", .En).dir).id != c.id
+    }
+}
+
+test "a copy that was interrupted starts again, but only on its PC" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        old_settings()
+        put("D:\\App\\BloodMultiSQL-Data\\$COPYING", "A")
+        put("D:\\App\\BloodMultiSQL-Data\\ledger.json", "half")
+        // The folder reached another PC before it was complete.
+        provide { std.sys.Env.Fixed(pc("B")) } { let h = find("D:\\App", .En); assert h.origin == .Incomplete && h.news(.En).contains("config.json") && !has("${h.dir}\\config.json") }
+        provide { std.sys.Env.Fixed(pc("A")) } { let h = find("D:\\App", .En); assert h.origin == .Copied && text("${h.dir}\\ledger.json") == "old ledger.json" && load(h.dir).servers.len() == 2 }
+    }
+}
+
+test "settings that haven't finished synchronizing aren't mixed with the ones of the PC" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test, std.sys.Env.Fixed(pc("A")) } {
+        old_settings()
+        put("D:\\App\\BloodMultiSQL-Data\\queries.json", "of the other PC")
+        let h = find("D:\\App", .En)
+        assert h.origin == .Incomplete && !has("${h.dir}\\config.json") && !has("${h.dir}\\ledger.json") && text("${h.dir}\\queries.json") == "of the other PC"
+    }
+}
+
+test "damaged settings are copied as they are, and nothing is written over them" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test, std.sys.Env.Fixed(pc("A")) } {
+        put("C:\\A\\Roaming\\BloodMultiSQL\\config.json", "{\"servers\":")
+        let h = find("D:\\App", .En)
+        assert h.origin == .Copied && text("${h.dir}\\config.json") == "{\"servers\":" && load(h.dir).version == 99
+    }
+}
+
+test "if the folder can't be written, the one of Windows is used and it is said" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test, std.sys.Env.Fixed(pc("A")) } {
+        old_settings()
+        // A file with the name of the folder: nothing can be created inside.
+        put("D:\\App\\BloodMultiSQL-Data", "x")
+        let h = find("D:\\App", .En)
+        assert h.origin == .Unwritable && h.dir == "C:\\A\\Roaming\\BloodMultiSQL" && h.runs == "C:\\A\\Local\\BloodMultiSQL\\runs"
+        assert h.news(.En).contains("D:\\App\\BloodMultiSQL-Data") && h.news(.Es).contains(h.dir) && find("", .En).origin == .Unwritable
+    }
+}

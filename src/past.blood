@@ -1,4 +1,4 @@
-/// History of the queries of the explorer. It is in %APPDATA%\BloodMultiSQL\queries.json, apart from the runs on many databases.
+/// History of the queries of the explorer. It is in queries.json, in the folder of the settings, apart from the runs on many databases.
 /// The SQL may contain sensitive data: it is only kept if the setting says so.
 namespace bmsql.past
 

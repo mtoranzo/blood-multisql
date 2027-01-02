@@ -48,7 +48,7 @@ test "Oracle: the details are checked" {
 
 test "a server of an earlier version has no service, and its key doesn't change" {
     let s = std.json.decode<Server>("{\"id\":1,\"name\":\"S\",\"engine\":\"SqlServer\",\"host\":\"H\",\"port\":\"1433\",\"user\":\"sa\"}") catch { std.json.Bad { .. } => oracle() }
-    assert s.service == "" && s.db_key("Shop") == "sql server|h|1433|shop" && s.login() == "SQL Server|H|1433|false|sa"
+    assert s.service == "" && s.sealed == "" && s.db_key("Shop") == "sql server|h|1433|shop" && s.login() == "SQL Server|H|1433|false|sa"
 }
 
 test "validates the server details" {
@@ -82,6 +82,7 @@ test "reads the settings of the previous version" {
         let c = try { load("cfg", .En)? } catch { Error.Failed { .. } => blank(.En) }
         assert c.files.len() == 1 && !c.files[0].copied && c.project == "" && c.next_id == 2
         assert c.ignore == bmsql.sql.Ignore { spaces: true, names: true, comments: false }
+        assert c.id == "" && !c.vault.exists() && c.servers[0].sealed == ""
         assert c.queries.len() == 0 && c.row_limit == 100 && c.keep_queries && c.scripts.len() == 0
         assert c.lists[0].name == "A" && c.lists[0].dbs[0].name == "b"
         assert c.environment(c.lists[0]) == .Some(.Production) && c.servers[1].environment == .Production && c.version == 2

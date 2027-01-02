@@ -1,0 +1,283 @@
+namespace bmsql.window
+
+/// Three servers of a folder: one with password, one with the authentication of Windows and another one with password.
+priv fn folder(id: str) -> State {
+    let s = state()
+    s.own_folder = true
+    s.cfg.id = id.clone()
+    s.cfg.servers = [bmsql.config.Server { id: 9001, name: "a", host: "a", user: "sa" }, bmsql.config.Server { id: 9002, name: "w", host: "w", windows: true }, bmsql.config.Server { id: 9003, name: "b", host: "b", user: "sb" }]
+    s
+}
+
+/// The user types a password for a server, as `.ServerPassword` does.
+priv fn type_password(mut s: State, i: u64, p: str) needs { std.sys.Fs, bmsql.credentials.Api } {
+    let _ = try std.sys.Fs.write_atomic("typed", std.bytes.of_str(p))
+    let x = s.cfg.servers[i].clone()
+    assert bmsql.credentials.ask(s.cfg.id, x.id, x.tie(), x.user, x.name, .En)
+    s.keep_password(x.id)
+}
+
+/// The user chooses a master password, or types the one there is.
+priv fn type_master(mut s: State, p: str) needs { std.sys.Fs, bmsql.credentials.Api } {
+    s.master.choosing = !s.is_locked()
+    s.master.error = ""
+    s.master.salt = if s.master.choosing { bmsql.vault.new_salt() } else { s.cfg.vault.salt.clone() }
+    s.use_key(bmsql.vault.key_of(p, s.master.salt))
+}
+
+/// The application opens again with what is on the disk. `fresh`: on a PC that doesn't know the folder.
+priv fn reopen(fresh: bool) -> State needs { std.sys.Fs, bmsql.credentials.Api } {
+    if fresh { let _ = try std.sys.Fs.remove_tree("cred") }
+    let s = state()
+    s.cfg = try { bmsql.config.load("cfg", .En)? } catch { bmsql.config.Error.Failed { .. } => bmsql.config.blank(.En) }
+    s.own_folder = true
+    s.open_master(false)
+    s.next_notice()
+    s
+}
+
+priv fn on_disk() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("cfg\\config.json") catch { _ => "" } }
+
+test "with a master password the passwords go encrypted in the settings, and open on another PC" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        // The first password offers it. It isn't insisted on with the next one.
+        assert s.dialog == .Master && s.password(s.cfg.servers[0]) == .Some("first one")
+        s.close_master()
+        type_password(mut s, 2, "second one")
+        assert s.dialog == .NoneOpen && !on_disk().contains("first one")
+        type_master(mut s, "correct horse")
+        assert s.master.error == "" && s.master.done && s.sealed_count() == 2 && bmsql.credentials.kept() == ["BloodMultiSQL-f-key"]
+        assert !on_disk().contains("first one") && !on_disk().contains("correct horse") && s.password(s.cfg.servers[2]) == .Some("second one") && s.password(s.cfg.servers[1]) is .None
+        // The same PC doesn't ask again.
+        let again = reopen(false)
+        assert again.dialog == .NoneOpen && again.password(again.cfg.servers[0]) == .Some("first one")
+        // Another one asks once, and everything else works without it.
+        let r = reopen(true)
+        assert r.dialog == .Master && r.is_locked() && !r.master.changed && r.password(r.cfg.servers[0]) is .None
+        type_master(mut r, "wrong horse")
+        assert r.master.error.contains("isn't") && r.is_locked() && bmsql.credentials.kept().len() == 0
+        type_master(mut r, "correct horse")
+        assert r.master.error == "" && r.password(r.cfg.servers[0]) == .Some("first one") && !reopen(false).is_locked()
+        type_password(mut r, 0, "changed here")
+        assert reopen(false).password(r.cfg.servers[0]) == .Some("changed here") && bmsql.credentials.kept().len() == 1
+    }
+}
+
+test "a changed master password is asked for again, and nothing is deleted" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        type_master(mut s, "one")
+        let old = bmsql.credentials.read_key("f")
+        let sealed = s.cfg.servers[0].sealed.clone()
+        type_master(mut s, "two")
+        assert s.master.error == "" && s.cfg.servers[0].sealed != sealed && s.password(s.cfg.servers[0]) == .Some("first one")
+        // The other PC has the key of before.
+        assert bmsql.credentials.write_key("f", old)
+        let r = reopen(false)
+        assert r.dialog == .Master && r.master.changed && r.sealed_count() == 1 && bmsql.credentials.read_key("f") == old
+        type_master(mut r, "one")
+        assert r.master.error.len() > 0 && r.sealed_count() == 1
+        type_master(mut r, "two")
+        assert r.password(r.cfg.servers[0]) == .Some("first one") && !r.master.changed
+    }
+}
+
+test "altered settings never take a password to another address" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        // Only in Credential Manager, and the address was changed on another PC.
+        s.cfg.servers[0].host = "elsewhere"
+        assert s.password(s.cfg.servers[0]) is .None
+        s.cfg.servers[0].host = "a"
+        s.cfg.servers[0].trust = true
+        assert s.password(s.cfg.servers[0]) is .None
+        s.cfg.servers[0].trust = false
+        type_master(mut s, "one")
+        s.cfg.servers[0].host = "elsewhere"
+        assert s.password(s.cfg.servers[0]) is .None
+        s.cfg.servers[0].host = "a"
+        // The certificate isn't checked any more.
+        s.cfg.servers[0].trust = true
+        assert s.password(s.cfg.servers[0]) is .None
+        s.cfg.servers[0].trust = false
+        // The text of a server in another one.
+        s.cfg.servers[2].sealed = s.cfg.servers[0].sealed.clone()
+        assert s.password(s.cfg.servers[2]) is .None && s.password(s.cfg.servers[0]) == .Some("first one")
+        // The settings of another folder.
+        s.cfg.id = "g"
+        assert s.password(s.cfg.servers[0]) is .None
+    }
+}
+
+test "the master password is asked for when a password is needed, and looking around doesn't insist" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        type_master(mut s, "one")
+        let r = reopen(true)
+        r.close_master()
+        assert !r.offer_master(.Explore(.Server(9001))) && r.dialog == .NoneOpen && !r.offer_master(.ServerPassword(9002)) && !r.offer_master(.Lists)
+        assert r.offer_master(.ServerPassword(9001)) && r.dialog == .Master && r.master.again is .Some(.ServerPassword(9001))
+        r.close_master()
+        // A new server gets its password even so, and it is encrypted once the folder opens.
+        r.dialog = .Lists
+        type_password(mut r, 2, "typed while locked")
+        assert r.dialog == .Master && r.master.back == .Lists && r.cfg.servers[2].sealed == ""
+        type_master(mut r, "one")
+        assert r.sealed_count() == 2 && r.password(r.cfg.servers[2]) == .Some("typed while locked") && bmsql.credentials.kept().len() == 1
+    }
+}
+
+test "a forgotten master password deletes the passwords only once confirmed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let m = bmsql.worker.Desk.new(.En)
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        type_master(mut s, "one")
+        // With the folder open there is nothing to forget.
+        s.mastering(m, .Forget(true))
+        assert s.sealed_count() == 1
+        let r = reopen(true)
+        r.mastering(m, .Forget(false))
+        assert r.master.forgetting && r.sealed_count() == 1
+        r.mastering(m, .Forget(true))
+        assert r.sealed_count() == 0 && !r.cfg.vault.exists() && !r.master.forgetting && r.cfg.servers.len() == 3 && !reopen(false).cfg.vault.exists()
+        bmsql.worker.Desk.close(move m)
+    } }
+}
+
+test "settings that came from Windows' folder offer it at the start, if they have passwords" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        s.open_master(true)
+        assert !s.master.due
+        bmsql.credentials.put_old(9001, "first one")
+        assert bmsql.credentials.adopt("f", 9001, s.cfg.servers[0].tie())
+        s.open_master(false)
+        assert !s.master.due
+        s.open_master(true)
+        // It waits for what is being read.
+        s.dialog = .Notice
+        s.next_notice()
+        assert s.master.due && s.dialog == .Notice
+        s.dialog = .NoneOpen
+        s.next_notice()
+        assert s.dialog == .Master && !s.master.due
+    }
+}
+
+test "if the settings can't be saved, no password is lost" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        // A file where the folder goes.
+        s.dir = "typed"
+        type_master(mut s, "one")
+        assert s.master.error.len() > 0 && !s.cfg.vault.exists() && s.password(s.cfg.servers[0]) == .Some("first one")
+    }
+}
+
+test "a server that is deleted, or a number that is used again, leaves no password" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        s.forget_password(9001)
+        assert s.password(s.cfg.servers[0]) is .None && bmsql.credentials.kept().len() == 0
+        type_password(mut s, 0, "first one")
+        type_master(mut s, "one")
+        s.forget_password(9001)
+        assert s.password(s.cfg.servers[0]) is .None && s.sealed_count() == 0
+    }
+}
+
+test "a project never has the passwords nor the key" {
+    provide { std.sys.MemFs, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let s = folder("f")
+        s.cfg.lists[0].dbs = [bmsql.config.Db { server: 9001, name: "x", include: true }]
+        type_password(mut s, 0, "first one")
+        type_master(mut s, "one")
+        let t = std.json.encode_pretty(bmsql.project.build(s.cfg, []))
+        assert t.contains("\"a\"") && !t.contains(s.cfg.servers[0].sealed) && !t.contains(s.cfg.vault.salt) && !t.contains("sealed") && !t.contains("vault")
+    }
+}
+
+test "a file that isn't on this PC keeps its tab and its script" {
+    provide { std.sys.MemFs } {
+        let s = state()
+        s.cfg.files = [bmsql.config.File { path: "C:\\other\\a.sql", include: true, only: 2 }]
+        s.cfg.scripts = [bmsql.recent.File { path: "C:\\other\\b.sql", server: 1, db: "sales" }]
+        s.cfg.queries = [bmsql.config.Tab { name: "b.sql", server: 1, db: "sales", path: "C:\\other\\b.sql" }, bmsql.config.Tab { name: "c.sql", server: 1, db: "sales", path: "C:\\other\\c.sql", text: "SELECT 'not saved'", on_disk: "0", typed: true }]
+        s.restore_tabs()
+        s.reread(true)
+        assert s.scripts[0].error.contains("C:\\other\\a.sql") && s.x.queries[0].problem.contains("C:\\other\\b.sql") && s.x.queries[1].text.sql == "SELECT 'not saved'"
+        s.save()
+        let c = try { bmsql.config.load("cfg", .En)? } catch { bmsql.config.Error.Failed { .. } => bmsql.config.blank(.En) }
+        assert c.files == s.cfg.files && c.scripts == s.cfg.scripts && c.queries.len() == 2 && c.queries[0].path == "C:\\other\\b.sql" && c.queries[0].text == "" && c.queries[1].text == "SELECT 'not saved'" && c.queries[1].on_disk == "0"
+    }
+}
+
+/// What the server dialog does when the user changes whether the certificate is trusted, and saves.
+priv fn save_trust(mut s: State, m: bmsql.worker.Desk, i: u64, trust: bool) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+    let x = s.cfg.servers[i].clone()
+    for (f, t) in [(C_NAME, x.name.clone()), (C_HOST, x.host.clone()), (C_PORT, x.port.clone()), (C_USER, x.user.clone()), (C_ALIAS, x.alias.clone()), (C_SERVICE, x.service.clone())] { s.fields[f].set(t) }
+    s.form = x
+    s.form.trust = trust
+    s.dialog = .Server
+    s.save_server(m)
+}
+
+test "trusting the certificate, or not any more, keeps the password without typing it again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, std.sys.Clock.Test, bmsql.odbc.Api, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let m = bmsql.worker.Desk.new(.En)
+        let s = folder("f")
+        for _ in 0..FIELDS { s.fields.push(ui.TextField {}) }
+        type_password(mut s, 0, "first one")
+        s.close_master()
+        // Nothing is typed from here on: if it were asked for, it would be this one.
+        let _ = try std.sys.Fs.write_atomic("typed", std.bytes.of_str("asked for again"))
+        save_trust(mut s, m, 0, true)
+        assert s.cfg.servers[0].trust && s.password(s.cfg.servers[0]) == .Some("first one") && reopen(false).password(s.cfg.servers[0]) == .Some("first one")
+        type_master(mut s, "one")
+        let sealed = s.cfg.servers[0].sealed.clone()
+        save_trust(mut s, m, 0, false)
+        assert !s.cfg.servers[0].trust && s.cfg.servers[0].sealed != sealed && s.password(s.cfg.servers[0]) == .Some("first one")
+        let r = reopen(false)
+        assert !r.cfg.servers[0].trust && r.password(r.cfg.servers[0]) == .Some("first one") && bmsql.credentials.kept() == ["BloodMultiSQL-f-key"]
+        bmsql.worker.Desk.close(move m)
+    } }
+}
+
+test "without the master password, the trust isn't saved until it is typed, and the password isn't lost" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, std.sys.Clock.Test, bmsql.odbc.Api, bmsql.credentials.Native, bmsql.credentials.Api.Test } {
+        let m = bmsql.worker.Desk.new(.En)
+        let s = folder("f")
+        type_password(mut s, 0, "first one")
+        type_master(mut s, "one")
+        let r = reopen(true)
+        for _ in 0..FIELDS { r.fields.push(ui.TextField {}) }
+        r.close_master()
+        let before = on_disk()
+        let _ = try std.sys.Fs.write_atomic("typed", std.bytes.of_str("asked for again"))
+        save_trust(mut r, m, 0, true)
+        assert r.dialog == .Master && r.master.again is .Some(.ServerSave) && !r.cfg.servers[0].trust && on_disk() == before
+        // Not now: back to the form, as it was.
+        r.close_master()
+        assert r.dialog == .Server && r.form.trust && on_disk() == before
+        r.save_server(m)
+        type_master(mut r, "one")
+        r.close_master()
+        r.save_server(m)
+        assert r.cfg.servers[0].trust && r.password(r.cfg.servers[0]) == .Some("first one") && r.dialog != .Server
+        // What doesn't touch the trust is saved without it.
+        let other = reopen(true)
+        for _ in 0..FIELDS { other.fields.push(ui.TextField {}) }
+        other.close_master()
+        save_trust(mut other, m, 0, true)
+        assert other.dialog == .NoneOpen && other.sealed_count() == 1
+        bmsql.worker.Desk.close(move m)
+    } }
+}

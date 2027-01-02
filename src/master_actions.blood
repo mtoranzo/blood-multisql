@@ -1,0 +1,270 @@
+/// The passwords of the servers: where each one is, and the master password that encrypts the ones saved in the settings.
+/// Without a master password they are only in Credential Manager. With one they are only in the settings, and each PC keeps its key there.
+namespace bmsql.window
+
+pub enum Secret {
+    /// Shows the dialog, from "Lists and servers".
+    Show
+    /// Asks for it with Windows' dialog: a new one if there is none or if the folder is open, or the one there is.
+    Type
+    /// It was forgotten. With `true`, it was already confirmed.
+    Forget(bool)
+    /// From forgetting it, back.
+    Back
+}
+
+/// `key` opens the passwords of the settings; empty if the master password is missing.
+pub struct Master {
+    pub key: Vec<u8> = []
+    /// The key that this PC had is no longer the one: the master password was changed on another PC.
+    pub changed: bool = false
+    /// It has to be shown when nothing else is open.
+    pub due: bool = false
+    /// Key being calculated, or 0, with what it is for.
+    pub job: u64 = 0
+    pub jobs: u64 = 0
+    pub salt: str = ""
+    pub choosing: bool = false
+    pub error: str = ""
+    /// It was just chosen or typed.
+    pub done: bool = false
+    pub forgetting: bool = false
+    pub back: Dialog = .NoneOpen
+    /// What the user was doing when it was needed.
+    pub again: Option<Msg> = .None
+    /// The user didn't want to type it now: looking at a server doesn't ask again.
+    pub declined: bool = false
+}
+
+pub fn State.is_locked(s: State) -> bool { s.cfg.vault.exists() && s.master.key.len() == 0 }
+
+fn State.is_unlocked(s: State) -> bool { s.cfg.vault.exists() && s.master.key.len() > 0 }
+
+/// Servers that have a password in the settings.
+fn State.sealed_count(s: State) -> u64 { let n: u64 = 0; for x in s.cfg.servers { if x.sealed.len() > 0 { n += 1 } }; n }
+
+/// None if it is missing, if it is another server's or if the master password wasn't typed.
+fn State.password(s: State, srv: bmsql.config.Server) -> Option<str> needs { bmsql.credentials.Api } {
+    if srv.sealed.len() > 0 { return if s.is_unlocked() { bmsql.vault.unseal(s.master.key, srv.bound(s.cfg.id), srv.sealed) } else { .None } }
+    bmsql.credentials.read(s.cfg.id, srv.id, srv.tie())
+}
+
+/// Takes to the settings the passwords that are only in Credential Manager. They are deleted from there once the settings are on the disk.
+priv fn State.take_in(mut s: State) needs { std.sys.Fs, bmsql.credentials.Api } {
+    if !s.is_unlocked() { return }
+    let taken: Vec<u64> = []
+    for i in 0..s.cfg.servers.len() {
+        let x = s.cfg.servers[i].clone()
+        if x.windows { continue }
+        // What is in the settings is the newest: typing another one here clears it.
+        if x.sealed.len() > 0 && !(s.password(x) is .None) { bmsql.credentials.delete(s.cfg.id, x.id); continue }
+        let .Some(p) = bmsql.credentials.read(s.cfg.id, x.id, x.tie()) else { continue }
+        if bmsql.vault.seal(s.master.key, x.bound(s.cfg.id), p) is .Some(t) { s.cfg.servers[i].sealed = t; taken.push(x.id) }
+    }
+    if taken.len() > 0 && s.store() { for id in taken { bmsql.credentials.delete(s.cfg.id, id) } }
+}
+
+/// Windows just saved the password of a server in Credential Manager.
+fn State.keep_password(mut s: State, id: u64) needs { std.sys.Fs, bmsql.credentials.Api } {
+    // What was in the settings is the previous one.
+    for i in 0..s.cfg.servers.len() { if s.cfg.servers[i].id == id { s.cfg.servers[i].sealed = "" } }
+    if s.is_unlocked() { s.take_in(); return }
+    s.save()
+    if s.read_only { return }
+    // With the first one, the user chooses how they are saved. If it is left for later, it isn't asked with each server.
+    let others = false
+    for x in s.cfg.servers { if x.id != id && !x.windows && !(bmsql.credentials.read(s.cfg.id, x.id, x.tie()) is .None) { others = true } }
+    if s.cfg.vault.exists() || (s.own_folder && !others && !s.master.declined) { s.show_master(.None) }
+}
+
+/// Deletes what this PC keeps of a server.
+fn State.forget_password(mut s: State, id: u64) needs { bmsql.credentials.Api } {
+    bmsql.credentials.delete(s.cfg.id, id)
+    for i in 0..s.cfg.servers.len() { if s.cfg.servers[i].id == id { s.cfg.servers[i].sealed = "" } }
+}
+
+fn State.show_master(mut s: State, move again: Option<Msg>) {
+    s.master.due = false
+    s.master.error = ""
+    s.master.done = false
+    s.master.forgetting = false
+    s.master.again = move again
+    s.master.back = if s.dialog == .Lists || s.dialog == .Server { s.dialog } else { .NoneOpen }
+    s.dialog = .Master
+}
+
+/// When the application opens: uses the key that this PC has, and says whether the master password has to be asked for. `copied`: the settings come from Windows' folder.
+fn State.open_master(mut s: State, copied: bool) needs { std.sys.Fs, bmsql.credentials.Api } {
+    if s.read_only { return }
+    if s.cfg.vault.exists() {
+        let key = bmsql.credentials.read_key(s.cfg.id)
+        if s.cfg.vault.opens(s.cfg.id, key) { s.master.key = key; s.take_in(); return }
+        s.master.changed = key.len() > 0
+        s.master.due = s.sealed_count() > 0
+        return
+    }
+    if !copied { return }
+    for x in s.cfg.servers { if !x.windows && !(s.password(x) is .None) { s.master.due = true } }
+}
+
+/// Nothing else is open: it is the turn of the master password, if it was waiting.
+fn State.next_notice(mut s: State) { if s.master.due && s.dialog == .NoneOpen { s.show_master(.None) } }
+
+/// If what is going to be done needs a password that is locked, asks for the master password. Returns whether to stop.
+fn State.offer_master(mut s: State, msg: Msg) -> bool {
+    if !s.is_locked() { return false }
+    let looking = msg is .Explore(_)
+    if looking && !(msg is .Explore(.Retry)) && s.master.declined { return false }
+    let ids = s.servers_for(msg)
+    if msg is .ServerPassword(id) { ids.push(id) }
+    for id in ids {
+        let .Some(x) = s.cfg.server(id) else { continue }
+        if x.windows || x.sealed.len() == 0 { continue }
+        s.show_master(if looking { .None } else { .Some(msg.clone()) })
+        return !looking
+    }
+    false
+}
+
+fn State.mastering(mut s: State, m: bmsql.worker.Desk, x: Secret) needs { std.sys.Fs, bmsql.credentials.Api } {
+    match x {
+        .Show => s.show_master(.None)
+        .Back => s.master.forgetting = false
+        .Type => {
+            if s.master.job != 0 || s.read_only { return }
+            s.master.error = ""
+            s.master.done = false
+            s.master.choosing = !s.is_locked()
+            if !s.master.choosing && !s.cfg.vault.sound() { s.master.error = s.lang.tr("The data of the master password in the settings is damaged, so it can't be checked.", "Los datos de la contraseña maestra en la configuración están dañados, así que no se puede comprobar."); return }
+            let r = bmsql.credentials.Api.master_ask(if s.master.choosing { 1 } else { 0 }, if s.dark { 1 } else { 0 })
+            if r < 0 { s.master.error = s.lang.tr("Windows couldn't open the dialog to type it.", "Windows no pudo abrir el cuadro para escribirla.") }
+            if r != 1 { return }
+            s.master.salt = if s.master.choosing { bmsql.vault.new_salt() } else { s.cfg.vault.salt.clone() }
+            if s.master.salt.len() == 0 { bmsql.credentials.Api.master_forget(); s.master.error = s.cant_encrypt(); return }
+            s.master.jobs += 1
+            s.master.job = s.master.jobs
+            m.ask_key(s.master.job, s.master.salt, if s.master.choosing { bmsql.vault.ROUNDS } else { s.cfg.vault.rounds })
+        }
+        .Forget(sure) => {
+            if !s.is_locked() || s.master.job != 0 || s.read_only { return }
+            if !sure { s.master.forgetting = true; return }
+            s.cfg.vault = bmsql.vault.Vault {}
+            for i in 0..s.cfg.servers.len() { s.cfg.servers[i].sealed = "" }
+            s.master = Master { back: s.master.back }
+            bmsql.credentials.delete_key(s.cfg.id)
+            s.save()
+        }
+    }
+}
+
+fn State.cant_encrypt(s: State) -> str { s.lang.tr("Windows couldn't encrypt the passwords. Nothing was changed.", "Windows no pudo cifrar las contraseñas. No se cambió nada.") }
+
+/// Brings the key that was being calculated.
+fn State.take_key(mut s: State, m: bmsql.worker.Desk, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bmsql.credentials.Api, bmsql.odbc.Api } {
+    if s.master.job == 0 { return }
+    let .Some((id, key)) = m.keys.with { mut v => std.mem.take(mut v) } else { return }
+    if id != s.master.job { return }
+    s.master.job = 0
+    s.use_key(key)
+    if s.master.error.len() > 0 { return }
+    // What couldn't be read without the passwords is read.
+    for h in 0..s.x.hosts.len() {
+        if s.x.hosts[h].error.len() > 0 { s.x.hosts[h].error = "" }
+        for p in 0..s.x.hosts[h].places.len() { s.x.hosts[h].places[p].error = "" }
+    }
+    s.look(m, false)
+    if s.dialog != .Master { return }
+    if s.master.choosing { return }
+    let next = std.mem.replace(mut s.master.again, .None)
+    s.close_master()
+    if s.dialog == .Lists { s.list_dbs(m, .None) }
+    if move next is .Some(x) { cmds.send(move x) }
+}
+
+/// With a new master password, everything is encrypted again; with the one there is, the folder is opened. If something fails, all stays as it was.
+fn State.use_key(mut s: State, key: Vec<u8>) needs { std.sys.Fs, bmsql.credentials.Api } {
+    if key.len() == 0 { s.master.error = s.cant_encrypt(); return }
+    if !s.master.choosing {
+        if !s.cfg.vault.opens(s.cfg.id, key) { s.master.error = s.lang.tr("That isn't the master password of this folder.", "Esa no es la contraseña maestra de esta carpeta."); return }
+        s.master.key = key.clone()
+    } else {
+        let .Some(vault) = bmsql.vault.create(s.cfg.id, key, s.master.salt, bmsql.vault.ROUNDS) else { s.master.error = s.cant_encrypt(); return }
+        let servers = s.cfg.servers.clone()
+        for i in 0..servers.len() {
+            if servers[i].sealed.len() == 0 { continue }
+            // What doesn't open with the key there was wouldn't open with any other one.
+            let p = s.password(servers[i])
+            servers[i].sealed = ""
+            if p is .Some(t) { let .Some(x) = bmsql.vault.seal(key, servers[i].bound(s.cfg.id), t) else { s.master.error = s.cant_encrypt(); return }; servers[i].sealed = x }
+        }
+        let before = (s.cfg.vault.clone(), s.cfg.servers.clone())
+        s.cfg.vault = vault
+        s.cfg.servers = move servers
+        if !s.store() { s.cfg.vault = before.0.clone(); s.cfg.servers = before.1.clone(); s.master.error = s.lang.tr("The settings couldn't be saved in ${s.dir}, so nothing was changed.", "No se pudo guardar la configuración en ${s.dir}, así que no se cambió nada."); return }
+        s.master.key = key.clone()
+    }
+    s.master.changed = false
+    s.master.declined = false
+    s.master.due = false
+    s.master.done = true
+    if !bmsql.credentials.write_key(s.cfg.id, key) { s.notice = s.lang.tr("Windows couldn't remember the master password: this PC will ask for it again the next time.", "Windows no pudo recordar la contraseña maestra: esta PC la va a pedir de nuevo la próxima vez.") }
+    s.take_in()
+}
+
+/// Closing it in the middle leaves the key aside.
+fn State.close_master(mut s: State) {
+    if !s.master.done { s.master.declined = true }
+    s.master.job = 0
+    s.master.again = .None
+    s.master.forgetting = false
+    s.dialog = s.master.back
+    s.master.back = .NoneOpen
+}
+
+// ---- Drawing
+
+priv fn master_dialog(s: State, t: Theme, mut v: ui.View<Msg>, w: f32) {
+    let u = w - 36.0
+    let d = s.master
+    let locked = s.is_locked()
+    let busy = d.job != 0
+    let n = s.sealed_count()
+    let title = if d.forgetting { t.lang.tr("Forgotten master password", "Contraseña maestra olvidada") } else { t.lang.tr("Master password", "Contraseña maestra") }
+    dialog_box(mut v, s, t, "d_master", title, w, { mut v =>
+        if d.forgetting {
+            paragraph(mut v, t.ink, "p", t.lang.tr("Without it, the passwords saved in this folder can't be read, and there is no way to recover it.", "Sin ella no se pueden leer las contraseñas guardadas en esta carpeta, y no hay forma de recuperarla."), u)
+            paragraph(mut v, t.warn, "q", t.lang.tr("If you continue, ${if n == 1 { "the saved password of 1 server is deleted" } else { "the saved passwords of $n servers are deleted" }}, for every PC that uses this folder. The servers, the lists and the histories stay. You will type each password again, and you can choose another master password.", "Si seguís, ${if n == 1 { "se borra la contraseña guardada de 1 servidor" } else { "se borran las contraseñas guardadas de $n servidores" }}, para todas las PC que usan esta carpeta. Los servidores, las listas y los historiales quedan. Vas a escribir cada contraseña de nuevo, y podés elegir otra contraseña maestra."), u)
+            return
+        }
+        if d.done {
+            paragraph(mut v, t.ok, "p", t.lang.tr("Done. The passwords of the servers are saved encrypted in this folder, and this PC won't ask for the master password again.", "Listo. Las contraseñas de los servidores se guardan cifradas en esta carpeta, y esta PC no va a volver a pedir la contraseña maestra."), u)
+            v.describe_live_polite()
+            paragraph(mut v, t.ink, "q", t.lang.tr("On each other PC that uses this folder, it is typed once.", "En cada otra PC que use esta carpeta se escribe una sola vez."), u)
+            return
+        }
+        if locked {
+            paragraph(mut v, t.ink, "p", if d.changed { t.lang.tr("The master password was changed on another PC. Type the new one to use the saved passwords.", "La contraseña maestra se cambió en otra PC. Escribí la nueva para usar las contraseñas guardadas.") } else { t.lang.tr("The passwords of the servers are encrypted in this folder. Type the master password once, and this PC will remember it.", "Las contraseñas de los servidores están cifradas en esta carpeta. Escribí la contraseña maestra una vez, y esta PC la va a recordar.") }, u)
+            paragraph(mut v, t.dim, "q", t.lang.tr("Without it, everything else works.", "Sin ella, todo lo demás funciona."), u)
+        } else if s.cfg.vault.exists() {
+            paragraph(mut v, t.ink, "p", t.lang.tr("The passwords of the servers are saved encrypted in this folder, and this PC remembers the master password.", "Las contraseñas de los servidores se guardan cifradas en esta carpeta, y esta PC recuerda la contraseña maestra."), u)
+            paragraph(mut v, t.ink, "q", t.lang.tr("If you change it, all of them are encrypted again, and the other PCs will ask for the new one. You don't need the current one.", "Si la cambiás, se cifran todas de nuevo, y las otras PC van a pedir la nueva. No hace falta la actual."), u)
+        } else {
+            paragraph(mut v, t.ink, "p", t.lang.tr("With a master password, the passwords of the servers are saved encrypted in the folder of the application, and you can use them on your other PCs. On each one, it is typed once.", "Con una contraseña maestra, las contraseñas de los servidores se guardan cifradas en la carpeta de la aplicación, y las podés usar en tus otras PC. En cada una se escribe una sola vez."), u)
+            paragraph(mut v, t.ink, "q", t.lang.tr("Choose a long one, such as several words: whoever gets the file can try without limit. It can't be recovered if you forget it.", "Elegí una larga, por ejemplo varias palabras: quien consiga el archivo puede probar sin límite. Si la olvidás, no se puede recuperar."), u)
+            paragraph(mut v, t.dim, "r", t.lang.tr("If you don't choose one, the passwords stay only on this PC, in Windows Credential Manager. You can do it later from Lists and servers.", "Si no elegís una, las contraseñas quedan solo en esta PC, en el Administrador de credenciales de Windows. Podés hacerlo después desde Listas y servidores."), u)
+        }
+        if busy { paragraph(mut v, t.dim, "busy", if d.choosing { t.lang.tr("Encrypting…", "Cifrando…") } else { t.lang.tr("Checking…", "Comprobando…") }, u); v.describe_live_polite() }
+        problem(mut v, t, d.error, u)
+    }) { mut v =>
+        if d.forgetting {
+            v.space()
+            button(mut v, t, "delete", t.lang.tr("Delete the saved passwords", "Borrar las contraseñas guardadas"), "", .Plain, true, .Secret(.Forget(true)))
+            button(mut v, t, "back", t.lang.tr("Back", "Volver"), "", .Primary, true, .Secret(.Back))
+            return
+        }
+        if locked && !d.done { button(mut v, t, "forgot", t.lang.tr("I forgot it", "La olvidé"), "", .Flat, !busy, .Secret(.Forget(false))) }
+        v.space()
+        if !d.done { button(mut v, t, "type", if locked { t.lang.tr("Type it…", "Escribirla…") } else if s.cfg.vault.exists() { t.lang.tr("Change it…", "Cambiarla…") } else { t.lang.tr("Choose it…", "Elegirla…") }, "", if s.is_unlocked() { .Plain } else { .Primary }, !busy, .Secret(.Type)) }
+        button(mut v, t, "close", if d.done || s.is_unlocked() { t.lang.tr("Close", "Cerrar") } else { t.lang.tr("Not now", "Ahora no") }, "", if d.done { .Primary } else { .Plain }, true, .Close)
+    }
+}

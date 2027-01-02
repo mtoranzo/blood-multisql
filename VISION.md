@@ -23,8 +23,8 @@ In this order. When two of them clash, the first one wins.
 
 ## What it will never do
 
-- Save passwords outside Windows Credential Manager.
-- Send anything to anyone: no telemetry, accounts or cloud. Besides the servers of the user, it only contacts the Internet to download the driver of an engine from its maker's site, and only when the user presses the button that says so. It doesn't look for new versions of anything.
+- Save a password in plain text. They are in Windows Credential Manager or, encrypted with the master password of the user, in the settings next to the application. The master password is never saved.
+- Send anything to anyone: no telemetry, accounts or cloud. If the user keeps the application in a folder that OneDrive or Google Drive synchronizes, those programs take it, not this one. Besides the servers of the user, it only contacts the Internet to download the driver of an engine from its maker's site, and only when the user presses the button that says so. It doesn't look for new versions of anything.
 - Install something that it can't prove to be what the maker published.
 - Change a database without the user having confirmed it.
 - Rewrite the user's SQL silently.

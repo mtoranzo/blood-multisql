@@ -1,7 +1,7 @@
 /// Window state and the calculations the drawing needs.
 namespace bmsql.window
 
-@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, OpenFiles, Overwrite, Discard, Notice, SaveQuery, Value, Snippet, DeleteSnippet, ClearPast, Allow, Undecided, Driver }
+@derive(Copy, Eq) pub enum Dialog { NoneOpen, Lists, Server, Confirm, Closing, Unsaved, History, Details, Preview, Contents, Where, Report, Differ, OpenProject, OpenFiles, Overwrite, Discard, Notice, SaveQuery, Value, Snippet, DeleteSnippet, ClearPast, Allow, Undecided, Driver, Master }
 
 @derive(Copy, Eq) pub enum Menu { NoneOpen, Project, Mode, Parallel, Limit, List, Target, Format, Environment, PreviewDb, PreviewMoment, Engine, Access, Reference, Compared, ObjectKind, Scope, Order, Tree, QueryDb, RowLimit, Transactions, Snippet }
 
@@ -61,6 +61,8 @@ pub struct State {
     pub lang: bmsql.lang.Lang = .En
     pub dir: str
     pub history_dir: str = ""
+    /// The settings are in the folder next to the application, which can reach other PCs.
+    pub own_folder: bool = false
     pub cfg: bmsql.config.Config
     pub ledger: bmsql.ledger.Ledger = bmsql.ledger.Ledger {}
     /// If one of our own files couldn't be read, it isn't overwritten.
@@ -157,6 +159,7 @@ pub struct State {
     pub x: Explorer = Explorer {}
     pub picker: Picker = Picker {}
     pub driver: DriverOffer = DriverOffer {}
+    pub master: Master = Master {}
     pub aside: Aside = Aside {}
     /// The server dialog was opened from "Lists and servers", and goes back there.
     pub from_lists: bool = false
@@ -272,7 +275,7 @@ pub fn State.form_key(s: State) -> str {
     f.port = s.fields[C_PORT].value.trim().clone()
     f.service = s.fields[C_SERVICE].value.trim().clone()
     f.user = if f.windows { "" } else { s.fields[C_USER].value.trim().clone() }
-    "${f.login()}|${f.trust}"
+    f.tie()
 }
 
 /// Something is selected and nothing is running.

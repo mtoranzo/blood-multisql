@@ -21,7 +21,7 @@ query_tabs               ──Msg──▶  query_actions     ──Job──�
 - **`worker`** has two threads: one for runs and one for lookups (listing databases, reading structures), so that a slow server never delays a run. Results come back through queues protected by a mutex, and the window collects them on each tick. There are ticks only while something is running.
 - **`reader`** has the explorer's own threads, so that it delays neither a run nor a comparison, and they don't delay it. They are a third of the processors, between 2 and 8, because each call to ODBC holds one of the threads that BLOOD shares out. One server takes half of them at most, so a slow one doesn't delay the others.
 - Queries have a second `reader`, with 8 threads of its own: each tab has its turn and its connection, and a query of an hour delays nothing else.
-- Two more threads look whether the recent files are still there: a shared folder that doesn't answer holds one for many seconds, and has nothing else waiting behind it. A file of the list is only read once it is known to be there.
+- Two more threads look whether the recent files are still there: a shared folder that doesn't answer holds one for many seconds, and has nothing else waiting behind it. They also calculate the key of the master password, which takes up to a second. A file of the list is only read once it is known to be there.
 - BLOOD shares out as many blocking threads as `BLOOD_THREADS` says, and `start.c` raises it by 16 before anything starts: those 8, the 2 of the files, 2 that watch what is pending, 3 for the locks of Oracle (one for the runs and one for each `reader`) and the one that installs drivers.
 - What is canceled on a server is a job, not a connection: a connection that has already moved to another job isn't touched.
 
@@ -58,6 +58,8 @@ query_tabs               ──Msg──▶  query_actions     ──Job──�
 | `definition`, `normal`, `compare` | Comparing structures: reading the SQL of each object, what matters of it, and which objects and lines differ |
 | `report`, `excel` | What is exported |
 | `config`, `project`, `history`, `ledger`, `past`, `snippets`, `file` | What is saved: settings, projects, runs, scripts already committed, history of queries, snippets, and encodings |
+| `home` | Which folder everything is saved in, and bringing there what earlier versions saved |
+| `vault`, `master_actions` | Encrypting the passwords of the servers; and the master password in the window: when it is asked for, what it changes and its dialog |
 | `system`, `credentials`, `native/*.c` | What is asked of Windows |
 | `lang` | Language of the application |
 | `integration` | Tests against real engines, `drivers`, which downloads and checks the drivers without installing them, and `measure`, which times runs and queries for `tests/measure.ps1`. Not part of the application |
@@ -137,7 +139,7 @@ These guarantees are the product too. Changing them requires integration tests.
 
 ### History and snippets
 
-- They are two files of the settings folder, apart from the history of runs. They are written on another thread, and replaced whole: a cut leaves the previous one.
+- They are two files of the data folder, apart from the history of runs. They are written on another thread, and replaced whole: a cut leaves the previous one.
 - A file that can't be read isn't overwritten, and the panel says so.
 - Results live in memory, and are freed when running again or closing the tab. Only the text of the tabs is saved.
 
@@ -166,7 +168,24 @@ The only thing that the application downloads, and the only one that runs as adm
 
 ### Saved files
 
-Readable JSON, written in one go so that an interruption doesn't damage it. Always without passwords. The old formats, including the first ones in Spanish, are still read.
+Readable JSON, written in one go so that an interruption doesn't damage it. Without passwords, except the encrypted ones of `config.json`. The old formats, including the first ones in Spanish, are still read.
+
+Everything is in `BloodMultiSQL-Data`, next to the program (`home`):
+
+- `BMSQL_CONFIG` goes first. If the folder can't be written, the one of Windows (`%APPDATA%\BloodMultiSQL`) is used, as in earlier versions, and the window says so each time it opens.
+- The first time, what is in the folder of Windows is copied, and stays there untouched. `config.json` is the last file to be written, and `copying.tmp` says which PC is copying: with that mark, the same PC starts again. Once there is a `config.json`, the folder of Windows is never read again.
+- Without `config.json` but with other files, and no copy of this PC halfway, the folder may be still synchronizing: it is reported and nothing is written.
+- Nobody looks whether another PC saved meanwhile: the last one wins.
+
+### Passwords
+
+- The settings have a random `id`, and what they keep in Credential Manager carries it: `BloodMultiSQL/<id>/<server>`. Each one is also marked with the SHA-256 of `Server.tie`: the engine, address, port, service and user of its server, and whether its certificate is trusted. If they changed, perhaps on another PC, it counts as missing.
+- With a master password they are in `config.json` (`Server.sealed`), and not in Credential Manager. Each one is encrypted with AES-256-GCM and a new nonce, and bound to the `id` of the settings, the server and its `tie`: an altered file can't send a password to another address, nor let it be read on its way. A new field of the server that changes where it connects, or how that is protected, goes in `tie`.
+- Changing in the window whether the certificate is trusted ties the same password again. If it is locked, the master password is asked for before saving.
+- The key comes from PBKDF2-HMAC-SHA256 with 1,000,000 rounds and a random salt, which are saved with it. Fewer than 600,000 are refused. A check encrypted with the key tells whether the master password is right.
+- The master password is typed in a dialog of Windows, in `native/vault.c`, and never gets to BLOOD: C keeps it until the key is calculated on another thread, and wipes it. Only the key is kept, in Credential Manager (`BloodMultiSQL/<id>/key`).
+- A password leaves Credential Manager only once it is encrypted on the disk. A key that no longer opens the settings isn't deleted: it was changed on another PC, and the new one is asked for.
+- All the encryption is Windows' own (`bcrypt.dll`), checked against published values.
 
 ## Window
 
@@ -211,7 +230,7 @@ The minimum window is 1100 × 640. When space is short, labels are shortened fir
 | `dim` | Secondary information |
 
 - Use the controls that exist: `button`, `icon_button`, `dropdown`, `option`, `checkbox`, `picker`, `field`, `dialog_box`, `sheet`, `scroller`. If a new one is needed, it goes in `controls` or `dialogs`, not in the view that uses it.
-- Files, passwords and notifications use Windows' own dialogs.
+- Files, passwords and notifications use Windows' own dialogs. The controls of BLOOD can't hide what is typed: that is why the master password is typed in one, with its explanation and its buttons in the application's.
 - A button with only an icon says its name under the mouse.
 - Every control has a name for screen readers, and every main action a shortcut.
 

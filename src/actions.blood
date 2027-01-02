@@ -188,12 +188,15 @@ pub fn State.has_comparison(s: State) -> bool {
     c.kind == .Execution && c.finished && c.offline == 0
 }
 
-pub fn State.save(mut s: State) needs { std.sys.Fs } {
-    if s.read_only { return }
+pub fn State.save(mut s: State) needs { std.sys.Fs } { let _ = s.store() }
+
+/// The same, and returns whether they are on the disk.
+fn State.store(mut s: State) -> bool needs { std.sys.Fs } {
+    if s.read_only { return false }
     let (tabs, current) = s.saved_tabs()
     s.cfg.queries = move tabs
     s.cfg.query = current
-    try { bmsql.config.save(s.dir, s.cfg, s.lang)? } catch { bmsql.config.Error.Failed { reason } => s.notice = reason }
+    try { bmsql.config.save(s.dir, s.cfg, s.lang)?; true } catch { bmsql.config.Error.Failed { reason } => { s.notice = reason; false } }
 }
 
 /// Saves a change that is also part of the project.
@@ -575,7 +578,7 @@ priv fn State.project_load(mut s: State, path: str) needs { std.sys.Fs, bmsql.cr
     let p = bmsql.project.read(text, s.lang) catch { bmsql.project.Error.Invalid { reason } => { s.notify(s.lang.tr("Open project", "Abrir proyecto"), [reason]); return } }
     let added = bmsql.project.apply(mut s.cfg, p, s.lang)
     // A reused number must not inherit another server's password.
-    for id in added { bmsql.credentials.delete(id) }
+    for id in added { s.forget_password(id) }
     let copies: u64 = 0
     for i in 0..s.cfg.files.len() {
         let a = s.cfg.files[i].clone()
@@ -626,14 +629,16 @@ priv fn State.go_on(mut s: State, p: Pending) needs { std.sys.Fs } {
 // ---- Runs
 
 /// Connection string, or the reason it can't be built.
-fn State.connection(s: State, srv: bmsql.config.Server, db: str) -> (str, str) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
+fn State.connection(s: State, srv: bmsql.config.Server, db: str) -> (str, str) needs { bmsql.credentials.Api, bmsql.odbc.Api } { s.connection_with(srv, db, if srv.windows { .Some("") } else { s.password(srv) }) }
+
+priv fn State.connection_with(s: State, srv: bmsql.config.Server, db: str, password: Option<str>) -> (str, str) needs { bmsql.odbc.Api } {
     if !bmsql.config.valid_db(srv.engine, db) { return ("", s.lang.tr("${srv.name}.$db: the database name has characters the driver doesn't accept.", "${srv.name}.$db: el nombre de la base tiene caracteres que el driver no admite.")) }
     let driver = bmsql.odbc.driver_of(srv.engine)
     if driver.len() == 0 { return ("", s.lang.tr("${srv.name}: the ${srv.engine.name()} driver is missing on this PC. Edit the server to install it.", "${srv.name}: falta el controlador de ${srv.engine.name()} en esta PC. Editá el servidor para instalarlo.")) }
-    let password = ""
-    if !srv.windows { if bmsql.credentials.read(srv.id) is .Some(c) { password = c.clone() } else { return ("", s.lang.tr("${srv.name}: the password is missing. Enter it by editing the server.", "${srv.name}: falta la contraseña. Cargala editando el servidor.")) } }
-    if srv.engine == .Oracle && !srv.accepts(password) { return ("", s.lang.tr("${srv.name}: the Oracle ODBC driver doesn't accept passwords with ; or quotes. Use a user with another password.", "${srv.name}: el driver ODBC de Oracle no acepta contraseñas con ; ni comillas. Usá un usuario con otra contraseña.")) }
-    (srv.conn_str(db, password, driver), "")
+    if password is .None && srv.sealed.len() > 0 && s.is_locked() { return ("", s.lang.tr("${srv.name}: the master password is missing. Type it in Lists and servers.", "${srv.name}: falta la contraseña maestra. Escribila en Listas y servidores.")) }
+    let .Some(p) = password else { return ("", s.lang.tr("${srv.name}: the password is missing. Enter it by editing the server.", "${srv.name}: falta la contraseña. Cargala editando el servidor.")) }
+    if srv.engine == .Oracle && !srv.accepts(p) { return ("", s.lang.tr("${srv.name}: the Oracle ODBC driver doesn't accept passwords with ; or quotes. Use a user with another password.", "${srv.name}: el driver ODBC de Oracle no acepta contraseñas con ; ni comillas. Usá un usuario con otra contraseña.")) }
+    (srv.conn_str(db, p, driver), "")
 }
 
 /// Builds the request and the run, or shows what's missing. `probe` is the text selected in the editor.
@@ -1225,7 +1230,7 @@ fn State.list_dbs(mut s: State, m: bmsql.worker.Desk, only: Option<u64>) needs {
     if requests.len() > 0 { m.ask(.ListDbs { servers: move requests }) }
 }
 
-pub fn State.listing(s: State) -> bool { if s.testing || s.driver.job != 0 || s.unread() > 0 || s.exploring() || !(s.x.leaving is .None) { return true }; for k in s.known { if k.ticket != 0 { return true } }; for c in s.catalog { if c.loading { return true } }; false }
+pub fn State.listing(s: State) -> bool { if s.testing || s.driver.job != 0 || s.master.job != 0 || s.unread() > 0 || s.exploring() || !(s.x.leaving is .None) { return true }; for k in s.known { if k.ticket != 0 { return true } }; for c in s.catalog { if c.loading { return true } }; false }
 
 /// The list being edited changed.
 priv fn State.list_touched(mut s: State) needs { std.sys.Fs } {
@@ -1238,14 +1243,14 @@ const TEMPORARY: u64 = 0
 const TEST: u64 = 1_000_000_000_000
 
 priv fn State.forget_test(mut s: State) needs { bmsql.credentials.Api } {
-    if s.test_login.len() > 0 { bmsql.credentials.delete(TEMPORARY) }
+    if s.test_login.len() > 0 { bmsql.credentials.delete(s.cfg.id, TEMPORARY) }
     s.test_login = ""
     s.test_key = ""
     s.test_denied = false
     s.testing = false
 }
 
-priv fn State.edit_server(mut s: State, srv: bmsql.config.Server) needs { bmsql.credentials.Api, bmsql.odbc.Api, bmsql.driver.Api } {
+fn State.edit_server(mut s: State, srv: bmsql.config.Server) needs { bmsql.credentials.Api, bmsql.odbc.Api, bmsql.driver.Api } {
     s.fields[C_NAME].set(if srv.name == srv.host { "" } else { srv.name })
     s.fields[C_HOST].set(srv.host)
     s.fields[C_PORT].set(srv.port)
@@ -1277,19 +1282,21 @@ priv fn State.collect(mut s: State) -> bool {
 priv fn State.test_server(mut s: State, m: bmsql.worker.Desk) needs { bmsql.credentials.Api, bmsql.odbc.Api } {
     if s.testing || !s.collect() { return }
     let f = s.form.clone()
+    let password: Option<str> = .Some("")
     if !f.windows {
         let login = f.login()
         let known = s.test_login == login
-        let saved = false
-        if !known && f.id != 0 { if s.cfg.server(f.id) is .Some(x) { saved = x.login() == login && !(bmsql.credentials.read(f.id) is .None) } }
-        if s.test_denied || !(known || saved) {
-            if !bmsql.credentials.ask(TEMPORARY, f.user, f.name, s.lang) { return }
-            s.test_login = login
+        password = .None
+        // Of the server as it is saved: in the form, whether its certificate is trusted may be another.
+        if !known && f.id != 0 { if s.cfg.server(f.id) is .Some(x) { if x.login() == login { password = s.password(x) } } }
+        if s.test_denied || !(known || password.is_some()) {
+            if !bmsql.credentials.ask(s.cfg.id, TEMPORARY, login, f.user, f.name, s.lang) { return }
+            s.test_login = login.clone()
             known = true
         }
-        if known { f.id = TEMPORARY }
+        if known { password = bmsql.credentials.read(s.cfg.id, TEMPORARY, login) }
     }
-    let (conn_str, bad) = s.connection(f, f.initial_db())
+    let (conn_str, bad) = s.connection_with(f, f.initial_db(), password)
     s.test_key = s.form_key()
     s.test_denied = false
     s.test_failed = bad.len() > 0
@@ -1300,13 +1307,28 @@ priv fn State.test_server(mut s: State, m: bmsql.worker.Desk) needs { bmsql.cred
     m.ask(.ListDbs { servers: [bmsql.worker.Query { server: TEST + s.test_count, engine: f.engine, conn_str }] })
 }
 
-priv fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
+fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs, std.sys.Clock, bmsql.credentials.Api, bmsql.odbc.Api } {
     if !s.collect() { return }
     let f = s.form.clone()
     if f.id != 0 { let held = s.held_by(f.id); if held.len() > 0 { s.form_error = held; return } }
     // A saved password is only valid for the same user on the same server.
     let other = f.id == 0
-    if s.cfg.server(f.id) is .Some(x) { other = x.login() != f.login() }
+    f.sealed = ""
+    // With the same one, it is tied again to whether the certificate is trusted.
+    let again = false
+    if s.cfg.server(f.id) is .Some(x) {
+        other = x.login() != f.login()
+        f.sealed = x.sealed.clone()
+        if !other && !f.windows && x.trust != f.trust {
+            if x.sealed.len() > 0 && s.is_locked() { s.show_master(.Some(.ServerSave)); return }
+            if s.password(x) is .Some(p) {
+                if x.sealed.len() == 0 { again = true } else {
+                    let .Some(t) = bmsql.vault.seal(s.master.key, f.bound(s.cfg.id), p) else { s.form_error = s.cant_encrypt(); return }
+                    f.sealed = t
+                }
+            }
+        }
+    }
     if f.id == 0 {
         f.id = s.cfg.next_id
         s.cfg.next_id += 1
@@ -1324,11 +1346,17 @@ priv fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs
     // It was allowed for the server as it was, perhaps in another environment.
     for i in 0..s.x.queries.len() { if s.x.queries[i].server == f.id { s.x.queries[i].writes = false } }
     if s.from_lists { s.dialog = .Lists } else { s.dialog = .NoneOpen }
-    if other || f.windows { bmsql.credentials.delete(f.id) }
+    if other || f.windows { s.forget_password(f.id); s.save() }
+    if again { let _ = bmsql.credentials.copy(s.cfg.id, f.id, f.id, f.tie()) }
     // The password that was just tested is kept, so it isn't asked for twice.
-    if !f.windows && s.test_login == f.login() && !s.test_denied { let _ = bmsql.credentials.copy(TEMPORARY, f.id) }
+    let typed = !f.windows && s.test_login == f.login() && !s.test_denied && bmsql.credentials.copy(s.cfg.id, TEMPORARY, f.id, f.tie())
     s.forget_test()
-    if !f.windows && bmsql.credentials.read(f.id) is .None { let _ = bmsql.credentials.ask(f.id, f.user, f.name, s.lang) }
+    if !f.windows && !typed {
+        let saved = s.cfg.server(f.id) ?? f
+        // One that is locked isn't missing.
+        if !(saved.sealed.len() > 0 && s.is_locked()) && s.password(saved) is .None { typed = bmsql.credentials.ask(s.cfg.id, f.id, f.tie(), f.user, f.name, s.lang) }
+    }
+    if typed { s.keep_password(f.id) }
     if s.from_lists { s.list_dbs(m, .Some(f.id)); return }
     // From the explorer, the new server is the one looked at.
     if s.x.list is .None { s.explore(m, .Server(f.id)) } else { s.sync_hosts(); s.look(m, false) }
@@ -1336,11 +1364,13 @@ priv fn State.save_server(mut s: State, m: bmsql.worker.Desk) needs { std.sys.Fs
 
 // ---- Input
 
-pub fn open(dir: str, history_dir: str, lang: bmsql.lang.Lang) -> State needs { std.sys.Fs, bmsql.system.Api, bmsql.credentials.Api } {
-    bmsql.credentials.delete(TEMPORARY)
-    let s = State { lang, notice: lang.tr("Ready", "Listo"), dir: dir.clone(), history_dir: history_dir.clone(), cfg: bmsql.config.blank(lang) }
+pub fn open(home: bmsql.home.Home, lang: bmsql.lang.Lang) -> State needs { std.sys.Fs, bmsql.system.Api, bmsql.credentials.Api } {
+    let dir = home.dir.clone()
+    let s = State { lang, notice: lang.tr("Ready", "Listo"), dir: dir.clone(), history_dir: home.runs.clone(), own_folder: home.origin != .Unwritable && home.origin != .Uncopied, cfg: bmsql.config.blank(lang) }
     for _ in 0..FIELDS { s.fields.push(ui.TextField {}) }
     let problems: Vec<str> = []
+    let news = home.news(lang)
+    if news.len() > 0 { problems.push(news) }
     try { s.cfg = bmsql.config.load(dir, lang)? } catch { bmsql.config.Error.Failed { reason } => {
         s.read_only = true
         problems.push(lang.tr("$reason. Changes made in this session won't be saved.", "$reason. Los cambios de esta sesión no se van a guardar."))
@@ -1350,12 +1380,21 @@ pub fn open(dir: str, history_dir: str, lang: bmsql.lang.Lang) -> State needs { 
         problems.push(lang.tr("$reason. There's no way to know which scripts were already run.", "$reason. No se puede saber qué scripts ya se ejecutaron."))
     } }
     for x in s.open_aside() { problems.push(x.clone()) }
+    // Nothing is written over what may be on its way.
+    if home.origin == .Incomplete { s.read_only = true; s.ledger_broken = true; s.aside.past_broken = true; s.aside.shelf_broken = true }
+    if s.cfg.id.len() == 0 {
+        bmsql.home.name(mut s.cfg, !s.own_folder && !s.read_only)
+        if !s.read_only { try { bmsql.config.save(dir, s.cfg, lang)? } catch { bmsql.config.Error.Failed { reason } => s.notice = reason } }
+    }
+    bmsql.credentials.delete(s.cfg.id, TEMPORARY)
+    s.open_master(home.origin == .Copied)
     s.dark = bmsql.system.dark()
     s.restore_tabs()
     s.reread(true)
     s.change()
     s.locate()
     if problems.len() > 0 { s.notify(lang.tr("Saved data", "Datos guardados"), problems) }
+    s.next_notice()
     s
 }
 
@@ -1384,7 +1423,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         .ScrollTo { what, .. } => { if what != R_SUGGEST { s.forget_suggestions() } }
         _ => s.forget_suggestions()
     }
-    if s.offer_driver(msg) { return }
+    if s.offer_driver(msg) || s.offer_master(msg) { return }
     let li = s.cfg.list
     match move msg {
         .Tick => {
@@ -1393,6 +1432,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             s.leave_on(m, mut cmds)
             s.take_looks(m, mut cmds)
             s.take_driver(m)
+            s.take_key(m, mut cmds)
             if s.take_answers(m) {
                 if picks_database(s.menu) { s.list_picks() }
                 // The names that were being waited for arrived.
@@ -1417,10 +1457,11 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             // Closing this question is the safe answer.
             .Differ => { m.channel.answer(false); s.dialog = .NoneOpen }
             .Driver => s.close_driver(m)
+            .Master => s.close_master()
             .Server => { s.stop_download(m); s.forget_test(); s.form_error = ""; s.dialog = if s.from_lists { .Lists } else { .NoneOpen } }
             .Details => s.dialog = .History
             .Undecided => { s.x.leaving = .None; s.dialog = .NoneOpen }
-            _ => { s.form_error = ""; s.pending = .Nothing; s.dialog = .NoneOpen }
+            _ => { s.form_error = ""; s.pending = .Nothing; s.dialog = .NoneOpen; s.next_notice() }
         }
         .Menu(x) => {
             s.menu = x
@@ -1756,6 +1797,7 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
         }
         .Query(x) => s.asked(m, move x, mut cmds)
         .Reuse(x) => s.reuse(m, move x, mut cmds)
+        .Secret(x) => s.mastering(m, x)
         .ServerNew => s.edit_server(bmsql.config.Server {})
         .ServerEdit(id) => { if s.cfg.server(id) is .Some(x) { s.edit_server(x) } }
         .ServerDelete(id) => {
@@ -1767,10 +1809,10 @@ pub fn act(mut s: State, m: bmsql.worker.Desk, move msg: Msg, mut cmds: ui.Cmds<
             let left_over: Vec<bmsql.config.Server> = []
             for x in s.cfg.servers { if x.id != id { left_over.push(x.clone()) } }
             s.cfg.servers = move left_over
-            bmsql.credentials.delete(id)
+            s.forget_password(id)
             s.save()
         }
-        .ServerPassword(id) => { let held = s.held_by(id); if held.len() > 0 { s.form_error = held; return }; if s.cfg.server(id) is .Some(x) { if bmsql.credentials.ask(id, x.user, x.name, s.lang) { s.form_error = ""; s.change(); s.forget_server(m, id); s.list_dbs(m, .Some(id)) } } }
+        .ServerPassword(id) => { let held = s.held_by(id); if held.len() > 0 { s.form_error = held; return }; if s.cfg.server(id) is .Some(x) { if bmsql.credentials.ask(s.cfg.id, id, x.tie(), x.user, x.name, s.lang) { s.form_error = ""; s.keep_password(id); s.change(); s.forget_server(m, id); s.list_dbs(m, .Some(id)) } } }
         .ServerEngine(i) => { s.form.engine = bmsql.sql.ENGINES[i]; if i > 0 { s.form.windows = false }; s.look_for_driver(s.form.engine) }
         .ServerAccess(windows) => s.form.windows = windows
         .ServerEnvironment(k) => s.form.environment = bmsql.config.ENVIRONMENTS[k]

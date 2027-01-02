@@ -1,4 +1,4 @@
-/// Pieces of SQL with a name, to use them again. They are in %APPDATA%\BloodMultiSQL\snippets.json.
+/// Pieces of SQL with a name, to use them again. They are in snippets.json, in the folder of the settings.
 namespace bmsql.snippets
 
 /// `only`: 0 is for all, 1 SQL Server, 2 PostgreSQL, 3 MySQL, 4 Oracle.

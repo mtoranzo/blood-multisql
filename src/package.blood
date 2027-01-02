@@ -1,6 +1,6 @@
 Package {
     name: "bmsql"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "bmsql.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
@@ -10,7 +10,7 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["SQL*", "bmsql_*"]
         windows: Link {
-            c_sources: ["native/credentials.c", "native/dialogs.c", "native/driver.c", "native/system.c", "native/notify.c", "native/odbc.c", "native/start.c"]
+            c_sources: ["native/credentials.c", "native/dialogs.c", "native/driver.c", "native/system.c", "native/notify.c", "native/odbc.c", "native/start.c", "native/vault.c"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
             c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-Wall", "-Wextra"]
             // The first one goes inside the program, so that it starts on a PC without the Visual C++ library. The rest of the C library is part of Windows, and has to stay shared: the drivers read there the variables that `native` sets.

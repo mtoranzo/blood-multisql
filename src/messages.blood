@@ -47,6 +47,7 @@ pub enum Msg {
 
     Files(Files)
     Driver(Drive)
+    Secret(Secret)
 
     ProjectNew
     ProjectOpen

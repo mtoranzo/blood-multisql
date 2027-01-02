@@ -1,0 +1,73 @@
+/// The server passwords that are saved in the settings, encrypted with a key that comes from the master password of the user.
+/// Whoever gets the file can try passwords without limit: that is why calculating the key is slow on purpose.
+namespace bmsql.vault
+
+/// What is needed to know whether a master password is the right one. `salt` and `check` are in hexadecimal; without `check` there is none yet.
+@derive(std.Eq, std.Json) pub struct Vault { pub salt: str = "", pub rounds: u64 = 0, pub check: str = "" }
+
+/// Times that the master password is mixed. It is saved with each vault, so that it can go up without losing the ones that exist.
+pub const ROUNDS: u64 = 1_000_000
+/// Below the first one the file was altered, and above the second one the key would take minutes.
+const FEWEST: u64 = 600_000
+const MOST: u64 = 20_000_000
+
+const KEY: u64 = 32
+const NONCE: u64 = 12
+const TAG: u64 = 16
+const SALT: u64 = 16
+
+/// Any text works: it is known that it opens, not what it says.
+const CHECK: str = "Blood MultiSQL"
+
+pub fn Vault.exists(v: Vault) -> bool { v.check.len() > 0 }
+
+/// Its data can be used to calculate a key.
+pub fn Vault.sound(v: Vault) -> bool { v.exists() && v.rounds >= FEWEST && v.rounds <= MOST && bytes(v.salt).len() == SALT }
+
+priv fn bytes(hex: str) -> Vec<u8> { std.text.from_hex(hex) catch { std.Malformed { .. } => [] } }
+
+priv fn random(n: u64) -> Option<Vec<u8>> needs { bmsql.credentials.Api } {
+    let out = Vec.filled<u8>(n, 0u8)
+    if bmsql.credentials.Api.random(mut out) == 1 { .Some(out) } else { .None }
+}
+
+/// Identifies a folder of settings. Empty if Windows couldn't give it.
+pub fn new_id() -> str needs { bmsql.credentials.Api } { if random(SALT) is .Some(b) { std.text.to_hex(b) } else { "" } }
+
+/// The salt of a new vault, in hexadecimal.
+pub fn new_salt() -> str needs { bmsql.credentials.Api } { new_id() }
+
+/// Encrypts a text. `bound` isn't secret nor is it saved: it only opens together with the same one. The result has its nonce, the text and its tag.
+pub fn seal(key: Vec<u8>, bound: str, text: str) -> Option<str> needs { bmsql.credentials.Api } {
+    let .Some(nonce) = random(NONCE) else { return .None }
+    let t = std.bytes.of_str(text)
+    let out = Vec.filled<u8>(t.len() + TAG, 0u8)
+    if bmsql.credentials.Api.seal(key, nonce, std.bytes.of_str(bound), t, mut out) != 1 { return .None }
+    .Some("${std.text.to_hex(nonce)}${std.text.to_hex(out)}")
+}
+
+/// None if the key is another one, or if something was altered.
+pub fn unseal(key: Vec<u8>, bound: str, sealed: str) -> Option<str> needs { bmsql.credentials.Api } {
+    let all = bytes(sealed)
+    if key.len() != KEY || all.len() < NONCE + TAG { return .None }
+    let out = Vec.filled<u8>(all.len() - NONCE - TAG, 0u8)
+    if bmsql.credentials.Api.unseal(key, all[0..NONCE], std.bytes.of_str(bound), all[NONCE..all.len()], mut out) != 1 { return .None }
+    try { .Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn bound_check(folder: str) -> str { "$folder|master" }
+
+/// The vault of a key that was just calculated with that salt.
+pub fn create(folder: str, key: Vec<u8>, salt: str, rounds: u64) -> Option<Vault> needs { bmsql.credentials.Api } {
+    let .Some(check) = seal(key, bound_check(folder), CHECK) else { return .None }
+    .Some(Vault { salt: salt.clone(), rounds, check })
+}
+
+/// It is its key: the master password was the right one.
+pub fn Vault.opens(v: Vault, folder: str, key: Vec<u8>) -> bool needs { bmsql.credentials.Api } { v.sound() && unseal(key, bound_check(folder), v.check) == .Some(CHECK.clone()) }
+
+/// Key of the master password that was just typed. It takes up to a second: never on the thread of the window. Empty if it couldn't be calculated.
+pub fn derive(salt: str, rounds: u64) -> Vec<u8> needs { bmsql.credentials.Api } {
+    let out = Vec.filled<u8>(KEY, 0u8)
+    if bmsql.credentials.Api.master_derive(bytes(salt), rounds, mut out) == 1 { out } else { [] }
+}

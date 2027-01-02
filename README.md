@@ -45,6 +45,7 @@ It is written in [BLOOD](https://blood.so) 0.0.28, a language in pre-alpha stage
 - **Projects** (`.bmsql`) with the scripts, the databases and the options, without passwords.
 - **Run history**. It doesn't repeat a script that was already run on a database, unless you ask for it.
 - **Installing the drivers** of SQL Server, PostgreSQL and Oracle, if they are missing: it downloads them from their maker's site, only when you ask for it, and checks that they are the published ones.
+- **The same settings on several PCs**, with the passwords of the servers encrypted with a master password that only you know.
 - **English and Spanish**: it follows the display language of Windows. Spanish on a Windows in Spanish, English on any other.
 
 ## Status
@@ -77,6 +78,8 @@ Medians measured on 2027-01-01 with version 0.6.0 and an AMD Ryzen 7 7445HS, 64 
 ## Install
 
 Download `BloodMultiSQL-Setup.exe` from the [latest release](https://github.com/mtoranzo/blood-multisql/releases/latest). It installs for your user, without administrator rights, and is removed from Windows Settings. If you prefer not to install anything, `BloodMultiSQL.exe` works on its own.
+
+Everything is saved in a folder next to the application, `BloodMultiSQL-Data`. Keep both in OneDrive or Google Drive to use them from several PCs, and read [how to do it](docs/guide.md#using-it-on-several-pcs) first: the last PC that saves wins, and that service gets the addresses, the users and the SQL of the histories. It hasn't been tested with those services yet.
 
 The installer isn't digitally signed, so Windows may show "Windows protected your PC". Each release includes the SHA-256 of its files so that you can check the download.
 

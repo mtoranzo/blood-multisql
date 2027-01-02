@@ -1,7 +1,7 @@
 // Installer and uninstaller of Blood MultiSQL, for the current user and without administrator rights.
 //   BloodMultiSQL-Setup.exe               installs, asking first
 //   BloodMultiSQL-Setup.exe /quiet        installs without asking
-//   uninstall.exe [/quiet]                removes the program and leaves its settings
+//   uninstall.exe [/quiet]                removes the program and leaves its settings, in BloodMultiSQL-Data
 // The application travels inside this same file, as a resource.
 #include <windows.h>
 #include <commctrl.h>
@@ -159,7 +159,7 @@ static int install(void) {
 }
 
 static int uninstall(void) {
-    if (!quiet && ask(tr(L"Remove Blood MultiSQL?", L"¿Quitar Blood MultiSQL?"), tr(L"Your lists, history and saved passwords are kept, in case you install it again.", L"Tus listas, el historial y las contraseñas guardadas se conservan, por si lo volvés a instalar."), tr(L"Remove", L"Quitar"), REMOVE, TDCBF_CANCEL_BUTTON, NULL, NULL, false) != REMOVE) return 2;
+    if (!quiet && ask(tr(L"Remove Blood MultiSQL?", L"¿Quitar Blood MultiSQL?"), tr(L"Your settings and histories stay in the BloodMultiSQL-Data folder, where the program was, in case you install it again. The saved passwords are kept too.", L"Tu configuración y los historiales quedan en la carpeta BloodMultiSQL-Data, donde estaba el programa, por si lo volvés a instalar. Las contraseñas guardadas también se conservan."), tr(L"Remove", L"Quitar"), REMOVE, TDCBF_CANCEL_BUTTON, NULL, NULL, false) != REMOVE) return 2;
     if (!wait_until_closed()) return 2;
     if (!DeleteFileW(app) && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) return failure(app, GetLastError());
     const KNOWNFOLDERID *places[] = {&FOLDERID_Programs, &FOLDERID_Desktop};

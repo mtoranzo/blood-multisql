@@ -1,0 +1,67 @@
+namespace bmsql.vault
+
+priv fn hex(t: str) -> Vec<u8> { bytes(t) }
+
+/// A key from a password, without the dialog. With few rounds, because the tests don't protect anything.
+pub fn key_of(password: str, salt: str) -> Vec<u8> needs { bmsql.credentials.Api } {
+    let out = Vec.filled<u8>(KEY, 0u8)
+    assert bmsql.credentials.Api.pbkdf2(std.bytes.of_str(password), hex(salt), 1000, mut out) == 1
+    out
+}
+
+test "PBKDF2 gives what RFC 7914 publishes" {
+    provide { bmsql.credentials.Native, bmsql.credentials.Api.Live } {
+        for (p, s, rounds, expected) in [("passwd", "salt", 1u64, "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"), ("Password", "NaCl", 80000, "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d")] {
+            let out = Vec.filled<u8>(64, 0u8)
+            assert bmsql.credentials.Api.pbkdf2(std.bytes.of_str(p), std.bytes.of_str(s), rounds, mut out) == 1 && std.text.to_hex(out) == expected
+        }
+    }
+}
+
+test "AES-256-GCM gives what its authors publish" {
+    // Test case 16 of "The Galois/Counter Mode of Operation", by McGrew and Viega.
+    let key = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce = hex("cafebabefacedbaddecaf888")
+    let bound = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let text = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let sealed = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+    provide { bmsql.credentials.Native, bmsql.credentials.Api.Live } {
+        let out = Vec.filled<u8>(text.len() + TAG, 0u8)
+        assert bmsql.credentials.Api.seal(key, nonce, bound, text, mut out) == 1 && std.text.to_hex(out) == sealed
+        let back = Vec.filled<u8>(text.len(), 0u8)
+        assert bmsql.credentials.Api.unseal(key, nonce, bound, out, mut back) == 1 && back == text
+    }
+}
+
+test "a password only opens with its key, its server and its address, and if nothing was altered" {
+    provide { bmsql.credentials.Native, bmsql.credentials.Api.Live } {
+        let key = key_of("a long master password", "000102030405060708090a0b0c0d0e0f")
+        let srv = bmsql.config.Server { id: 1, host: "sql-server-1", port: "1433", user: "sa" }
+        for p in ["", "ñandú 'x';{}", "p".repeat(256)] { assert unseal(key, srv.bound("f"), seal(key, srv.bound("f"), p) ?? "") == .Some(p.clone()) }
+        let t = seal(key, srv.bound("f"), "made up") ?? ""
+        // The nonce is another one each time.
+        assert t.len() == (NONCE + TAG + 7) * 2 && t != (seal(key, srv.bound("f"), "made up") ?? "")
+        assert unseal(key_of("a long master passwore", "000102030405060708090a0b0c0d0e0f"), srv.bound("f"), t) is .None && unseal([], srv.bound("f"), t) is .None
+        assert unseal(key, srv.bound("g"), t) is .None
+        for change in 0..7u64 {
+            let other = srv.clone()
+            match change { 0 => other.id = 2, 1 => other.host = "sql-server-2", 2 => other.port = "1434", 3 => other.user = "sb", 4 => other.engine = .Postgres, 5 => other.trust = true, _ => { other.engine = .Oracle; other.service = "S" } }
+            assert unseal(key, other.bound("f"), t) is .None
+        }
+        // A letter of the nonce, of the text and of the tag.
+        for at in [0u64, NONCE * 2 + 3, t.len() - 1] { let x = "${t[0..at]}${if t[at..at + 1] == "0" { "1" } else { "0" }}${t[at + 1..t.len()]}"; assert unseal(key, srv.bound("f"), x) is .None }
+        for x in ["", "zz", "00", t[0..t.len() - 2].clone()] { assert unseal(key, srv.bound("f"), x) is .None }
+    }
+}
+
+test "the check tells whether the master password is right" {
+    provide { bmsql.credentials.Native, bmsql.credentials.Api.Live } {
+        let salt = new_salt()
+        let (key, other) = (key_of("one", salt), key_of("two", salt))
+        let .Some(v) = create("f", key, salt, ROUNDS) else { assert false; return }
+        assert salt.len() == 32 && v.opens("f", key) && !v.opens("f", other) && !v.opens("g", key) && !v.opens("f", [])
+        // Fewer rounds than what this version would ever write, or more than what can be waited for.
+        for n in [0u64, 1, FEWEST - 1, MOST + 1] { let w = v.clone(); w.rounds = n; assert !w.sound() && !w.opens("f", key) }
+        assert !Vault {}.exists() && !Vault {}.opens("f", key) && new_id() != new_id()
+    }
+}
